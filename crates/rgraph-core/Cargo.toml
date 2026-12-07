@@ -1,0 +1,25 @@
+[package]
+name = "rgraph-core"
+description = "Minimal-dependency mmap CSR engine for hop-constrained shortest/k-shortest, temporal, predicate-pushed, and CDC-delta graph queries on 100M+ node graphs"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["mmap"]
+mmap = ["dep:memmap2"]
+
+[dependencies]
+memmap2 = { version = "0.9", optional = true }
+
+[[bench]]
+name = "engine_bench"
+harness = false
+
+[lints]
+workspace = true

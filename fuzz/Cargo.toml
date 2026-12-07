@@ -1,0 +1,33 @@
+[package]
+name = "rgraph-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rgraph-core = { path = "../crates/rgraph-core", default-features = false }
+
+[[bin]]
+name = "fuzz_pack_decode"
+path = "fuzz_targets/fuzz_pack_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ingest_csv_jsonl"
+path = "fuzz_targets/fuzz_ingest_csv_jsonl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_search_oracle"
+path = "fuzz_targets/fuzz_search_oracle.rs"
+test = false
+doc = false
+bench = false

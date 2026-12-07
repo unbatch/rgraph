@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>rgraph-wasm — Zero-Server Browser Graph Explorer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --ok: #3fb950;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    header h1 { margin: 0; font-size: 18px; }
+    header span { color: var(--muted); font-size: 13px; }
+    main {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 20px 24px;
+      display: grid;
+      gap: 16px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    input, select, button {
+      background: #0d1117;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 14px;
+    }
+    input[type="url"], input[type="text"] { flex: 1; min-width: 200px; }
+    button {
+      background: var(--accent);
+      color: #0d1117;
+      font-weight: 600;
+      border: none;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    pre {
+      background: #0d1117;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      overflow: auto;
+      max-height: 440px;
+      font-size: 13px;
+    }
+    .status { font-size: 13px; color: var(--muted); margin-top: 8px; }
+    .status.ok { color: var(--ok); }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>rgraph-wasm</h1>
+      <span>Zero-server browser graph engine — fetches .rgraph / .rgraph.gz directly from Cloudflare R2 or local disk</span>
+    </div>
+    <span id="metrics">No snapshot loaded</span>
+  </header>
+
+  <main>
+    <section class="card">
+      <div class="row">
+        <input id="r2Url" type="url" placeholder="https://pub-example.r2.dev/snapshots/demo.rgraph.gz" />
+        <button id="loadUrlBtn">Load from URL (R2)</button>
+        <input id="fileInput" type="file" accept=".rgraph,.gz" />
+      </div>
+      <div id="status" class="status">Build the WASM pkg with <code>wasm-pack build crates/rgraph-wasm --release --target web --out-dir demo/pkg</code>.</div>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <select id="op">
+          <option value="search">Search Nodes</option>
+          <option value="pair">Shortest Path (Pair)</option>
+          <option value="yens">k-Shortest Paths (Yen)</option>
+          <option value="expand">Expand Neighbourhood</option>
+          <option value="reach">Reachability</option>
+          <option value="meet">Common Bridges (Meet)</option>
+          <option value="cycles">Cycles</option>
+          <option value="ppr">Personalized PageRank (PPR)</option>
+          <option value="components">Connected Components</option>
+          <option value="info">Snapshot Info & Schema</option>
+        </select>
+        <input id="argA" type="text" placeholder="Query / source ref (e.g. Person:p_alice or #0)" />
+        <input id="argB" type="text" placeholder="Target ref / comma-separated seeds (optional)" />
+        <button id="runBtn" disabled>Run Query</button>
+      </div>
+      <pre id="output">{}</pre>
+    </section>
+  </main>
+
+  <script type="module">
+    import init, { WasmSnapshot } from "./pkg/rgraph_wasm.js";
+
+    let snapshot = null;
+    const statusEl = document.getElementById("status");
+    const metricsEl = document.getElementById("metrics");
+    const outputEl = document.getElementById("output");
+    const runBtn = document.getElementById("runBtn");
+
+    function setStatus(msg, ok = false) {
+      statusEl.textContent = msg;
+      statusEl.className = ok ? "status ok" : "status";
+    }
+
+    function isGzipMagic(bytes) {
+      return bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+    }
+
+    async function maybeGunzip(responseOrBlob, hintName) {
+      const cleanName = hintName.split("?")[0].split("#")[0].toLowerCase();
+      const contentEnc = responseOrBlob.headers?.get?.("content-encoding")?.toLowerCase() || "";
+      const alreadyDecoded = contentEnc.includes("gzip");
+      const streamGzip = !alreadyDecoded && cleanName.endsWith(".gz");
+
+      if (streamGzip) {
+        if (typeof DecompressionStream === "undefined") {
+          throw new Error("Browser does not support DecompressionStream('gzip')");
+        }
+        const stream = responseOrBlob.body
+          ? responseOrBlob.body.pipeThrough(new DecompressionStream("gzip"))
+          : responseOrBlob.stream().pipeThrough(new DecompressionStream("gzip"));
+        return new Uint8Array(await new Response(stream).arrayBuffer());
+      }
+
+      const raw = new Uint8Array(await responseOrBlob.arrayBuffer());
+      if (isGzipMagic(raw)) {
+        if (typeof DecompressionStream === "undefined") {
+          throw new Error("Browser does not support DecompressionStream('gzip')");
+        }
+        const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream("gzip"));
+        return new Uint8Array(await new Response(stream).arrayBuffer());
+      }
+      return raw;
+    }
+
+    async function loadBytes(bytes, label) {
+      const t0 = performance.now();
+      if (snapshot) {
+        snapshot.free();
+        snapshot = null;
+      }
+      snapshot = WasmSnapshot.fromBytes(bytes, true);
+      const dt = (performance.now() - t0).toFixed(1);
+      metricsEl.textContent = `${snapshot.nodeCount().toLocaleString()} nodes · ${Number(snapshot.edgeCount()).toLocaleString()} edges (${(bytes.byteLength / 1048576).toFixed(2)} MiB)`;
+      setStatus(`Loaded & verified ${label} in ${dt} ms (zero backend)`, true);
+      runBtn.disabled = false;
+      outputEl.textContent = JSON.stringify(JSON.parse(snapshot.infoJson()), null, 2);
+    }
+
+    await init();
+
+    document.getElementById("loadUrlBtn").addEventListener("click", async () => {
+      const url = document.getElementById("r2Url").value.trim();
+      if (!url) return;
+      try {
+        setStatus(`Fetching ${url} ...`);
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
+        const bytes = await maybeGunzip(resp, url.toLowerCase());
+        await loadBytes(bytes, url);
+      } catch (err) {
+        setStatus(`Error: ${err.message || err}`);
+      }
+    });
+
+    document.getElementById("fileInput").addEventListener("change", async (ev) => {
+      const file = ev.target.files?.[0];
+      if (!file) return;
+      try {
+        setStatus(`Reading ${file.name} ...`);
+        const bytes = await maybeGunzip(file, file.name.toLowerCase());
+        await loadBytes(bytes, file.name);
+      } catch (err) {
+        setStatus(`Error: ${err.message || err}`);
+      }
+    });
+
+    function resolveNode(spec) {
+      const id = Number(snapshot.resolveRef(spec.trim()));
+      if (id < 0) throw new Error(`Node not found: '${spec}'`);
+      return id;
+    }
+
+    runBtn.addEventListener("click", () => {
+      if (!snapshot) return;
+      const op = document.getElementById("op").value;
+      const a = document.getElementById("argA").value.trim();
+      const b = document.getElementById("argB").value.trim();
+      const t0 = performance.now();
+      try {
+        let raw = "{}";
+        if (op === "info") {
+          raw = snapshot.infoJson();
+        } else if (op === "search") {
+          raw = snapshot.searchNodesJson(a, b || null, 25, false, true);
+        } else if (op === "pair") {
+          raw = snapshot.pairJson(resolveNode(a), resolveNode(b), null, 7, 18.0, true);
+        } else if (op === "yens") {
+          raw = snapshot.yensJson(resolveNode(a), resolveNode(b), 5, null, 7, 18.0, true);
+        } else if (op === "expand") {
+          raw = snapshot.expandJson(resolveNode(a), 2, 100, null, true);
+        } else if (op === "reach") {
+          raw = snapshot.reachJson(resolveNode(a), null, 4, 15.0, 100, true);
+        } else if (op === "meet") {
+          const seeds = new Uint32Array([a, ...b.split(",")].filter(Boolean).map(resolveNode));
+          raw = snapshot.meetJson(seeds, null, 5, 18.0, 2, 50, true);
+        } else if (op === "cycles") {
+          raw = snapshot.cyclesJson(resolveNode(a), null, 3, 5, 18.0, 25, true);
+        } else if (op === "ppr") {
+          const seeds = new Uint32Array(a.split(",").filter(Boolean).map(resolveNode));
+          raw = snapshot.pprJson(seeds, null, 0.15, 1e-4, 25, true);
+        } else if (op === "components") {
+          raw = snapshot.componentsJson(10, null);
+        }
+        const dt = (performance.now() - t0).toFixed(2);
+        outputEl.textContent = JSON.stringify(JSON.parse(raw), null, 2);
+        setStatus(`Executed ${op} in ${dt} ms in WebAssembly`, true);
+      } catch (err) {
+        setStatus(`Query error: ${err.message || err}`);
+      }
+    });
+  </script>
+</body>
+</html>

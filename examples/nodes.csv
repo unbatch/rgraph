@@ -1,0 +1,9 @@
+key,label,name,country,risk_score
+p_alice,Person,Alice Mercer,US,0.12
+p_bob,Person,Bob Chen,GB,0.28
+p_carol,Person,Carol Novak,DE,0.05
+org_acme,Organization,Acme Holdings,US,0.40
+acc_1001,Account,Checking 1001,US,0.10
+acc_2002,Account,Settlement 2002,DE,0.22
+addr_hq,Address,100 Main St,US,0.01
+dev_01,Device,Mobile-01,US,0.15

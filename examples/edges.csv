@@ -1,0 +1,10 @@
+src,dst,type,weight,currency,channel,timestamp,amount
+p_alice,p_bob,KNOWS,,USD,personal,1700000100,2500.0
+p_alice,org_acme,OWNS,1.2,USD,equity,1700000200,50000.0
+p_bob,org_acme,WORKS_AT,,GBP,payroll,1700000300,8500.0
+p_alice,acc_1001,HAS_ACCOUNT,,USD,retail,1700000400,15000.0
+acc_1001,acc_2002,TRANSFERS_TO,1.8,USD,wire,1700001800,12500.0
+p_carol,acc_2002,HAS_ACCOUNT,,EUR,retail,1700002400,12500.0
+org_acme,addr_hq,REGISTERED_AT,,,filing,1700000150,
+p_alice,dev_01,USES_DEVICE,,,ios,1700003000,
+p_bob,dev_01,USES_DEVICE,,,ios,1700003600,

@@ -1,0 +1,2259 @@
+//! `rgraph` — zero-bloat CLI for building, refreshing, inspecting, querying, and benchmarking
+//! `RGRAPH01` memory-mapped graph snapshots.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read as _, Write as _};
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+#[cfg(feature = "parquet")]
+mod parquet_import;
+
+use rgraph_core::engine::{
+    EngineError, NamedHotBoundSpec, NamedHotPredicateSpec, QueryEngine, QuerySpec, parse_edge_types_mask,
+};
+use rgraph_core::external_build::{
+    ExternalBuildConfig, external_import_csv, external_import_csv_with_edges_reader, external_import_jsonl,
+    external_import_jsonl_with_edges_reader,
+};
+use rgraph_core::graph::{CancelToken, NodeId};
+use rgraph_core::hot_cols::HotColScope;
+use rgraph_core::ingest::{
+    CsvImportConfig, SynthConfig, generate_synthetic, import_csv, import_csv_with_edges_reader,
+    import_edges_for_refresh, import_edges_only_csv, import_edges_only_csv_reader, import_edges_only_jsonl,
+    import_edges_only_jsonl_reader, import_jsonl, import_jsonl_with_edges_reader,
+};
+use rgraph_core::pack::{
+    ChecksumAlgo, PackOptions, inspect_snapshot, open_snapshot, refresh_snapshot_edges, write_snapshot_with_options,
+};
+use rgraph_core::report::{
+    components_to_json, json_str, neighbourhood_to_dot, neighbourhood_to_json, neighbourhood_to_mermaid, node_to_json,
+    path_to_json, paths_to_dot, paths_to_mermaid, render_components, render_path_with_attrs, render_snapshot_info,
+    snapshot_info_to_json, write_attrs_inline,
+};
+use rgraph_core::schema::{Direction, Schema};
+use rgraph_core::search::{Path, Potential, Searcher, Terminals};
+use rgraph_core::temporal::TemporalBounds;
+
+enum CliError {
+    Usage(String),
+    Runtime(String),
+}
+
+impl CliError {
+    fn usage(msg: impl Into<String>) -> Self {
+        Self::Usage(msg.into())
+    }
+
+    fn runtime(msg: impl Into<String>) -> Self {
+        Self::Runtime(msg.into())
+    }
+
+    fn from_engine(err: EngineError) -> Self {
+        match err {
+            EngineError::InvalidArgument(msg) => Self::Usage(msg),
+            EngineError::NotFound(msg) | EngineError::Cancelled(msg) => Self::Runtime(msg),
+            EngineError::Delta(e) => Self::Runtime(e.to_string()),
+        }
+    }
+}
+
+type CliResult<T = ()> = Result<T, CliError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Text,
+    Json,
+    Dot,
+    Mermaid,
+}
+
+impl OutputFormat {
+    fn parse(s: &str) -> CliResult<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "text" | "txt" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            "dot" | "graphviz" => Ok(Self::Dot),
+            "mermaid" | "mmd" => Ok(Self::Mermaid),
+            other => {
+                Err(CliError::usage(format!("unsupported --format '{other}' (expected text, json, dot, mermaid)")))
+            }
+        }
+    }
+}
+
+fn normalize_args(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut passthrough = false;
+    for arg in raw {
+        if passthrough {
+            out.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            passthrough = true;
+            out.push(arg);
+            continue;
+        }
+        if arg.starts_with("--")
+            && let Some((flag, val)) = arg.split_once('=')
+        {
+            out.push(flag.to_string());
+            out.push(val.to_string());
+            continue;
+        }
+        out.push(arg);
+    }
+    out
+}
+
+fn main() {
+    let args = normalize_args(std::env::args().skip(1).collect());
+    if args.is_empty() {
+        eprint!("{}", usage_text());
+        std::process::exit(2);
+    }
+    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print!("{}", usage_text());
+        return;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version") {
+        println!("rgraph {} ({})", rgraph_core::VERSION, rgraph_core::GIT_SHA);
+        return;
+    }
+
+    let res = match args[0].as_str() {
+        "generate" => cmd_generate(&args[1..]),
+        "import" => cmd_import(&args[1..]),
+        "refresh" => cmd_refresh(&args[1..]),
+        "inspect" => cmd_inspect(&args[1..]),
+        "node" => cmd_node(&args[1..]),
+        "find" => cmd_find(&args[1..]),
+        "path" => cmd_path(&args[1..]),
+        "yens" => cmd_yens(&args[1..]),
+        "shortest" => cmd_enumerate(&args[1..], true),
+        "pattern" => cmd_enumerate(&args[1..], false),
+        "expand" => cmd_expand(&args[1..]),
+        "cross" => cmd_cross(&args[1..]),
+        "reach" => cmd_reach(&args[1..]),
+        "meet" => cmd_meet(&args[1..]),
+        "cycles" => cmd_cycles(&args[1..]),
+        "ppr" => cmd_ppr(&args[1..]),
+        "components" => cmd_components(&args[1..]),
+        "bench" => cmd_bench(&args[1..]),
+        other => Err(CliError::usage(format!("unknown subcommand '{other}'. Run `rgraph --help` for usage."))),
+    };
+
+    if let Err(err) = res {
+        match err {
+            CliError::Usage(msg) => {
+                eprintln!("error: {msg}");
+                std::process::exit(2);
+            }
+            CliError::Runtime(msg) => {
+                eprintln!("error: {msg}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+fn usage_text() -> String {
+    format!(
+        "\
+rgraph {} ({}) — zero-bloat mmap CSR graph engine
+
+USAGE:
+  rgraph <COMMAND> [OPTIONS]
+
+COMMANDS:
+  generate    Generate a deterministic synthetic graph snapshot
+  import      Import a graph from CSV/TSV/JSONL/Parquet (optional: --features parquet; --external disk-spilling)
+  refresh     Incrementally replace selected edge types in an existing snapshot
+  inspect     Inspect snapshot header, embedded schema, and sections
+  node        Inspect a single node by Label:key, key, or #id (with optional attrs)
+  find        Search nodes by key/name substring or list highest-degree hubs
+  path        Find the cheapest hop-constrained weighted path between two nodes
+  yens        Find the k cheapest simple paths (Yen's algorithm)
+  shortest    Enumerate all shortest (minimum-hop) paths between two nodes
+  pattern     Enumerate all simple paths within [min-hops..=max-hops]
+  expand      Expand a node's k-hop induced neighbourhood subgraph
+  cross       Run multi-threaded left x right weighted path search
+  reach       Compute bounded single-source shortest-path reachability tree
+  meet        Find bridge nodes reachable from multiple seed entities
+  cycles      Find bounded simple cycles returning to a seed node
+  ppr         Compute Local Push Personalized PageRank around seed nodes
+  components  Compute weakly connected components under a profile
+  bench       Benchmark pair search and Yen's k-shortest paths on a snapshot
+
+Run `rgraph <COMMAND> --help` for command-specific flags.
+",
+        rgraph_core::VERSION,
+        rgraph_core::GIT_SHA
+    )
+}
+
+fn has_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
+}
+
+fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> CliResult<&'a str> {
+    *i += 1;
+    args.get(*i).map(String::as_str).ok_or_else(|| CliError::usage(format!("missing value for {flag}")))
+}
+
+fn parse_arg<T: std::str::FromStr>(val: &str, flag: &str) -> CliResult<T>
+where
+    T::Err: std::fmt::Display,
+{
+    val.parse::<T>().map_err(|e| CliError::usage(format!("invalid {flag} '{val}': {e}")))
+}
+
+fn validate_cost_cap(cap: f64) -> CliResult<f64> {
+    if !cap.is_finite() || cap <= 0.0 {
+        return Err(CliError::usage(format!("--cost-cap must be finite and > 0.0, got {cap}")));
+    }
+    Ok(cap)
+}
+
+fn load_schema_file(path: &str) -> CliResult<Schema> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| CliError::runtime(format!("failed to read schema '{path}': {e}")))?;
+    Schema::from_toml_str(&text).map_err(|e| CliError::runtime(format!("invalid schema '{path}': {e}")))
+}
+
+fn split_nonempty_csv(csv: &str, flag: &str) -> CliResult<Vec<String>> {
+    let items: Vec<String> = csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).collect();
+    if items.is_empty() {
+        return Err(CliError::usage(format!("{flag} must list at least one value")));
+    }
+    Ok(items)
+}
+
+fn parse_u32_csv(csv: &str, flag: &str) -> CliResult<Vec<u32>> {
+    let mut out = Vec::new();
+    for raw in csv.split(',') {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        out.push(parse_arg::<u32>(tok, flag)?);
+    }
+    if out.is_empty() {
+        return Err(CliError::usage(format!("{flag} must list at least one integer code")));
+    }
+    Ok(out)
+}
+
+fn parse_named_pred_json(raw: &str) -> CliResult<Vec<NamedHotPredicateSpec>> {
+    let trimmed = raw.trim();
+    let wrapped = if trimmed.starts_with('[') {
+        format!("{{\"namedPredicates\":{trimmed}}}")
+    } else if trimmed.starts_with('{') {
+        format!("{{\"namedPredicates\":[{trimmed}]}}")
+    } else {
+        return Err(CliError::usage(
+            "--named-pred-json must be a JSON object or array of objects (e.g. '{\"name\":\"fee\",\"scope\":\"arc\",\"type\":\"f64\",\"min\":1.0}')",
+        ));
+    };
+    let parsed =
+        QuerySpec::from_json(Some(&wrapped)).map_err(|e| CliError::usage(format!("invalid --named-pred-json: {e}")))?;
+    for p in &parsed.named_predicates {
+        p.as_borrowed().validate().map_err(CliError::usage)?;
+    }
+    Ok(parsed.named_predicates)
+}
+
+fn parse_named_pred_range_f64(expr: &str, name: &str) -> CliResult<(Option<f64>, Option<f64>)> {
+    let parse_f = |tok: &str| -> CliResult<f64> {
+        let v: f64 = tok.parse().map_err(|_| CliError::usage(format!("invalid f64 bound '{tok}' for '{name}'")))?;
+        if !v.is_finite() {
+            return Err(CliError::usage(format!("non-finite f64 bound '{tok}' for '{name}'")));
+        }
+        Ok(v)
+    };
+    if let Some(exact) = expr.strip_prefix('=') {
+        let v = parse_f(exact.trim())?;
+        return Ok((Some(v), Some(v)));
+    }
+    let Some((lo_s, hi_s)) = expr.split_once("..") else {
+        return Err(CliError::usage(format!(
+            "invalid --named-pred expression '{expr}' for '{name}' (expected MIN..MAX, MIN.., ..MAX, .., or =VAL)"
+        )));
+    };
+    let min = (!lo_s.trim().is_empty()).then(|| parse_f(lo_s.trim())).transpose()?;
+    let max = (!hi_s.trim().is_empty()).then(|| parse_f(hi_s.trim())).transpose()?;
+    Ok((min, max))
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_named_pred_shorthand(raw: &str) -> CliResult<NamedHotPredicateSpec> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    let (scope_s, name_s, ty_s, expr_s) = match parts.as_slice() {
+        [s, n, e] => {
+            let inferred = if e.trim().starts_with("in=") { "u32" } else { "f64" };
+            (*s, *n, inferred, *e)
+        }
+        [s, n, t, e] => (*s, *n, *t, *e),
+        _ => {
+            return Err(CliError::usage(format!(
+                "invalid --named-pred '{raw}' (expected SCOPE:NAME[:TYPE]:EXPR, e.g. 'arc:fee:f64:1.0..10.0' or 'node:tier:u32:in=1,2')"
+            )));
+        }
+    };
+    let scope = match scope_s.trim().to_ascii_lowercase().as_str() {
+        "node" => HotColScope::Node,
+        "arc" | "edge" => HotColScope::Arc,
+        other => {
+            return Err(CliError::usage(format!("invalid --named-pred scope '{other}' (expected node, arc, or edge)")));
+        }
+    };
+    let name = name_s.trim();
+    if name.is_empty() {
+        return Err(CliError::usage("--named-pred column name must not be empty"));
+    }
+    let expr = expr_s.trim();
+    let ty = ty_s.trim().to_ascii_lowercase();
+    let bound = if let Some(list) = expr.strip_prefix("in=") {
+        if ty != "u32" {
+            return Err(CliError::usage(format!(
+                "--named-pred '{name}': 'in=...' is only supported for type 'u32', got '{ty}'"
+            )));
+        }
+        NamedHotBoundSpec::U32In(parse_u32_csv(list, "--named-pred")?)
+    } else {
+        match ty.as_str() {
+            "i64" => {
+                let parse_i = |tok: &str| -> CliResult<i64> {
+                    tok.parse().map_err(|_| CliError::usage(format!("invalid i64 bound '{tok}' for '{name}'")))
+                };
+                let (min, max) = if let Some(exact) = expr.strip_prefix('=') {
+                    let v = parse_i(exact.trim())?;
+                    (Some(v), Some(v))
+                } else if let Some((lo_s, hi_s)) = expr.split_once("..") {
+                    let min = (!lo_s.trim().is_empty()).then(|| parse_i(lo_s.trim())).transpose()?;
+                    let max = (!hi_s.trim().is_empty()).then(|| parse_i(hi_s.trim())).transpose()?;
+                    (min, max)
+                } else {
+                    return Err(CliError::usage(format!(
+                        "invalid --named-pred i64 expression '{expr}' for '{name}' (expected MIN..MAX or =VAL)"
+                    )));
+                };
+                NamedHotBoundSpec::I64 { min, max }
+            }
+            "u32" => {
+                let parse_u = |tok: &str| -> CliResult<u32> {
+                    tok.parse().map_err(|_| CliError::usage(format!("invalid u32 bound '{tok}' for '{name}'")))
+                };
+                let (min, max) = if let Some(exact) = expr.strip_prefix('=') {
+                    let v = parse_u(exact.trim())?;
+                    (Some(v), Some(v))
+                } else if let Some((lo_s, hi_s)) = expr.split_once("..") {
+                    let min = (!lo_s.trim().is_empty()).then(|| parse_u(lo_s.trim())).transpose()?;
+                    let max = (!hi_s.trim().is_empty()).then(|| parse_u(hi_s.trim())).transpose()?;
+                    (min, max)
+                } else {
+                    return Err(CliError::usage(format!(
+                        "invalid --named-pred u32 expression '{expr}' for '{name}' (expected MIN..MAX, =VAL, or in=V1,V2)"
+                    )));
+                };
+                NamedHotBoundSpec::U32Range { min, max }
+            }
+            "f32" => {
+                let (min_d, max_d) = parse_named_pred_range_f64(expr, name)?;
+                let min = min_d
+                    .map(|v| {
+                        let f = v as f32;
+                        if !f.is_finite() {
+                            return Err(CliError::usage(format!("non-finite f32 min '{v}' for '{name}'")));
+                        }
+                        Ok(f)
+                    })
+                    .transpose()?;
+                let max = max_d
+                    .map(|v| {
+                        let f = v as f32;
+                        if !f.is_finite() {
+                            return Err(CliError::usage(format!("non-finite f32 max '{v}' for '{name}'")));
+                        }
+                        Ok(f)
+                    })
+                    .transpose()?;
+                NamedHotBoundSpec::F32 { min, max }
+            }
+            "f64" => {
+                let (min, max) = parse_named_pred_range_f64(expr, name)?;
+                NamedHotBoundSpec::F64 { min, max }
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "invalid --named-pred type '{other}' (expected i64, u32, f32, or f64)"
+                )));
+            }
+        }
+    };
+    let spec = NamedHotPredicateSpec { name: name.to_string(), scope, bound };
+    spec.as_borrowed().validate().map_err(CliError::usage)?;
+    Ok(spec)
+}
+
+fn validate_spec_predicate(spec: &QuerySpec) -> CliResult {
+    let named = spec.borrowed_named_predicates();
+    spec.edge_predicate_with_named(&named).validate().map_err(CliError::usage)
+}
+
+/// Parse shared query-view, label-filter, and hot-column predicate flags into a [`QuerySpec`].
+fn try_parse_common_query_flag(args: &[String], i: &mut usize, spec: &mut QuerySpec) -> CliResult<bool> {
+    match args[*i].as_str() {
+        "--profile" => {
+            spec.profile = Some(next_val(args, i, "--profile")?.to_string());
+            Ok(true)
+        }
+        "--direction" => {
+            let d = next_val(args, i, "--direction")?;
+            spec.direction =
+                Some(Direction::from_name(d).ok_or_else(|| CliError::usage(format!("invalid direction '{d}'")))?);
+            Ok(true)
+        }
+        "--hub-threshold" => {
+            spec.hub_threshold = Some(parse_arg(next_val(args, i, "--hub-threshold")?, "--hub-threshold")?);
+            Ok(true)
+        }
+        "--edge-types" => {
+            spec.edge_types = Some(split_nonempty_csv(next_val(args, i, "--edge-types")?, "--edge-types")?);
+            Ok(true)
+        }
+        "--allowed-labels" => {
+            spec.allowed_labels = Some(split_nonempty_csv(next_val(args, i, "--allowed-labels")?, "--allowed-labels")?);
+            Ok(true)
+        }
+        "--exclude-labels" => {
+            spec.exclude_labels = Some(split_nonempty_csv(next_val(args, i, "--exclude-labels")?, "--exclude-labels")?);
+            Ok(true)
+        }
+        "--min-ts" => {
+            spec.min_ts = Some(parse_arg(next_val(args, i, "--min-ts")?, "--min-ts")?);
+            Ok(true)
+        }
+        "--max-ts" => {
+            spec.max_ts = Some(parse_arg(next_val(args, i, "--max-ts")?, "--max-ts")?);
+            Ok(true)
+        }
+        "--min-amount" => {
+            let v: f64 = parse_arg(next_val(args, i, "--min-amount")?, "--min-amount")?;
+            if !v.is_finite() {
+                return Err(CliError::usage(format!("--min-amount must be finite, got {v}")));
+            }
+            spec.min_amount = Some(v);
+            Ok(true)
+        }
+        "--max-amount" => {
+            let v: f64 = parse_arg(next_val(args, i, "--max-amount")?, "--max-amount")?;
+            if !v.is_finite() {
+                return Err(CliError::usage(format!("--max-amount must be finite, got {v}")));
+            }
+            spec.max_amount = Some(v);
+            Ok(true)
+        }
+        "--allowed-node-codes" => {
+            spec.allowed_node_codes =
+                Some(parse_u32_csv(next_val(args, i, "--allowed-node-codes")?, "--allowed-node-codes")?);
+            Ok(true)
+        }
+        "--min-node-score" => {
+            let v: f32 = parse_arg(next_val(args, i, "--min-node-score")?, "--min-node-score")?;
+            if !v.is_finite() {
+                return Err(CliError::usage(format!("--min-node-score must be finite, got {v}")));
+            }
+            spec.min_node_score = Some(v);
+            Ok(true)
+        }
+        "--max-node-score" => {
+            let v: f32 = parse_arg(next_val(args, i, "--max-node-score")?, "--max-node-score")?;
+            if !v.is_finite() {
+                return Err(CliError::usage(format!("--max-node-score must be finite, got {v}")));
+            }
+            spec.max_node_score = Some(v);
+            Ok(true)
+        }
+        "--named-pred" => {
+            let raw = next_val(args, i, "--named-pred")?;
+            spec.named_predicates.push(parse_named_pred_shorthand(raw)?);
+            Ok(true)
+        }
+        "--named-pred-json" => {
+            let raw = next_val(args, i, "--named-pred-json")?;
+            spec.named_predicates.extend(parse_named_pred_json(raw)?);
+            Ok(true)
+        }
+        "--attrs" => {
+            spec.include_attrs = true;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn try_parse_temporal_and_template_flag(
+    args: &[String],
+    i: &mut usize,
+    temporal: &mut TemporalBounds,
+    spec: &mut QuerySpec,
+) -> CliResult<bool> {
+    match args[*i].as_str() {
+        "--monotonic" => {
+            temporal.monotonic = true;
+            Ok(true)
+        }
+        "--min-gap" => {
+            temporal.min_gap = Some(parse_arg(next_val(args, i, "--min-gap")?, "--min-gap")?);
+            Ok(true)
+        }
+        "--max-gap" => {
+            temporal.max_gap = Some(parse_arg(next_val(args, i, "--max-gap")?, "--max-gap")?);
+            Ok(true)
+        }
+        "--hop-template" => {
+            spec.hop_template_spec = Some(next_val(args, i, "--hop-template")?.to_string());
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn finalize_temporal(temporal: &mut TemporalBounds, spec: &mut QuerySpec) -> CliResult {
+    validate_spec_predicate(spec)?;
+    if temporal.is_active() {
+        temporal.min_ts = spec.min_ts;
+        temporal.max_ts = spec.max_ts;
+        temporal.validate().map_err(CliError::usage)?;
+        spec.temporal = Some(*temporal);
+    }
+    Ok(())
+}
+
+fn detect_import_format(path: &FsPath) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("jsonl" | "ndjson") => "jsonl",
+        Some("tsv") => "tsv",
+        Some("parquet" | "pq") => "parquet",
+        _ => "csv",
+    }
+}
+
+fn is_comment_line(line: &str) -> bool {
+    if line.starts_with("//") {
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix('#') {
+        // Keep dense node IDs like "#0" or "#42"; treat "# comment" or empty "#" as comments.
+        return !rest.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    }
+    false
+}
+
+/// Read a list of node references from:
+/// - `-` (stdin, one per line or comma-separated)
+/// - `@<file>` (explicit file path)
+/// - an existing file path on disk (newline-delimited)
+/// - inline comma-separated specs (e.g., `"#0,#1"` or `"a1,a2"`)
+fn read_ref_list(spec: &str) -> CliResult<Vec<String>> {
+    let parse_lines = |text: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || is_comment_line(line) {
+                continue;
+            }
+            out.push(line.to_string());
+        }
+        out
+    };
+
+    if spec == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| CliError::runtime(format!("failed to read stdin: {e}")))?;
+        let mut out = Vec::new();
+        for raw in buf.lines() {
+            let line = raw.trim();
+            if line.is_empty() || is_comment_line(line) {
+                continue;
+            }
+            for part in line.split(',') {
+                let tok = part.trim();
+                if !tok.is_empty() {
+                    out.push(tok.to_string());
+                }
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(path) = spec.strip_prefix('@') {
+        let text = std::fs::read_to_string(path).map_err(|e| CliError::runtime(format!("{path}: {e}")))?;
+        return Ok(parse_lines(&text));
+    }
+    if FsPath::new(spec).is_file() {
+        let text = std::fs::read_to_string(spec).map_err(|e| CliError::runtime(format!("{spec}: {e}")))?;
+        return Ok(parse_lines(&text));
+    }
+    let refs: Vec<String> = spec.split(',').map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).collect();
+    if refs.is_empty() {
+        return Err(CliError::usage(format!("empty node reference list '{spec}'")));
+    }
+    Ok(refs)
+}
+
+fn csv_quote(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for ch in s.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+fn parse_checksum_algo(raw: &str) -> CliResult<ChecksumAlgo> {
+    match raw.to_ascii_lowercase().as_str() {
+        "crc32c" | "crc32" => Ok(ChecksumAlgo::Crc32c),
+        "fnv1a" | "fnv1a64" | "fnv1a-64" | "fnv-1a-64" => Ok(ChecksumAlgo::Fnv1a64),
+        other => Err(CliError::usage(format!("unsupported --checksum '{other}' (expected crc32c or fnv1a)"))),
+    }
+}
+
+fn cmd_generate(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph generate --out <file.rgraph> [--nodes N] [--avg-degree D] [--hubs H] [--seed S] [--schema <schema.toml>] [--dataset NAME] [--checksum crc32c|fnv1a] [--no-attrs]";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let mut cfg = SynthConfig::default();
+    let mut out: Option<PathBuf> = None;
+    let mut pack_opts = PackOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--nodes" | "-n" => cfg.node_count = parse_arg(next_val(args, &mut i, "--nodes")?, "--nodes")?,
+            "--avg-degree" | "-d" => {
+                let d: f64 = parse_arg(next_val(args, &mut i, "--avg-degree")?, "--avg-degree")?;
+                if !d.is_finite() || d <= 0.0 {
+                    return Err(CliError::usage(format!("--avg-degree must be finite and > 0.0, got {d}")));
+                }
+                cfg.avg_degree = d;
+            }
+            "--hubs" => cfg.hub_count = parse_arg(next_val(args, &mut i, "--hubs")?, "--hubs")?,
+            "--seed" => cfg.seed = parse_arg(next_val(args, &mut i, "--seed")?, "--seed")?,
+            "--dataset" => cfg.dataset = next_val(args, &mut i, "--dataset")?.to_string(),
+            "--schema" => cfg.schema = Some(load_schema_file(next_val(args, &mut i, "--schema")?)?),
+            "--checksum" => pack_opts.checksum = parse_checksum_algo(next_val(args, &mut i, "--checksum")?)?,
+            "--no-attrs" => cfg.include_attrs = false,
+            "--out" | "-o" => out = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+    let out_path = out.ok_or_else(|| CliError::usage("missing required --out <file.rgraph>"))?;
+    let t0 = Instant::now();
+    let snap = generate_synthetic(&cfg);
+    let gen_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let t1 = Instant::now();
+    let bytes = write_snapshot_with_options(&snap, &out_path, pack_opts)
+        .map_err(|e| CliError::runtime(format!("write failed: {e}")))?;
+    let pack_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "Generated {} nodes, {} edges ({:.2} MiB) -> {} (gen {:.1} ms, pack {:.1} ms)",
+        snap.provenance.node_count,
+        snap.provenance.edge_count,
+        bytes as f64 / (1024.0 * 1024.0),
+        out_path.display(),
+        gen_ms,
+        pack_ms
+    );
+    Ok(())
+}
+
+fn parse_string_cols_arg(csv: &str, out: &mut Vec<String>) -> CliResult {
+    let before = out.len();
+    for raw in csv.split(',') {
+        let name = raw.trim();
+        if !name.is_empty() {
+            out.push(name.to_string());
+        }
+    }
+    if out.len() == before {
+        return Err(CliError::usage("--string-cols must list at least one column name"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_import(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph import [--nodes <nodes.csv|jsonl|parquet>] --edges <edges.csv|jsonl|parquet|-> --out <file.rgraph> [--schema <schema.toml>] [--format csv|tsv|jsonl|parquet] [--delimiter CHAR] [--string-cols COL1,COL2] [--skip-dangling] [--dedup-nodes] [--checksum crc32c|fnv1a] [--external] [--spill-dir DIR] [--memory-budget-mb MB] [--partitions N] [--dataset NAME]\n  Note: Parquet input is optional (build with `--features parquet`). --external enables disk-spilling merge-sort CSR and chunked string-dictionary construction.";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let mut nodes: Option<PathBuf> = None;
+    let mut edges: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut schema: Option<Schema> = None;
+    let mut format: Option<String> = None;
+    let mut pack_opts = PackOptions::default();
+    let mut delimiter_set = false;
+    let mut cfg = CsvImportConfig::default();
+    let mut use_external = false;
+    let mut ext_cfg = ExternalBuildConfig::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--nodes" => nodes = Some(PathBuf::from(next_val(args, &mut i, "--nodes")?)),
+            "--edges" => edges = Some(PathBuf::from(next_val(args, &mut i, "--edges")?)),
+            "--out" | "-o" => out = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            "--schema" => schema = Some(load_schema_file(next_val(args, &mut i, "--schema")?)?),
+            "--format" | "-f" => format = Some(next_val(args, &mut i, "--format")?.to_ascii_lowercase()),
+            "--checksum" => pack_opts.checksum = parse_checksum_algo(next_val(args, &mut i, "--checksum")?)?,
+            "--external" => use_external = true,
+            "--spill-dir" => {
+                use_external = true;
+                ext_cfg.spill_dir = PathBuf::from(next_val(args, &mut i, "--spill-dir")?);
+            }
+            "--memory-budget-mb" => {
+                use_external = true;
+                let mb: usize = parse_arg(next_val(args, &mut i, "--memory-budget-mb")?, "--memory-budget-mb")?;
+                if mb == 0 {
+                    return Err(CliError::usage("--memory-budget-mb must be >= 1"));
+                }
+                ext_cfg.memory_budget_bytes = mb.saturating_mul(1024 * 1024);
+            }
+            "--partitions" => {
+                use_external = true;
+                let parts: usize = parse_arg(next_val(args, &mut i, "--partitions")?, "--partitions")?;
+                if parts == 0 {
+                    return Err(CliError::usage("--partitions must be >= 1"));
+                }
+                ext_cfg.partitions = parts;
+            }
+            "--dataset" => cfg.dataset = next_val(args, &mut i, "--dataset")?.to_string(),
+            "--string-cols" => parse_string_cols_arg(next_val(args, &mut i, "--string-cols")?, &mut cfg.string_cols)?,
+            "--skip-dangling" => cfg.skip_dangling = true,
+            "--dedup-nodes" => cfg.dedup_nodes = true,
+            "--delimiter" => {
+                let d = next_val(args, &mut i, "--delimiter")?;
+                let b = d.as_bytes();
+                if b.len() != 1 {
+                    return Err(CliError::usage("--delimiter must be a single ASCII character"));
+                }
+                cfg.delimiter = b[0];
+                delimiter_set = true;
+            }
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+    let edges_path = edges.ok_or_else(|| CliError::usage("missing required --edges"))?;
+    let out_path = out.ok_or_else(|| CliError::usage("missing required --out"))?;
+    let edges_from_stdin = edges_path == FsPath::new("-");
+    let fmt = format.unwrap_or_else(|| {
+        if edges_from_stdin {
+            nodes.as_deref().map_or("csv", detect_import_format).to_string()
+        } else {
+            detect_import_format(&edges_path).to_string()
+        }
+    });
+    if fmt == "tsv" && !delimiter_set {
+        cfg.delimiter = b'\t';
+    }
+
+    let t0 = Instant::now();
+    if use_external {
+        let Some(nodes_path) = nodes else {
+            return Err(CliError::usage(
+                "--external disk-spilling import requires --nodes <file> so node count is known for CSR partitioning",
+            ));
+        };
+        ext_cfg.pack_options = pack_opts;
+        let stats = if edges_from_stdin {
+            let stdin = std::io::stdin();
+            let reader = BufReader::with_capacity(1 << 18, stdin.lock());
+            match fmt.as_str() {
+                "csv" | "tsv" => {
+                    external_import_csv_with_edges_reader(&nodes_path, reader, &out_path, schema, &cfg, &ext_cfg)
+                        .map_err(|e| CliError::runtime(e.to_string()))?
+                }
+                "jsonl" | "ndjson" => {
+                    external_import_jsonl_with_edges_reader(&nodes_path, reader, &out_path, schema, &cfg, &ext_cfg)
+                        .map_err(|e| CliError::runtime(e.to_string()))?
+                }
+                "parquet" | "pq" => {
+                    return Err(CliError::usage(
+                        "Parquet import requires a seekable file path for --edges (not stdin '-')",
+                    ));
+                }
+                other => {
+                    return Err(CliError::usage(format!(
+                        "unsupported --format '{other}' (expected csv, tsv, jsonl, or parquet)"
+                    )));
+                }
+            }
+        } else {
+            match fmt.as_str() {
+                "csv" | "tsv" => external_import_csv(&nodes_path, &edges_path, &out_path, schema, &cfg, &ext_cfg)
+                    .map_err(|e| CliError::runtime(e.to_string()))?,
+                "jsonl" | "ndjson" => {
+                    external_import_jsonl(&nodes_path, &edges_path, &out_path, schema, &cfg, &ext_cfg)
+                        .map_err(|e| CliError::runtime(e.to_string()))?
+                }
+                #[cfg(feature = "parquet")]
+                "parquet" | "pq" => {
+                    parquet_import::external_import_parquet(&nodes_path, &edges_path, &out_path, schema, &cfg, &ext_cfg)
+                        .map_err(|e| CliError::runtime(e.to_string()))?
+                }
+                #[cfg(not(feature = "parquet"))]
+                "parquet" | "pq" => {
+                    return Err(CliError::usage(
+                        "Parquet import requires building rgraph-cli with `--features parquet`",
+                    ));
+                }
+                other => {
+                    return Err(CliError::usage(format!(
+                        "unsupported --format '{other}' (expected csv, tsv, jsonl, or parquet)"
+                    )));
+                }
+            }
+        };
+        println!(
+            "Imported {} nodes, {} edges ({:.2} MiB, external: {} partitions, {} arc spill runs, {} dict spill runs) -> {} in {:.1} ms",
+            stats.node_count,
+            stats.edge_count,
+            stats.file_bytes as f64 / (1024.0 * 1024.0),
+            stats.partitions,
+            stats.arc_spill_runs,
+            stats.dict_spill_runs,
+            out_path.display(),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        return Ok(());
+    }
+
+    let snap = if edges_from_stdin {
+        let stdin = std::io::stdin();
+        let reader = BufReader::with_capacity(1 << 18, stdin.lock());
+        match (fmt.as_str(), nodes) {
+            ("csv" | "tsv", Some(nodes_path)) => import_csv_with_edges_reader(&nodes_path, reader, schema, &cfg)
+                .map_err(|e| CliError::runtime(e.to_string()))?,
+            ("csv" | "tsv", None) => {
+                import_edges_only_csv_reader(reader, schema, &cfg).map_err(|e| CliError::runtime(e.to_string()))?
+            }
+            ("jsonl" | "ndjson", Some(nodes_path)) => import_jsonl_with_edges_reader(&nodes_path, reader, schema, &cfg)
+                .map_err(|e| CliError::runtime(e.to_string()))?,
+            ("jsonl" | "ndjson", None) => {
+                import_edges_only_jsonl_reader(reader, schema, &cfg).map_err(|e| CliError::runtime(e.to_string()))?
+            }
+            ("parquet" | "pq", _) => {
+                return Err(CliError::usage(
+                    "Parquet import requires a seekable file path for --edges (not stdin '-')",
+                ));
+            }
+            (other, _) => {
+                return Err(CliError::usage(format!(
+                    "unsupported --format '{other}' (expected csv, tsv, jsonl, or parquet)"
+                )));
+            }
+        }
+    } else {
+        match (fmt.as_str(), nodes) {
+            ("csv" | "tsv", Some(nodes_path)) => {
+                import_csv(&nodes_path, &edges_path, schema, &cfg).map_err(|e| CliError::runtime(e.to_string()))?
+            }
+            ("csv" | "tsv", None) => {
+                import_edges_only_csv(&edges_path, schema, &cfg).map_err(|e| CliError::runtime(e.to_string()))?
+            }
+            ("jsonl" | "ndjson", Some(nodes_path)) => {
+                import_jsonl(&nodes_path, &edges_path, schema, &cfg).map_err(|e| CliError::runtime(e.to_string()))?
+            }
+            ("jsonl" | "ndjson", None) => {
+                import_edges_only_jsonl(&edges_path, schema, &cfg).map_err(|e| CliError::runtime(e.to_string()))?
+            }
+            #[cfg(feature = "parquet")]
+            ("parquet" | "pq", Some(nodes_path)) => {
+                parquet_import::import_parquet(&nodes_path, &edges_path, schema, &cfg)
+                    .map_err(|e| CliError::runtime(e.to_string()))?
+            }
+            #[cfg(feature = "parquet")]
+            ("parquet" | "pq", None) => parquet_import::import_edges_only_parquet(&edges_path, schema, &cfg)
+                .map_err(|e| CliError::runtime(e.to_string()))?,
+            #[cfg(not(feature = "parquet"))]
+            ("parquet" | "pq", _) => {
+                return Err(CliError::usage("Parquet import requires building rgraph-cli with `--features parquet`"));
+            }
+            (other, _) => {
+                return Err(CliError::usage(format!(
+                    "unsupported --format '{other}' (expected csv, tsv, jsonl, or parquet)"
+                )));
+            }
+        }
+    };
+    let bytes = write_snapshot_with_options(&snap, &out_path, pack_opts)
+        .map_err(|e| CliError::runtime(format!("write failed: {e}")))?;
+    println!(
+        "Imported {} nodes, {} edges ({:.2} MiB) -> {} in {:.1} ms",
+        snap.provenance.node_count,
+        snap.provenance.edge_count,
+        bytes as f64 / (1024.0 * 1024.0),
+        out_path.display(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn cmd_refresh(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph refresh <snapshot.rgraph> --edges <edges.csv|jsonl> --types <T1,T2> --out <out.rgraph> [--format csv|tsv|jsonl] [--delimiter CHAR] [--checksum crc32c|fnv1a]";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.is_empty() {
+        return Err(CliError::usage(USAGE));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let mut edges: Option<PathBuf> = None;
+    let mut types_csv: Option<String> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut format: Option<String> = None;
+    let mut pack_opts = PackOptions::default();
+    let mut cfg = CsvImportConfig::default();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--edges" => edges = Some(PathBuf::from(next_val(args, &mut i, "--edges")?)),
+            "--types" | "--edge-types" => types_csv = Some(next_val(args, &mut i, "--types")?.to_string()),
+            "--out" | "-o" => out = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            "--format" | "-f" => format = Some(next_val(args, &mut i, "--format")?.to_ascii_lowercase()),
+            "--checksum" => pack_opts.checksum = parse_checksum_algo(next_val(args, &mut i, "--checksum")?)?,
+            "--delimiter" => {
+                let d = next_val(args, &mut i, "--delimiter")?;
+                let b = d.as_bytes();
+                if b.len() != 1 {
+                    return Err(CliError::usage("--delimiter must be a single ASCII character"));
+                }
+                cfg.delimiter = b[0];
+            }
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+    let edges_path = edges.ok_or_else(|| CliError::usage("missing required --edges"))?;
+    let types_str = types_csv.ok_or_else(|| CliError::usage("missing required --types <T1,T2>"))?;
+    let out_path = out.ok_or_else(|| CliError::usage("missing required --out"))?;
+    let fmt = format.unwrap_or_else(|| detect_import_format(&edges_path).to_string());
+    let is_jsonl = match fmt.as_str() {
+        "csv" => false,
+        "tsv" => {
+            cfg.delimiter = b'\t';
+            false
+        }
+        "jsonl" | "ndjson" => true,
+        other => return Err(CliError::usage(format!("unsupported --format '{other}' (expected csv, tsv, or jsonl)"))),
+    };
+
+    let t0 = Instant::now();
+    let base = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let type_names = split_nonempty_csv(&types_str, "--types")?;
+    let refresh_mask = parse_edge_types_mask(&base.schema, &type_names).map_err(CliError::from_engine)?;
+    let (new_edges, new_attrs) = import_edges_for_refresh(&base, &edges_path, is_jsonl, refresh_mask, &cfg)
+        .map_err(|e| CliError::runtime(e.to_string()))?;
+    let refreshed = refresh_snapshot_edges(&base, refresh_mask, &new_edges, new_attrs);
+    let bytes = write_snapshot_with_options(&refreshed, &out_path, pack_opts)
+        .map_err(|e| CliError::runtime(format!("write failed: {e}")))?;
+    println!(
+        "Refreshed {} replacement edges -> {} ({} nodes, {} total edges, {:.2} MiB) in {:.1} ms",
+        new_edges.len(),
+        out_path.display(),
+        refreshed.provenance.node_count,
+        refreshed.provenance.edge_count,
+        bytes as f64 / (1024.0 * 1024.0),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn cmd_inspect(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph inspect <snapshot.rgraph> [--verify] [--json]";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.is_empty() {
+        return Err(CliError::usage(USAGE));
+    }
+    let mut path: Option<PathBuf> = None;
+    let mut verify = false;
+    let mut as_json = false;
+    for a in args {
+        match a.as_str() {
+            "--verify" => verify = true,
+            "--json" => as_json = true,
+            s if s.starts_with('-') => return Err(CliError::usage(format!("unknown flag '{s}'"))),
+            s => path = Some(PathBuf::from(s)),
+        }
+    }
+    let path = path.ok_or_else(|| CliError::usage("missing snapshot path"))?;
+    let t0 = Instant::now();
+    let info = inspect_snapshot(&path, verify).map_err(|e| CliError::runtime(format!("{}: {e}", path.display())))?;
+    if as_json {
+        println!("{}", snapshot_info_to_json(&info, verify));
+    } else {
+        print!("{}", render_snapshot_info(&info));
+        if verify {
+            println!(
+                "Checksums       : OK ({}, verified {} sections in {:.1} ms)",
+                info.checksum_algo.name(),
+                info.sections.len(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_node(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph node <snapshot.rgraph> <Label:key|key|#id> [--attrs] [--json]";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.len() < 2 {
+        return Err(CliError::usage(USAGE));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let spec = &args[1];
+    let mut include_attrs = false;
+    let mut as_json = false;
+    for a in &args[2..] {
+        match a.as_str() {
+            "--attrs" => include_attrs = true,
+            "--json" => as_json = true,
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+    }
+
+    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let engine = QueryEngine::new(&snap);
+    let id = engine.resolve_node(spec).map_err(CliError::from_engine)?;
+    if as_json {
+        println!("{}", engine.node_json(id, include_attrs).map_err(CliError::from_engine)?);
+    } else {
+        let hydrated = engine.hydrate_node(id, include_attrs);
+        println!("Node    : {}", snap.display_node(id));
+        println!("ID      : #{}", hydrated.id);
+        println!("Label   : {}", hydrated.label);
+        println!("Key     : {}", hydrated.key);
+        if !hydrated.name.is_empty() {
+            println!("Name    : {}", hydrated.name);
+        }
+        println!("Degree  : {}", hydrated.degree);
+        if include_attrs && !hydrated.attrs.is_empty() {
+            let mut line = String::new();
+            write_attrs_inline(&mut line, &hydrated.attrs);
+            println!("Attrs   : {line}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_find(args: &[String]) -> CliResult {
+    const USAGE: &str =
+        "USAGE: rgraph find <snapshot.rgraph> [query] [--label L] [--limit N] [--top-degree] [--attrs] [--json]";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.is_empty() {
+        return Err(CliError::usage(USAGE));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let mut query: Option<String> = None;
+    let mut label_name: Option<String> = None;
+    let mut limit = 20usize;
+    let mut top_degree = false;
+    let mut include_attrs = false;
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--label" => label_name = Some(next_val(args, &mut i, "--label")?.to_string()),
+            "--limit" => limit = parse_arg(next_val(args, &mut i, "--limit")?, "--limit")?,
+            "--top-degree" => top_degree = true,
+            "--attrs" => include_attrs = true,
+            "--json" => as_json = true,
+            other if other.starts_with('-') => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+            positional => {
+                if query.is_some() {
+                    return Err(CliError::usage(format!("unexpected extra argument '{positional}'")));
+                }
+                query = Some(positional.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let engine = QueryEngine::new(&snap);
+
+    let t0 = Instant::now();
+    let ids = if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        engine
+            .search_nodes(q, label_name.as_deref(), limit, top_degree, CancelToken::none())
+            .map_err(CliError::from_engine)?
+    } else {
+        let label_filter = match label_name.as_deref() {
+            Some(name) => Some(
+                snap.schema.label_by_name(name).ok_or_else(|| CliError::runtime(format!("unknown label '{name}'")))?,
+            ),
+            None => None,
+        };
+        snap.top_degree_nodes(label_filter, limit)
+    };
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if as_json {
+        let items: Vec<String> = ids.iter().map(|&id| node_to_json(&snap, id, include_attrs)).collect();
+        println!("{{\"count\":{},\"elapsedMs\":{elapsed_ms:.3},\"nodes\":[{}]}}", ids.len(), items.join(","));
+    } else {
+        println!("Found {} node(s) ({elapsed_ms:.3} ms)", ids.len());
+        for &id in &ids {
+            let mut line = format!("  #{id:<8} deg={:<6} {}", snap.graph.degree(id), snap.display_node(id));
+            if include_attrs {
+                let na = engine.hydrate_node_attrs(id);
+                if !na.is_empty() {
+                    line.push(' ');
+                    write_attrs_inline(&mut line, &na);
+                }
+            }
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_path(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph path <snapshot.rgraph> <src> <dst> [--profile NAME] [--max-hops H] [--cost-cap C] [--direction undirected|outgoing|incoming|schema|schema_reverse] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--monotonic] [--min-gap G] [--max-gap G] [--hop-template \"TYPE:Label,...\"] [--attrs] [--format text|json|dot|mermaid] [--json]\n  Note: --hop-template takes comma-separated hop stages `TYPE:Label` (use `*` as wildcard, e.g. \"OWNS:Account,WIRE:*\").";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.len() < 3 {
+        return Err(CliError::usage(USAGE));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let src_spec = &args[1];
+    let dst_spec = &args[2];
+    let mut spec = QuerySpec::default();
+    let mut temporal = TemporalBounds::none();
+    let mut out_fmt = OutputFormat::Text;
+
+    let mut i = 3;
+    while i < args.len() {
+        if try_parse_common_query_flag(args, &mut i, &mut spec)?
+            || try_parse_temporal_and_template_flag(args, &mut i, &mut temporal, &mut spec)?
+        {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--max-hops" => spec.max_hops = Some(parse_arg(next_val(args, &mut i, "--max-hops")?, "--max-hops")?),
+            "--cost-cap" => {
+                let c: f64 = parse_arg(next_val(args, &mut i, "--cost-cap")?, "--cost-cap")?;
+                spec.cost_cap = Some(validate_cost_cap(c)?);
+            }
+            "--json" => out_fmt = OutputFormat::Json,
+            "--format" | "-f" => out_fmt = OutputFormat::parse(next_val(args, &mut i, "--format")?)?,
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+    finalize_temporal(&mut temporal, &mut spec)?;
+
+    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let engine = QueryEngine::new(&snap);
+    let src =
+        engine.resolve_node(src_spec).map_err(|_| CliError::runtime(format!("source node '{src_spec}' not found")))?;
+    let dst =
+        engine.resolve_node(dst_spec).map_err(|_| CliError::runtime(format!("target node '{dst_spec}' not found")))?;
+    let resolved = engine.resolve(&spec).map_err(CliError::from_engine)?;
+
+    let t0 = Instant::now();
+    let mut sc = Searcher::new(snap.graph.node_count());
+    let (path, stats) = engine.pair(&mut sc, src, dst, &spec, CancelToken::none()).map_err(CliError::from_engine)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    match out_fmt {
+        OutputFormat::Json => match path {
+            Some(p) => println!(
+                "{{\"found\":true,\"elapsedMs\":{elapsed_ms:.3},\"settled\":{},\"relaxed\":{},\"path\":{}}}",
+                stats.settled,
+                stats.relaxed,
+                path_to_json(&snap, &p, spec.include_attrs)
+            ),
+            None => println!(
+                "{{\"found\":false,\"elapsedMs\":{elapsed_ms:.3},\"settled\":{},\"relaxed\":{},\"path\":null}}",
+                stats.settled, stats.relaxed
+            ),
+        },
+        OutputFormat::Dot => {
+            let list: Vec<Path> = path.into_iter().collect();
+            print!("{}", paths_to_dot(&snap, &list));
+        }
+        OutputFormat::Mermaid => {
+            let list: Vec<Path> = path.into_iter().collect();
+            print!("{}", paths_to_mermaid(&snap, &list));
+        }
+        OutputFormat::Text => {
+            match path {
+                Some(p) => println!("{}", render_path_with_attrs(&snap, &p, spec.include_attrs)),
+                None => println!("No path found within {} hops and cost_cap={}.", resolved.max_hops, resolved.cost_cap),
+            }
+            eprintln!(
+                "stats: settled={}, relaxed={}, rounds={}, elapsed={elapsed_ms:.3} ms",
+                stats.settled, stats.relaxed, stats.rounds
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_yens(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph yens <snapshot.rgraph> <src> <dst> [-k|--k K] [--profile NAME] [--max-hops H] [--cost-cap C] [--max-candidates M] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--monotonic] [--min-gap G] [--max-gap G] [--hop-template \"TYPE:Label,...\"] [--attrs] [--format text|json|dot|mermaid] [--json]\n  Note: --hop-template takes comma-separated hop stages `TYPE:Label` (use `*` as wildcard, e.g. \"OWNS:Account,WIRE:*\").";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.len() < 3 {
+        return Err(CliError::usage(USAGE));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let src_spec = &args[1];
+    let dst_spec = &args[2];
+    let mut k = 5usize;
+    let mut spec = QuerySpec { max_candidates: Some(100), ..QuerySpec::default() };
+    let mut temporal = TemporalBounds::none();
+    let mut out_fmt = OutputFormat::Text;
+
+    let mut i = 3;
+    while i < args.len() {
+        if try_parse_common_query_flag(args, &mut i, &mut spec)?
+            || try_parse_temporal_and_template_flag(args, &mut i, &mut temporal, &mut spec)?
+        {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "-k" | "--k" => k = parse_arg(next_val(args, &mut i, "-k")?, "-k")?,
+            "--max-candidates" => {
+                spec.max_candidates = Some(parse_arg(next_val(args, &mut i, "--max-candidates")?, "--max-candidates")?);
+            }
+            "--max-hops" => spec.max_hops = Some(parse_arg(next_val(args, &mut i, "--max-hops")?, "--max-hops")?),
+            "--cost-cap" => {
+                let c: f64 = parse_arg(next_val(args, &mut i, "--cost-cap")?, "--cost-cap")?;
+                spec.cost_cap = Some(validate_cost_cap(c)?);
+            }
+            "--json" => out_fmt = OutputFormat::Json,
+            "--format" | "-f" => out_fmt = OutputFormat::parse(next_val(args, &mut i, "--format")?)?,
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+    finalize_temporal(&mut temporal, &mut spec)?;
+
+    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let engine = QueryEngine::new(&snap);
+    let src =
+        engine.resolve_node(src_spec).map_err(|_| CliError::runtime(format!("source node '{src_spec}' not found")))?;
+    let dst =
+        engine.resolve_node(dst_spec).map_err(|_| CliError::runtime(format!("target node '{dst_spec}' not found")))?;
+
+    let t0 = Instant::now();
+    let mut sc = Searcher::new(snap.graph.node_count());
+    let (ranked, stats) =
+        engine.yens(&mut sc, src, dst, k, &spec, CancelToken::none()).map_err(CliError::from_engine)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    match out_fmt {
+        OutputFormat::Json => {
+            let items: Vec<String> = ranked.iter().map(|r| path_to_json(&snap, &r.path, spec.include_attrs)).collect();
+            println!(
+                "{{\"count\":{},\"elapsedMs\":{elapsed_ms:.3},\"spurSearches\":{},\"settled\":{},\"relaxed\":{},\"paths\":[{}]}}",
+                ranked.len(),
+                stats.spur_searches,
+                stats.settled,
+                stats.relaxed,
+                items.join(",")
+            );
+        }
+        OutputFormat::Dot => {
+            let paths: Vec<Path> = ranked.into_iter().map(|r| r.path).collect();
+            print!("{}", paths_to_dot(&snap, &paths));
+        }
+        OutputFormat::Mermaid => {
+            let paths: Vec<Path> = ranked.into_iter().map(|r| r.path).collect();
+            print!("{}", paths_to_mermaid(&snap, &paths));
+        }
+        OutputFormat::Text => {
+            if ranked.is_empty() {
+                println!("No paths found.");
+            } else {
+                for r in &ranked {
+                    println!("#{} {}", r.index + 1, render_path_with_attrs(&snap, &r.path, spec.include_attrs));
+                }
+            }
+            eprintln!(
+                "stats: paths={}, spurs={}, settled={}, relaxed={}, elapsed={elapsed_ms:.3} ms",
+                ranked.len(),
+                stats.spur_searches,
+                stats.settled,
+                stats.relaxed
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_enumerate(args: &[String], shortest_only: bool) -> CliResult {
+    let cmd = if shortest_only { "shortest" } else { "pattern" };
+    let usage = format!(
+        "USAGE: rgraph {cmd} <snapshot.rgraph> <src> <dst> [--min-hops A] [--max-hops B] [--limit L] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--format text|json|dot|mermaid] [--json]"
+    );
+    if has_help(args) {
+        println!("{usage}");
+        return Ok(());
+    }
+    if args.len() < 3 {
+        return Err(CliError::usage(usage));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let src_spec = &args[1];
+    let dst_spec = &args[2];
+    let mut spec = QuerySpec { min_hops: Some(1), limit: Some(20), ..QuerySpec::default() };
+    let mut out_fmt = OutputFormat::Text;
+
+    let mut i = 3;
+    while i < args.len() {
+        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--min-hops" => spec.min_hops = Some(parse_arg(next_val(args, &mut i, "--min-hops")?, "--min-hops")?),
+            "--max-hops" => spec.max_hops = Some(parse_arg(next_val(args, &mut i, "--max-hops")?, "--max-hops")?),
+            "--limit" => spec.limit = Some(parse_arg(next_val(args, &mut i, "--limit")?, "--limit")?),
+            "--json" => out_fmt = OutputFormat::Json,
+            "--format" | "-f" => out_fmt = OutputFormat::parse(next_val(args, &mut i, "--format")?)?,
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+    validate_spec_predicate(&spec)?;
+
+    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let engine = QueryEngine::new(&snap);
+    let src =
+        engine.resolve_node(src_spec).map_err(|_| CliError::runtime(format!("source node '{src_spec}' not found")))?;
+    let dst =
+        engine.resolve_node(dst_spec).map_err(|_| CliError::runtime(format!("target node '{dst_spec}' not found")))?;
+
+    let t0 = Instant::now();
+    let res = engine.enumerate(src, dst, shortest_only, &spec, CancelToken::none()).map_err(CliError::from_engine)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    match out_fmt {
+        OutputFormat::Json => {
+            let items: Vec<String> = res.paths.iter().map(|p| path_to_json(&snap, p, spec.include_attrs)).collect();
+            println!(
+                "{{\"count\":{},\"truncated\":{},\"relaxed\":{},\"elapsedMs\":{elapsed_ms:.3},\"paths\":[{}]}}",
+                res.paths.len(),
+                res.truncated,
+                res.relaxed,
+                items.join(",")
+            );
+        }
+        OutputFormat::Dot => print!("{}", paths_to_dot(&snap, &res.paths)),
+        OutputFormat::Mermaid => print!("{}", paths_to_mermaid(&snap, &res.paths)),
+        OutputFormat::Text => {
+            if res.paths.is_empty() {
+                println!("No paths found.");
+            } else {
+                for (idx, p) in res.paths.iter().enumerate() {
+                    println!("#{} {}", idx + 1, render_path_with_attrs(&snap, p, spec.include_attrs));
+                }
+            }
+            eprintln!(
+                "stats: paths={}, truncated={}, relaxed={}, elapsed={elapsed_ms:.3} ms",
+                res.paths.len(),
+                res.truncated,
+                res.relaxed
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_expand(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph expand <snapshot.rgraph> <node> [--depth D] [--limit L] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--format text|json|dot|mermaid] [--json]";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.len() < 2 {
+        return Err(CliError::usage(USAGE));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let node_spec = &args[1];
+    let mut depth = 2u8;
+    let mut limit = 100usize;
+    let mut spec = QuerySpec::default();
+    let mut out_fmt = OutputFormat::Text;
+
+    let mut i = 2;
+    while i < args.len() {
+        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--depth" => depth = parse_arg(next_val(args, &mut i, "--depth")?, "--depth")?,
+            "--limit" => limit = parse_arg(next_val(args, &mut i, "--limit")?, "--limit")?,
+            "--json" => out_fmt = OutputFormat::Json,
+            "--format" | "-f" => out_fmt = OutputFormat::parse(next_val(args, &mut i, "--format")?)?,
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+    spec.limit = Some(limit);
+    validate_spec_predicate(&spec)?;
+
+    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let engine = QueryEngine::new(&snap);
+    let node =
+        engine.resolve_node(node_spec).map_err(|_| CliError::runtime(format!("node '{node_spec}' not found")))?;
+
+    let t0 = Instant::now();
+    let n = engine.expand(node, depth, &spec, CancelToken::none()).map_err(CliError::from_engine)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    match out_fmt {
+        OutputFormat::Json => println!("{}", neighbourhood_to_json(&snap, &n, spec.include_attrs)),
+        OutputFormat::Dot => print!("{}", neighbourhood_to_dot(&snap, &n)),
+        OutputFormat::Mermaid => print!("{}", neighbourhood_to_mermaid(&snap, &n)),
+        OutputFormat::Text => {
+            println!(
+                "Neighbourhood of {} (depth={depth}, limit={limit}): {} nodes, {} edges, truncated={}, hubs_held={} ({elapsed_ms:.3} ms)",
+                snap.display_node(node),
+                n.nodes.len(),
+                n.edges.len(),
+                n.truncated,
+                n.hubs_held
+            );
+            for (&id, &hop) in n.nodes.iter().zip(&n.hops).take(30) {
+                let mut line = format!("  [hop {hop}] {} (deg={})", snap.display_node(id), snap.graph.degree(id));
+                if spec.include_attrs {
+                    let na = engine.hydrate_node_attrs(id);
+                    if !na.is_empty() {
+                        line.push(' ');
+                        write_attrs_inline(&mut line, &na);
+                    }
+                }
+                println!("{line}");
+            }
+            if n.nodes.len() > 30 {
+                println!("  ... ({} more nodes; pass --json for full output)", n.nodes.len() - 30);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_cross(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph cross <snapshot.rgraph> --left <file|@file|-|a,b> --right <file|@file|-|c,d> [--out <pairs.csv>] [--threads N] [--profile NAME] [--max-hops H] [--cost-cap C] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--json]";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.is_empty() {
+        return Err(CliError::usage(USAGE));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let mut left_spec: Option<String> = None;
+    let mut right_spec: Option<String> = None;
+    let mut out_csv: Option<PathBuf> = None;
+    let mut threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let mut spec = QuerySpec::default();
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--left" => left_spec = Some(next_val(args, &mut i, "--left")?.to_string()),
+            "--right" => right_spec = Some(next_val(args, &mut i, "--right")?.to_string()),
+            "--out" | "-o" => out_csv = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            "--threads" | "-t" => {
+                threads = parse_arg::<usize>(next_val(args, &mut i, "--threads")?, "--threads")?.max(1);
+            }
+            "--max-hops" => spec.max_hops = Some(parse_arg(next_val(args, &mut i, "--max-hops")?, "--max-hops")?),
+            "--cost-cap" => {
+                let c: f64 = parse_arg(next_val(args, &mut i, "--cost-cap")?, "--cost-cap")?;
+                spec.cost_cap = Some(validate_cost_cap(c)?);
+            }
+            "--json" => as_json = true,
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+    let named_preds = spec.borrowed_named_predicates();
+    let pred = spec.edge_predicate_with_named(&named_preds);
+    pred.validate().map_err(CliError::usage)?;
+
+    let left_raw = left_spec.ok_or_else(|| CliError::usage("missing required --left <file|@file|-|refs>"))?;
+    let right_raw = right_spec.ok_or_else(|| CliError::usage("missing required --right <file|@file|-|refs>"))?;
+    if left_raw == "-" && right_raw == "-" {
+        return Err(CliError::usage("--left and --right cannot both read from stdin ('-')"));
+    }
+    let left_refs = read_ref_list(&left_raw)?;
+    let right_refs = read_ref_list(&right_raw)?;
+
+    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    snap.warm();
+    let engine = QueryEngine::new(&snap);
+    let resolved = engine.resolve(&spec).map_err(CliError::from_engine)?;
+    let view = resolved.view(&snap, None);
+    let hops = resolved.max_hops;
+    let cap = resolved.cost_cap;
+
+    let left_resolved: Vec<(String, NodeId)> =
+        left_refs.iter().filter_map(|s| snap.resolve_ref(s).map(|id| (s.clone(), id))).collect();
+    let right_resolved: Vec<(String, NodeId)> =
+        right_refs.iter().filter_map(|s| snap.resolve_ref(s).map(|id| (s.clone(), id))).collect();
+    let flipped = pred.is_empty() && view.is_reversible() && right_resolved.len() < left_resolved.len();
+    let (src_side, dst_side) =
+        if flipped { (&right_resolved, &left_resolved) } else { (&left_resolved, &right_resolved) };
+
+    let t0 = Instant::now();
+    let dst_set: HashSet<NodeId> = dst_side.iter().map(|(_, id)| *id).collect();
+    let dst_ids: Vec<NodeId> = dst_set.iter().copied().collect();
+    let pot = if hops > 1 {
+        if pred.is_empty() {
+            Potential::build(view, &dst_ids, cap * 0.5, 65_536, 500_000)
+        } else {
+            Potential::build(view.with_filter(pred), &dst_ids, cap * 0.5, 65_536, 500_000)
+        }
+    } else {
+        None
+    };
+
+    let next_idx = AtomicUsize::new(0);
+    let workers = threads.min(src_side.len().max(1));
+    let mut per_source = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut sc = Searcher::new(snap.graph.node_count());
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= src_side.len() {
+                            break;
+                        }
+                        let (src_spec, src_id) = &src_side[idx];
+                        if pred.is_empty() {
+                            sc.run_towards_with_cancel(
+                                view,
+                                *src_id,
+                                cap,
+                                hops,
+                                Terminals::Set(&dst_set),
+                                pot.as_ref(),
+                                CancelToken::none(),
+                            );
+                        } else {
+                            sc.run_towards_with_cancel(
+                                view.with_filter(pred),
+                                *src_id,
+                                cap,
+                                hops,
+                                Terminals::Set(&dst_set),
+                                pot.as_ref(),
+                                CancelToken::none(),
+                            );
+                        }
+                        let mut hits = Vec::new();
+                        for (dst_spec, dst_id) in dst_side {
+                            if src_id == dst_id {
+                                continue;
+                            }
+                            let found = if pred.is_empty() {
+                                sc.path(view, *dst_id)
+                            } else {
+                                sc.path(view.with_filter(pred), *dst_id)
+                            };
+                            if let Some(p) = found {
+                                if flipped {
+                                    hits.push((dst_spec.clone(), src_spec.clone(), p.reversed()));
+                                } else {
+                                    hits.push((src_spec.clone(), dst_spec.clone(), p));
+                                }
+                            }
+                        }
+                        local.push((idx, hits));
+                    }
+                    local
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.join().expect("cross worker panicked"));
+        }
+        all
+    });
+
+    per_source.sort_by_key(|(idx, _)| *idx);
+    let matches: Vec<(String, String, Path)> = per_source.into_iter().flat_map(|(_, v)| v).collect();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if let Some(csv_path) = out_csv {
+        let file = File::create(&csv_path).map_err(|e| CliError::runtime(format!("{}: {e}", csv_path.display())))?;
+        let mut w = BufWriter::new(file);
+        writeln!(w, "source,target,cost,hops").map_err(|e| CliError::runtime(e.to_string()))?;
+        for (src, dst, p) in &matches {
+            writeln!(w, "{},{},{:.6},{}", csv_quote(src), csv_quote(dst), p.cost, p.len())
+                .map_err(|e| CliError::runtime(e.to_string()))?;
+        }
+        w.flush().map_err(|e| CliError::runtime(e.to_string()))?;
+    }
+
+    if as_json {
+        let items: Vec<String> = matches
+            .iter()
+            .map(|(src, dst, p)| {
+                format!(
+                    "{{\"source\":{},\"target\":{},\"path\":{}}}",
+                    json_str(src),
+                    json_str(dst),
+                    path_to_json(&snap, p, spec.include_attrs)
+                )
+            })
+            .collect();
+        println!(
+            "{{\"pairs\":{},\"matches\":{},\"elapsedMs\":{elapsed_ms:.3},\"results\":[{}]}}",
+            left_refs.len().saturating_mul(right_refs.len()),
+            matches.len(),
+            items.join(",")
+        );
+    } else {
+        for (src, dst, p) in &matches {
+            println!("{src} -> {dst}: {}", render_path_with_attrs(&snap, p, spec.include_attrs));
+        }
+        eprintln!(
+            "cross: {} x {} ({} matches, unresolved left={}, right={}) in {elapsed_ms:.2} ms ({workers} threads)",
+            left_refs.len(),
+            right_refs.len(),
+            matches.len(),
+            left_refs.len() - left_resolved.len(),
+            right_refs.len() - right_resolved.len()
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_reach(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph reach <snapshot.rgraph> <seed> [--max-hops H] [--cost-cap C] [--limit L] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--json]";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.len() < 2 {
+        return Err(CliError::usage(USAGE));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let seed_spec = &args[1];
+    let mut spec = QuerySpec { limit: Some(100), ..QuerySpec::default() };
+    let mut as_json = false;
+
+    let mut i = 2;
+    while i < args.len() {
+        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--max-hops" => spec.max_hops = Some(parse_arg(next_val(args, &mut i, "--max-hops")?, "--max-hops")?),
+            "--cost-cap" => {
+                let c: f64 = parse_arg(next_val(args, &mut i, "--cost-cap")?, "--cost-cap")?;
+                spec.cost_cap = Some(validate_cost_cap(c)?);
+            }
+            "--limit" => spec.limit = Some(parse_arg(next_val(args, &mut i, "--limit")?, "--limit")?),
+            "--json" => as_json = true,
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+    validate_spec_predicate(&spec)?;
+
+    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let engine = QueryEngine::new(&snap);
+    let seed =
+        engine.resolve_node(seed_spec).map_err(|_| CliError::runtime(format!("seed node '{seed_spec}' not found")))?;
+    let resolved = engine.resolve(&spec).map_err(CliError::from_engine)?;
+
+    let t0 = Instant::now();
+    let mut sc = Searcher::new(snap.graph.node_count());
+    let res = engine.reach(&mut sc, seed, &spec, CancelToken::none()).map_err(CliError::from_engine)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if as_json {
+        let mut items = String::new();
+        for (idx, e) in res.entries.iter().enumerate() {
+            if idx > 0 {
+                items.push(',');
+            }
+            let _ = write!(
+                items,
+                "{{\"node\":{},\"cost\":{:.6},\"hops\":{}}}",
+                node_to_json(&snap, e.node, spec.include_attrs),
+                e.cost,
+                e.hops
+            );
+        }
+        println!(
+            "{{\"count\":{},\"totalReached\":{},\"truncated\":{},\"settled\":{},\"relaxed\":{},\"elapsedMs\":{elapsed_ms:.3},\"entries\":[{items}]}}",
+            res.entries.len(),
+            res.total_reached,
+            res.truncated,
+            res.stats.settled,
+            res.stats.relaxed
+        );
+    } else {
+        println!(
+            "Reach from {} (hops={}, cap={}): {} shown / {} reached (truncated={}, {elapsed_ms:.3} ms)",
+            snap.display_node(seed),
+            resolved.max_hops,
+            resolved.cost_cap,
+            res.entries.len(),
+            res.total_reached,
+            res.truncated
+        );
+        for e in &res.entries {
+            let mut line = format!("  [hop={} cost={:.4}] {}", e.hops, e.cost, snap.display_node(e.node));
+            if spec.include_attrs {
+                let na = engine.hydrate_node_attrs(e.node);
+                if !na.is_empty() {
+                    line.push(' ');
+                    write_attrs_inline(&mut line, &na);
+                }
+            }
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_meet(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph meet <snapshot.rgraph> --seeds <file|@file|-|a,b,c> [--min-seeds M] [--limit L] [--max-hops H] [--cost-cap C] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--json]";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.is_empty() {
+        return Err(CliError::usage(USAGE));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let mut seeds_spec: Option<String> = None;
+    let mut spec = QuerySpec { min_seeds: Some(2), limit: Some(50), ..QuerySpec::default() };
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--seeds" => seeds_spec = Some(next_val(args, &mut i, "--seeds")?.to_string()),
+            "--min-seeds" => spec.min_seeds = Some(parse_arg(next_val(args, &mut i, "--min-seeds")?, "--min-seeds")?),
+            "--limit" => spec.limit = Some(parse_arg(next_val(args, &mut i, "--limit")?, "--limit")?),
+            "--max-hops" => spec.max_hops = Some(parse_arg(next_val(args, &mut i, "--max-hops")?, "--max-hops")?),
+            "--cost-cap" => {
+                let c: f64 = parse_arg(next_val(args, &mut i, "--cost-cap")?, "--cost-cap")?;
+                spec.cost_cap = Some(validate_cost_cap(c)?);
+            }
+            "--json" => as_json = true,
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+    validate_spec_predicate(&spec)?;
+
+    let raw_seeds = seeds_spec.ok_or_else(|| CliError::usage("missing required --seeds <file|@file|-|refs>"))?;
+    let seed_refs = read_ref_list(&raw_seeds)?;
+
+    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let engine = QueryEngine::new(&snap);
+    let mut seeds = Vec::with_capacity(seed_refs.len());
+    for s in &seed_refs {
+        let id = engine.resolve_node(s).map_err(|_| CliError::runtime(format!("seed node '{s}' not found")))?;
+        seeds.push(id);
+    }
+    let resolved = engine.resolve(&spec).map_err(CliError::from_engine)?;
+
+    let t0 = Instant::now();
+    let mut sc = Searcher::new(snap.graph.node_count());
+    let res = engine.meet(&mut sc, &seeds, &spec, CancelToken::none()).map_err(CliError::from_engine)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if as_json {
+        let mut items = String::new();
+        for (idx, b) in res.bridges.iter().enumerate() {
+            if idx > 0 {
+                items.push(',');
+            }
+            let mut legs = String::new();
+            for (li, &(seed_id, cost, l_hops)) in b.legs.iter().enumerate() {
+                if li > 0 {
+                    legs.push(',');
+                }
+                let _ = write!(
+                    legs,
+                    "{{\"seed\":{},\"cost\":{cost:.6},\"hops\":{l_hops}}}",
+                    node_to_json(&snap, seed_id, spec.include_attrs)
+                );
+            }
+            let _ = write!(
+                items,
+                "{{\"node\":{},\"seedsReached\":{},\"totalCost\":{:.6},\"maxCost\":{:.6},\"maxHops\":{},\"legs\":[{legs}]}}",
+                node_to_json(&snap, b.node, spec.include_attrs),
+                b.seeds_reached,
+                b.total_cost,
+                b.max_cost,
+                b.max_hops
+            );
+        }
+        println!(
+            "{{\"count\":{},\"settled\":{},\"relaxed\":{},\"elapsedMs\":{elapsed_ms:.3},\"bridges\":[{items}]}}",
+            res.bridges.len(),
+            res.stats.settled,
+            res.stats.relaxed
+        );
+    } else {
+        println!(
+            "Meet across {} seeds (min_seeds={}, hops={}, cap={}): {} bridges ({elapsed_ms:.3} ms)",
+            seeds.len(),
+            spec.min_seeds.unwrap_or(2),
+            resolved.max_hops,
+            resolved.cost_cap,
+            res.bridges.len()
+        );
+        for b in &res.bridges {
+            let mut line = format!(
+                "  [seeds={}/{} total_cost={:.4} max_cost={:.4} max_hops={}] {}",
+                b.seeds_reached,
+                seeds.len(),
+                b.total_cost,
+                b.max_cost,
+                b.max_hops,
+                snap.display_node(b.node)
+            );
+            if spec.include_attrs {
+                let na = engine.hydrate_node_attrs(b.node);
+                if !na.is_empty() {
+                    line.push(' ');
+                    write_attrs_inline(&mut line, &na);
+                }
+            }
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_cycles(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph cycles <snapshot.rgraph> <seed> [--min-hops A] [--max-hops B] [--cost-cap C] [--limit L] [--budget B] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--format text|json|dot|mermaid] [--json]";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.len() < 2 {
+        return Err(CliError::usage(USAGE));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let seed_spec = &args[1];
+    let mut spec = QuerySpec { min_hops: Some(2), limit: Some(20), budget: Some(0), ..QuerySpec::default() };
+    let mut out_fmt = OutputFormat::Text;
+
+    let mut i = 2;
+    while i < args.len() {
+        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--min-hops" => spec.min_hops = Some(parse_arg(next_val(args, &mut i, "--min-hops")?, "--min-hops")?),
+            "--max-hops" => spec.max_hops = Some(parse_arg(next_val(args, &mut i, "--max-hops")?, "--max-hops")?),
+            "--cost-cap" => {
+                let c: f64 = parse_arg(next_val(args, &mut i, "--cost-cap")?, "--cost-cap")?;
+                spec.cost_cap = Some(validate_cost_cap(c)?);
+            }
+            "--limit" => spec.limit = Some(parse_arg(next_val(args, &mut i, "--limit")?, "--limit")?),
+            "--budget" => spec.budget = Some(parse_arg(next_val(args, &mut i, "--budget")?, "--budget")?),
+            "--json" => out_fmt = OutputFormat::Json,
+            "--format" | "-f" => out_fmt = OutputFormat::parse(next_val(args, &mut i, "--format")?)?,
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+    validate_spec_predicate(&spec)?;
+
+    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let engine = QueryEngine::new(&snap);
+    let seed =
+        engine.resolve_node(seed_spec).map_err(|_| CliError::runtime(format!("seed node '{seed_spec}' not found")))?;
+
+    let t0 = Instant::now();
+    let res = engine.cycles(seed, &spec, CancelToken::none()).map_err(CliError::from_engine)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    match out_fmt {
+        OutputFormat::Json => {
+            let items: Vec<String> = res.cycles.iter().map(|p| path_to_json(&snap, p, spec.include_attrs)).collect();
+            println!(
+                "{{\"count\":{},\"truncated\":{},\"relaxed\":{},\"elapsedMs\":{elapsed_ms:.3},\"cycles\":[{}]}}",
+                res.cycles.len(),
+                res.truncated,
+                res.relaxed,
+                items.join(",")
+            );
+        }
+        OutputFormat::Dot => print!("{}", paths_to_dot(&snap, &res.cycles)),
+        OutputFormat::Mermaid => print!("{}", paths_to_mermaid(&snap, &res.cycles)),
+        OutputFormat::Text => {
+            if res.cycles.is_empty() {
+                println!("No cycles found.");
+            } else {
+                for (idx, p) in res.cycles.iter().enumerate() {
+                    println!("#{} {}", idx + 1, render_path_with_attrs(&snap, p, spec.include_attrs));
+                }
+            }
+            eprintln!(
+                "stats: cycles={}, truncated={}, relaxed={}, elapsed={elapsed_ms:.3} ms",
+                res.cycles.len(),
+                res.truncated,
+                res.relaxed
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_ppr(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph ppr <snapshot.rgraph> --seeds <file|@file|-|a,b> [--alpha 0.15] [--eps 1e-4] [--max-pushes 200000] [--limit 25] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--json]";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.is_empty() {
+        return Err(CliError::usage(USAGE));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let mut seeds_spec: Option<String> = None;
+    let mut alpha = 0.15f64;
+    let mut eps = 1e-4f64;
+    let mut spec = QuerySpec {
+        alpha: Some(alpha),
+        eps: Some(eps),
+        max_pushes: Some(200_000),
+        limit: Some(25),
+        ..QuerySpec::default()
+    };
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--seeds" => seeds_spec = Some(next_val(args, &mut i, "--seeds")?.to_string()),
+            "--alpha" => {
+                alpha = parse_arg(next_val(args, &mut i, "--alpha")?, "--alpha")?;
+                if !(alpha > 0.0 && alpha < 1.0) {
+                    return Err(CliError::usage(format!("--alpha must be in (0, 1), got {alpha}")));
+                }
+                spec.alpha = Some(alpha);
+            }
+            "--eps" => {
+                eps = parse_arg(next_val(args, &mut i, "--eps")?, "--eps")?;
+                if !eps.is_finite() || eps <= 0.0 {
+                    return Err(CliError::usage(format!("--eps must be finite and > 0, got {eps}")));
+                }
+                spec.eps = Some(eps);
+            }
+            "--max-pushes" => {
+                spec.max_pushes = Some(parse_arg(next_val(args, &mut i, "--max-pushes")?, "--max-pushes")?);
+            }
+            "--limit" => spec.limit = Some(parse_arg(next_val(args, &mut i, "--limit")?, "--limit")?),
+            "--json" => as_json = true,
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+    validate_spec_predicate(&spec)?;
+
+    let raw_seeds = seeds_spec.ok_or_else(|| CliError::usage("missing required --seeds <file|@file|-|refs>"))?;
+    let seed_refs = read_ref_list(&raw_seeds)?;
+
+    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let engine = QueryEngine::new(&snap);
+    let mut seeds = Vec::with_capacity(seed_refs.len());
+    for s in &seed_refs {
+        let id = engine.resolve_node(s).map_err(|_| CliError::runtime(format!("seed node '{s}' not found")))?;
+        seeds.push(id);
+    }
+
+    let t0 = Instant::now();
+    let res = engine.ppr(&seeds, &spec, CancelToken::none()).map_err(CliError::from_engine)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if as_json {
+        let mut items = String::new();
+        for (idx, &(node, score)) in res.scores.iter().enumerate() {
+            if idx > 0 {
+                items.push(',');
+            }
+            let _ =
+                write!(items, "{{\"node\":{},\"score\":{score:.8}}}", node_to_json(&snap, node, spec.include_attrs));
+        }
+        println!(
+            "{{\"count\":{},\"pushes\":{},\"residualSum\":{:.8},\"elapsedMs\":{elapsed_ms:.3},\"scores\":[{items}]}}",
+            res.scores.len(),
+            res.pushes,
+            res.residual_sum
+        );
+    } else {
+        println!(
+            "PPR ({} seeds, alpha={alpha}, eps={eps}): {} ranked, pushes={}, residual={:.6} ({elapsed_ms:.3} ms)",
+            seeds.len(),
+            res.scores.len(),
+            res.pushes,
+            res.residual_sum
+        );
+        for (rank, &(node, score)) in res.scores.iter().enumerate() {
+            let mut line = format!("  #{:<3} score={score:.6}  {}", rank + 1, snap.display_node(node));
+            if spec.include_attrs {
+                let na = engine.hydrate_node_attrs(node);
+                if !na.is_empty() {
+                    line.push(' ');
+                    write_attrs_inline(&mut line, &na);
+                }
+            }
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_components(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph components <snapshot.rgraph> [--profile NAME] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--top N] [--json]";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.is_empty() {
+        return Err(CliError::usage(USAGE));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let mut spec = QuerySpec::default();
+    let mut top = 10usize;
+    let mut as_json = false;
+    let mut i = 1;
+    while i < args.len() {
+        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--top" => top = parse_arg(next_val(args, &mut i, "--top")?, "--top")?,
+            "--json" => as_json = true,
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+    validate_spec_predicate(&spec)?;
+
+    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let engine = QueryEngine::new(&snap);
+    let t0 = Instant::now();
+    let comp = engine
+        .components(&spec, CancelToken::none())
+        .map_err(CliError::from_engine)?
+        .ok_or_else(|| CliError::runtime("query cancelled"))?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if as_json {
+        println!("{}", components_to_json(&snap, &comp, top, elapsed_ms));
+    } else {
+        print!("{}", render_components(&snap, &comp, top));
+        eprintln!("computed in {elapsed_ms:.2} ms");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_bench(args: &[String]) -> CliResult {
+    const USAGE: &str = "USAGE: rgraph bench <snapshot.rgraph> [--queries N] [--profile NAME] [--max-hops H] [--cost-cap C] [-k|--k K] [--seed S]";
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.is_empty() {
+        return Err(CliError::usage(USAGE));
+    }
+    let snap_path = PathBuf::from(&args[0]);
+    let mut queries = 100usize;
+    let mut spec = QuerySpec { max_candidates: Some(50), ..QuerySpec::default() };
+    let mut k = 3usize;
+    let mut seed = 7u64;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--queries" | "-q" => queries = parse_arg(next_val(args, &mut i, "--queries")?, "--queries")?,
+            "--profile" => spec.profile = Some(next_val(args, &mut i, "--profile")?.to_string()),
+            "--max-hops" => spec.max_hops = Some(parse_arg(next_val(args, &mut i, "--max-hops")?, "--max-hops")?),
+            "--cost-cap" => {
+                let c: f64 = parse_arg(next_val(args, &mut i, "--cost-cap")?, "--cost-cap")?;
+                spec.cost_cap = Some(validate_cost_cap(c)?);
+            }
+            "-k" | "--k" => k = parse_arg(next_val(args, &mut i, "-k")?, "-k")?,
+            "--seed" => seed = parse_arg(next_val(args, &mut i, "--seed")?, "--seed")?,
+            other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+
+    let t_open = Instant::now();
+    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    snap.warm();
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+    let engine = QueryEngine::new(&snap);
+    let resolved = engine.resolve(&spec).map_err(CliError::from_engine)?;
+    let n = snap.graph.node_count();
+    if n < 2 {
+        return Err(CliError::runtime("snapshot has fewer than 2 nodes"));
+    }
+
+    let mut sc = Searcher::new(n);
+    let mut rng = seed;
+    let mut next_u64 = || {
+        rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+
+    let pairs: Vec<(u32, u32)> = (0..queries)
+        .map(|_| {
+            let a = (next_u64() as usize % n) as u32;
+            let mut b = (next_u64() as usize % n) as u32;
+            if a == b {
+                b = ((b as usize + 1) % n) as u32;
+            }
+            (a, b)
+        })
+        .collect();
+
+    let mut pair_lat_us = Vec::with_capacity(queries);
+    let mut pair_found = 0usize;
+    let mut total_settled = 0u64;
+    let t_pair = Instant::now();
+    for &(a, b) in &pairs {
+        let ts = Instant::now();
+        let (path, st) = engine.pair(&mut sc, a, b, &spec, CancelToken::none()).map_err(CliError::from_engine)?;
+        if path.is_some() {
+            pair_found += 1;
+        }
+        total_settled += st.settled;
+        pair_lat_us.push(ts.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    let pair_total_ms = t_pair.elapsed().as_secs_f64() * 1000.0;
+    pair_lat_us.sort_by(f64::total_cmp);
+
+    let mut yen_lat_us = Vec::with_capacity(queries);
+    let mut yen_paths = 0usize;
+    let t_yen = Instant::now();
+    for &(a, b) in &pairs {
+        let ts = Instant::now();
+        let (paths, _) = engine.yens(&mut sc, a, b, k, &spec, CancelToken::none()).map_err(CliError::from_engine)?;
+        yen_paths += paths.len();
+        yen_lat_us.push(ts.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    let yen_total_ms = t_yen.elapsed().as_secs_f64() * 1000.0;
+    yen_lat_us.sort_by(f64::total_cmp);
+
+    let pct = |xs: &[f64], p: f64| -> f64 {
+        if xs.is_empty() {
+            return 0.0;
+        }
+        let idx = (((xs.len() - 1) as f64) * p).round() as usize;
+        xs[idx.min(xs.len() - 1)]
+    };
+
+    println!(
+        "Benchmark: {} nodes, {} edges (open+warm {:.1} ms)",
+        snap.provenance.node_count, snap.provenance.edge_count, open_ms
+    );
+    println!(
+        "Profile: {} (max_hops={}, cost_cap={}, queries={queries})",
+        resolved.profile.name, resolved.max_hops, resolved.cost_cap
+    );
+    println!(
+        "  Pair search : found={pair_found}/{queries}, avg_settled={:.1}, p50={:.2} ms, p95={:.2} ms, p99={:.2} ms, total={pair_total_ms:.1} ms",
+        total_settled as f64 / queries.max(1) as f64,
+        pct(&pair_lat_us, 0.50) / 1000.0,
+        pct(&pair_lat_us, 0.95) / 1000.0,
+        pct(&pair_lat_us, 0.99) / 1000.0,
+    );
+    println!(
+        "  Yen (k={k})   : total_paths={yen_paths}, p50={:.2} ms, p95={:.2} ms, p99={:.2} ms, total={yen_total_ms:.1} ms",
+        pct(&yen_lat_us, 0.50) / 1000.0,
+        pct(&yen_lat_us, 0.95) / 1000.0,
+        pct(&yen_lat_us, 0.99) / 1000.0,
+    );
+    Ok(())
+}

@@ -1,0 +1,76 @@
+# Declarative rgraph schema for EU TED (Tenders Electronic Daily) 2023
+# Contract Award Notices weighted procurement graph.
+#
+# Edge weight note:
+#   `AWARDED_TO` edges carry an explicit per-edge weight computed from the
+#   aggregated EUR contract value (larger awards yield lower traversal cost,
+#   making high-value procurement channels cheaper to surface).
+
+[model]
+degree_penalty_alpha = 0.45
+tie_break_eps = 1e-6
+
+[[labels]]
+name = "Buyer"
+penalized = true
+
+[[labels]]
+name = "Supplier"
+penalized = false
+
+[[labels]]
+name = "Sector"
+penalized = true
+
+[[labels]]
+name = "Region"
+penalized = true
+
+[[edge_types]]
+name = "AWARDED_TO"
+weight = 2.0
+reverse_weight = 2.0
+directed = true
+
+[[edge_types]]
+name = "CO_AWARDED"
+weight = 1.2
+directed = false
+
+[[edge_types]]
+name = "IN_SECTOR"
+weight = 3.0
+directed = true
+
+[[edge_types]]
+name = "IN_REGION"
+weight = 3.2
+directed = true
+
+[[profiles]]
+name = "default"
+allowed_types = "*"
+direction = "undirected"
+hub_threshold = 5000
+max_hops = 6
+default_cost_cap = 18.0
+exempt_endpoints = true
+mass_limits = { IN_SECTOR = 200, IN_REGION = 300 }
+
+[[profiles]]
+name = "contracts"
+allowed_types = ["AWARDED_TO", "CO_AWARDED"]
+direction = "undirected"
+hub_threshold = 5000
+max_hops = 6
+default_cost_cap = 16.0
+exempt_endpoints = true
+
+[[profiles]]
+name = "directed_awards"
+allowed_types = ["AWARDED_TO", "CO_AWARDED"]
+direction = "schema"
+hub_threshold = 5000
+max_hops = 5
+default_cost_cap = 15.0
+exempt_endpoints = true

@@ -1,0 +1,860 @@
+//! WebAssembly bindings (`wasm-bindgen`) for zero-server in-browser graph queries over
+//! `RGRAPH01` snapshots loaded via `fetch` + `DecompressionStream("gzip")`.
+//!
+//! `rgraph-core` is compiled with `default-features = false` (zero external dependencies,
+//! buffer-backed `Region<T>` over `Arc<[u8]>`). All query execution, profile resolution,
+//! predicate/temporal/hop-template dispatch, and `DeltaOverlay` composition delegate to
+//! [`rgraph_core::engine::QueryEngine`].
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use rgraph_core::delta::DeltaOverlay;
+use rgraph_core::engine::{DeltaMutation, QueryEngine, QuerySpec, delta_stats_to_json};
+use rgraph_core::graph::{CancelToken, NodeId};
+use rgraph_core::pack::open_snapshot_from_bytes;
+use rgraph_core::report;
+use rgraph_core::search::Searcher;
+use rgraph_core::snapshot::Snapshot;
+use wasm_bindgen::prelude::*;
+
+/// Browser-callable `RGRAPH01` snapshot backed by an in-memory `Arc<[u8]>`
+/// buffer, a reusable single-threaded [`Searcher`] arena, and an optional in-memory
+/// [`DeltaOverlay`] for live edge/node mutations.
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct WasmSnapshot {
+    snap: Snapshot,
+    searcher: RefCell<Searcher>,
+    delta: RefCell<DeltaOverlay>,
+}
+
+impl WasmSnapshot {
+    /// Construct a [`WasmSnapshot`] directly from an in-memory `RGRAPH01` byte buffer.
+    ///
+    /// Callable on native targets (including unit tests) without invoking JS host imports.
+    pub fn from_shared_bytes(bytes: Arc<[u8]>, verify: bool) -> Result<Self, String> {
+        let snap = open_snapshot_from_bytes(bytes, verify).map_err(|e| e.to_string())?;
+        let searcher = RefCell::new(Searcher::new(snap.graph.node_count()));
+        Ok(Self { snap, searcher, delta: RefCell::new(DeltaOverlay::new()) })
+    }
+
+    fn parse_opts(opts_json: Option<&str>) -> Result<QuerySpec, String> {
+        QuerySpec::from_json(opts_json).map_err(|e| e.to_string())
+    }
+
+    fn apply_delta_json_inner(&self, mutation_json: &str) -> Result<String, String> {
+        let mutation = DeltaMutation::from_json(mutation_json).map_err(|e| e.to_string())?;
+        let mut delta = self.delta.borrow_mut();
+        let next = mutation.apply_to(&self.snap, &delta).map_err(|e| e.to_string())?;
+        let stats = delta_stats_to_json(&next.stats());
+        *delta = next;
+        Ok(stats)
+    }
+
+    fn delta_stats_json_inner(&self) -> String {
+        let delta = self.delta.borrow();
+        delta_stats_to_json(&delta.stats())
+    }
+
+    fn clear_delta_inner(&self) {
+        self.delta.borrow_mut().clear();
+    }
+
+    fn node_json_inner(&self, node_id: NodeId, include_attrs: bool) -> Result<String, String> {
+        let delta = self.delta.borrow();
+        let engine = QueryEngine::new(&self.snap).with_delta(&delta);
+        engine.node_json(node_id, include_attrs).map_err(|e| e.to_string())
+    }
+
+    fn search_nodes_json_inner(
+        &self,
+        query: &str,
+        label: Option<&str>,
+        limit: u32,
+        sort_by_degree: bool,
+        include_attrs: bool,
+    ) -> Result<String, String> {
+        let delta = self.delta.borrow();
+        let engine = QueryEngine::new(&self.snap).with_delta(&delta);
+        let lim = if limit == 0 { 20 } else { limit as usize };
+        engine
+            .search_nodes_json(query, label, lim, sort_by_degree, include_attrs, CancelToken::none())
+            .map_err(|e| e.to_string())
+    }
+
+    fn pair_with_spec(&self, source: NodeId, target: NodeId, spec: &QuerySpec) -> Result<String, String> {
+        let delta = self.delta.borrow();
+        let engine = QueryEngine::new(&self.snap).with_delta(&delta);
+        let mut sc = self.searcher.borrow_mut();
+        engine.pair_json(&mut sc, source, target, spec, CancelToken::none()).map_err(|e| e.to_string())
+    }
+
+    fn yens_with_spec(&self, source: NodeId, target: NodeId, k: u32, spec: &QuerySpec) -> Result<String, String> {
+        let delta = self.delta.borrow();
+        let engine = QueryEngine::new(&self.snap).with_delta(&delta);
+        let mut sc = self.searcher.borrow_mut();
+        engine
+            .yens_json(&mut sc, source, target, k.max(1) as usize, spec, CancelToken::none())
+            .map_err(|e| e.to_string())
+    }
+
+    fn enumerate_with_spec(
+        &self,
+        source: NodeId,
+        target: NodeId,
+        shortest_only: bool,
+        spec: &QuerySpec,
+    ) -> Result<String, String> {
+        let delta = self.delta.borrow();
+        let engine = QueryEngine::new(&self.snap).with_delta(&delta);
+        engine.enumerate_json(source, target, shortest_only, spec, CancelToken::none()).map_err(|e| e.to_string())
+    }
+
+    fn expand_with_spec(&self, source: NodeId, depth: u8, limit: u32, spec: &QuerySpec) -> Result<String, String> {
+        let delta = self.delta.borrow();
+        let engine = QueryEngine::new(&self.snap).with_delta(&delta);
+        let mut merged = spec.clone();
+        if limit != 0 {
+            merged.limit = Some(limit as usize);
+        } else if merged.limit.is_none() {
+            merged.limit = Some(200);
+        }
+        engine.expand_json(source, depth, &merged, CancelToken::none()).map_err(|e| e.to_string())
+    }
+
+    fn reach_with_spec(&self, source: NodeId, spec: &QuerySpec) -> Result<String, String> {
+        let delta = self.delta.borrow();
+        let engine = QueryEngine::new(&self.snap).with_delta(&delta);
+        let mut sc = self.searcher.borrow_mut();
+        engine.reach_json(&mut sc, source, spec, CancelToken::none()).map_err(|e| e.to_string())
+    }
+
+    fn meet_with_spec(&self, seeds: &[NodeId], spec: &QuerySpec) -> Result<String, String> {
+        let delta = self.delta.borrow();
+        let engine = QueryEngine::new(&self.snap).with_delta(&delta);
+        let mut sc = self.searcher.borrow_mut();
+        engine.meet_json(&mut sc, seeds, spec, CancelToken::none()).map_err(|e| e.to_string())
+    }
+
+    fn cycles_with_spec(&self, seed: NodeId, spec: &QuerySpec) -> Result<String, String> {
+        let delta = self.delta.borrow();
+        let engine = QueryEngine::new(&self.snap).with_delta(&delta);
+        engine.cycles_json(seed, spec, CancelToken::none()).map_err(|e| e.to_string())
+    }
+
+    fn ppr_with_spec(&self, seeds: &[NodeId], spec: &QuerySpec) -> Result<String, String> {
+        let delta = self.delta.borrow();
+        let engine = QueryEngine::new(&self.snap).with_delta(&delta);
+        engine.ppr_json(seeds, spec, CancelToken::none()).map_err(|e| e.to_string())
+    }
+
+    fn components_with_spec(&self, top: u32, spec: &QuerySpec) -> Result<String, String> {
+        let delta = self.delta.borrow();
+        let engine = QueryEngine::new(&self.snap).with_delta(&delta);
+        let top_n = if top == 0 { 10 } else { top as usize };
+        engine.components_json(top_n, spec, 0.0, CancelToken::none()).map_err(|e| e.to_string())
+    }
+
+    fn pair_json_inner(
+        &self,
+        source: NodeId,
+        target: NodeId,
+        profile: Option<&str>,
+        max_hops: Option<u8>,
+        cost_cap: Option<f64>,
+        include_attrs: bool,
+    ) -> Result<String, String> {
+        let spec = QuerySpec {
+            profile: profile.map(str::to_owned),
+            max_hops,
+            cost_cap,
+            include_attrs,
+            ..QuerySpec::default()
+        };
+        self.pair_with_spec(source, target, &spec)
+    }
+
+    fn yens_json_inner(
+        &self,
+        source: NodeId,
+        target: NodeId,
+        k: u32,
+        profile: Option<&str>,
+        max_hops: Option<u8>,
+        cost_cap: Option<f64>,
+        include_attrs: bool,
+    ) -> Result<String, String> {
+        let spec = QuerySpec {
+            profile: profile.map(str::to_owned),
+            max_hops,
+            cost_cap,
+            include_attrs,
+            ..QuerySpec::default()
+        };
+        self.yens_with_spec(source, target, k, &spec)
+    }
+
+    fn shortest_json_inner(
+        &self,
+        source: NodeId,
+        target: NodeId,
+        profile: Option<&str>,
+        min_hops: u8,
+        max_hops: Option<u8>,
+        limit: u32,
+        include_attrs: bool,
+    ) -> Result<String, String> {
+        let spec = QuerySpec {
+            profile: profile.map(str::to_owned),
+            min_hops: Some(min_hops.max(1)),
+            max_hops,
+            limit: Some(if limit == 0 { 50 } else { limit as usize }),
+            include_attrs,
+            ..QuerySpec::default()
+        };
+        self.enumerate_with_spec(source, target, true, &spec)
+    }
+
+    fn pattern_json_inner(
+        &self,
+        source: NodeId,
+        target: NodeId,
+        profile: Option<&str>,
+        min_hops: u8,
+        max_hops: Option<u8>,
+        limit: u32,
+        include_attrs: bool,
+    ) -> Result<String, String> {
+        let spec = QuerySpec {
+            profile: profile.map(str::to_owned),
+            min_hops: Some(min_hops.max(1)),
+            max_hops,
+            limit: Some(if limit == 0 { 50 } else { limit as usize }),
+            include_attrs,
+            ..QuerySpec::default()
+        };
+        self.enumerate_with_spec(source, target, false, &spec)
+    }
+
+    fn expand_json_inner(
+        &self,
+        source: NodeId,
+        depth: u8,
+        limit: u32,
+        profile: Option<&str>,
+        include_attrs: bool,
+    ) -> Result<String, String> {
+        let spec = QuerySpec { profile: profile.map(str::to_owned), include_attrs, ..QuerySpec::default() };
+        self.expand_with_spec(source, depth, limit, &spec)
+    }
+
+    fn reach_json_inner(
+        &self,
+        source: NodeId,
+        profile: Option<&str>,
+        max_hops: Option<u8>,
+        cost_cap: Option<f64>,
+        limit: u32,
+        include_attrs: bool,
+    ) -> Result<String, String> {
+        let spec = QuerySpec {
+            profile: profile.map(str::to_owned),
+            max_hops,
+            cost_cap,
+            limit: Some(if limit == 0 { 200 } else { limit as usize }),
+            include_attrs,
+            ..QuerySpec::default()
+        };
+        self.reach_with_spec(source, &spec)
+    }
+
+    fn meet_json_inner(
+        &self,
+        seeds: &[NodeId],
+        profile: Option<&str>,
+        max_hops: Option<u8>,
+        cost_cap: Option<f64>,
+        min_seeds: u32,
+        limit: u32,
+        include_attrs: bool,
+    ) -> Result<String, String> {
+        let spec = QuerySpec {
+            profile: profile.map(str::to_owned),
+            max_hops,
+            cost_cap,
+            min_seeds: Some(min_seeds.max(2) as usize),
+            limit: Some(if limit == 0 { 100 } else { limit as usize }),
+            include_attrs,
+            ..QuerySpec::default()
+        };
+        self.meet_with_spec(seeds, &spec)
+    }
+
+    fn cycles_json_inner(
+        &self,
+        seed: NodeId,
+        profile: Option<&str>,
+        min_hops: u8,
+        max_hops: Option<u8>,
+        cost_cap: Option<f64>,
+        limit: u32,
+        include_attrs: bool,
+    ) -> Result<String, String> {
+        let spec = QuerySpec {
+            profile: profile.map(str::to_owned),
+            min_hops: Some(min_hops.max(2)),
+            max_hops,
+            cost_cap,
+            limit: Some(if limit == 0 { 50 } else { limit as usize }),
+            include_attrs,
+            ..QuerySpec::default()
+        };
+        self.cycles_with_spec(seed, &spec)
+    }
+
+    fn ppr_json_inner(
+        &self,
+        seeds: &[NodeId],
+        profile: Option<&str>,
+        alpha: Option<f64>,
+        eps: Option<f64>,
+        limit: u32,
+        include_attrs: bool,
+    ) -> Result<String, String> {
+        let spec = QuerySpec {
+            profile: profile.map(str::to_owned),
+            alpha,
+            eps,
+            limit: Some(if limit == 0 { 50 } else { limit as usize }),
+            include_attrs,
+            ..QuerySpec::default()
+        };
+        self.ppr_with_spec(seeds, &spec)
+    }
+
+    fn components_json_inner(&self, top: u32, profile: Option<&str>) -> Result<String, String> {
+        let spec = QuerySpec { profile: profile.map(str::to_owned), ..QuerySpec::default() };
+        self.components_with_spec(top, &spec)
+    }
+}
+
+fn to_js_err(msg: &str) -> JsValue {
+    JsValue::from_str(msg)
+}
+
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+impl WasmSnapshot {
+    /// Load an `RGRAPH01` binary snapshot from a `Uint8Array`, taking ownership of
+    /// the transferred buffer so it is released immediately once converted into shared storage.
+    #[wasm_bindgen(js_name = fromBytes)]
+    pub fn from_bytes(bytes: Vec<u8>, verify: bool) -> Result<Self, JsValue> {
+        let shared: Arc<[u8]> = Arc::from(bytes);
+        Self::from_shared_bytes(shared, verify).map_err(|e| to_js_err(&e))
+    }
+
+    /// Number of nodes in the snapshot.
+    #[must_use]
+    #[wasm_bindgen(js_name = nodeCount)]
+    pub fn node_count(&self) -> u32 {
+        self.snap.provenance.node_count
+    }
+
+    /// Number of stored edges in the snapshot.
+    #[must_use]
+    #[wasm_bindgen(js_name = edgeCount)]
+    pub fn edge_count(&self) -> u64 {
+        self.snap.provenance.edge_count
+    }
+
+    /// Return the embedded schema as a JSON string.
+    #[must_use]
+    #[wasm_bindgen(js_name = schemaJson)]
+    pub fn schema_json(&self) -> String {
+        report::schema_to_json(&self.snap.schema)
+    }
+
+    /// Return snapshot provenance, memory footprint, and schema as a JSON string.
+    #[must_use]
+    #[wasm_bindgen(js_name = infoJson)]
+    pub fn info_json(&self) -> String {
+        report::snapshot_summary_to_json(&self.snap)
+    }
+
+    /// Resolve `"Label:key"`, a raw key, or `"#id"` to a dense node id (`-1` if not found).
+    #[must_use]
+    #[wasm_bindgen(js_name = resolveRef)]
+    pub fn resolve_ref(&self, spec: &str) -> i64 {
+        self.snap.resolve_ref(spec).map_or(-1, i64::from)
+    }
+
+    /// Transactionally apply a JSON [`DeltaMutation`] (`addEdges`, `deleteEdges`, `patchNodes`)
+    /// to this snapshot's live in-memory [`DeltaOverlay`], returning updated delta stats JSON.
+    #[wasm_bindgen(js_name = applyDeltaJson)]
+    pub fn apply_delta_json(&self, mutation_json: &str) -> Result<String, JsValue> {
+        self.apply_delta_json_inner(mutation_json).map_err(|e| to_js_err(&e))
+    }
+
+    /// Return current in-memory [`DeltaOverlay`] statistics as a JSON string.
+    #[must_use]
+    #[wasm_bindgen(js_name = deltaStatsJson)]
+    pub fn delta_stats_json(&self) -> String {
+        self.delta_stats_json_inner()
+    }
+
+    /// Clear all live mutations from this snapshot's in-memory [`DeltaOverlay`].
+    #[wasm_bindgen(js_name = clearDelta)]
+    pub fn clear_delta(&self) {
+        self.clear_delta_inner();
+    }
+
+    /// Return one node (with optional attributes, including live delta patches) as a JSON string.
+    #[wasm_bindgen(js_name = nodeJson)]
+    pub fn node_json(&self, node_id: u32, include_attrs: bool) -> Result<String, JsValue> {
+        self.node_json_inner(node_id, include_attrs).map_err(|e| to_js_err(&e))
+    }
+
+    /// Case-insensitive substring search over node keys and display names, returning a JSON array.
+    #[wasm_bindgen(js_name = searchNodesJson)]
+    pub fn search_nodes_json(
+        &self,
+        query: &str,
+        label: Option<String>,
+        limit: u32,
+        sort_by_degree: bool,
+        include_attrs: bool,
+    ) -> Result<String, JsValue> {
+        self.search_nodes_json_inner(query, label.as_deref(), limit, sort_by_degree, include_attrs)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Run a hop-constrained weighted shortest-path query (`source -> target`).
+    #[wasm_bindgen(js_name = pairJson)]
+    pub fn pair_json(
+        &self,
+        source: u32,
+        target: u32,
+        profile: Option<String>,
+        max_hops: Option<u8>,
+        cost_cap: Option<f64>,
+        include_attrs: bool,
+    ) -> Result<String, JsValue> {
+        self.pair_json_inner(source, target, profile.as_deref(), max_hops, cost_cap, include_attrs)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Run a weighted shortest-path query with a full JSON options object supporting
+    /// `predicate`, `temporal`, `hopTemplate`, `direction`, `edgeTypes`, `allowedLabels`,
+    /// `excludeLabels`, `hubThreshold`, and active [`DeltaOverlay`] mutations.
+    #[wasm_bindgen(js_name = pairWithOptsJson)]
+    pub fn pair_with_opts_json(&self, source: u32, target: u32, opts_json: Option<String>) -> Result<String, JsValue> {
+        let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
+        self.pair_with_spec(source, target, &spec).map_err(|e| to_js_err(&e))
+    }
+
+    /// Run Yen's `k`-shortest simple paths query (`source -> target`).
+    #[wasm_bindgen(js_name = yensJson)]
+    pub fn yens_json(
+        &self,
+        source: u32,
+        target: u32,
+        k: u32,
+        profile: Option<String>,
+        max_hops: Option<u8>,
+        cost_cap: Option<f64>,
+        include_attrs: bool,
+    ) -> Result<String, JsValue> {
+        self.yens_json_inner(source, target, k, profile.as_deref(), max_hops, cost_cap, include_attrs)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Run Yen's `k`-shortest simple paths query with a full JSON options object.
+    #[wasm_bindgen(js_name = yensWithOptsJson)]
+    pub fn yens_with_opts_json(
+        &self,
+        source: u32,
+        target: u32,
+        k: u32,
+        opts_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
+        self.yens_with_spec(source, target, k, &spec).map_err(|e| to_js_err(&e))
+    }
+
+    /// Enumerate all minimum-hop shortest simple paths (`source -> target`).
+    #[wasm_bindgen(js_name = shortestJson)]
+    pub fn shortest_json(
+        &self,
+        source: u32,
+        target: u32,
+        profile: Option<String>,
+        min_hops: u8,
+        max_hops: Option<u8>,
+        limit: u32,
+        include_attrs: bool,
+    ) -> Result<String, JsValue> {
+        self.shortest_json_inner(source, target, profile.as_deref(), min_hops, max_hops, limit, include_attrs)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Enumerate all minimum-hop shortest simple paths with a full JSON options object.
+    #[wasm_bindgen(js_name = shortestWithOptsJson)]
+    pub fn shortest_with_opts_json(
+        &self,
+        source: u32,
+        target: u32,
+        opts_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
+        self.enumerate_with_spec(source, target, true, &spec).map_err(|e| to_js_err(&e))
+    }
+
+    /// Enumerate simple paths within `[min_hops..=max_hops]` (`source -> target`).
+    #[wasm_bindgen(js_name = patternJson)]
+    pub fn pattern_json(
+        &self,
+        source: u32,
+        target: u32,
+        profile: Option<String>,
+        min_hops: u8,
+        max_hops: Option<u8>,
+        limit: u32,
+        include_attrs: bool,
+    ) -> Result<String, JsValue> {
+        self.pattern_json_inner(source, target, profile.as_deref(), min_hops, max_hops, limit, include_attrs)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Enumerate simple paths within `[min_hops..=max_hops]` with a full JSON options object.
+    #[wasm_bindgen(js_name = patternWithOptsJson)]
+    pub fn pattern_with_opts_json(
+        &self,
+        source: u32,
+        target: u32,
+        opts_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
+        self.enumerate_with_spec(source, target, false, &spec).map_err(|e| to_js_err(&e))
+    }
+
+    /// Expand the deterministic `depth`-hop induced neighbourhood around `source`.
+    #[wasm_bindgen(js_name = expandJson)]
+    pub fn expand_json(
+        &self,
+        source: u32,
+        depth: u8,
+        limit: u32,
+        profile: Option<String>,
+        include_attrs: bool,
+    ) -> Result<String, JsValue> {
+        self.expand_json_inner(source, depth, limit, profile.as_deref(), include_attrs).map_err(|e| to_js_err(&e))
+    }
+
+    /// Expand the deterministic `depth`-hop induced neighbourhood with a full JSON options object.
+    #[wasm_bindgen(js_name = expandWithOptsJson)]
+    pub fn expand_with_opts_json(
+        &self,
+        source: u32,
+        depth: u8,
+        limit: u32,
+        opts_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
+        self.expand_with_spec(source, depth, limit, &spec).map_err(|e| to_js_err(&e))
+    }
+
+    /// Run bounded single-source shortest-path reachability from `source`.
+    #[wasm_bindgen(js_name = reachJson)]
+    pub fn reach_json(
+        &self,
+        source: u32,
+        profile: Option<String>,
+        max_hops: Option<u8>,
+        cost_cap: Option<f64>,
+        limit: u32,
+        include_attrs: bool,
+    ) -> Result<String, JsValue> {
+        self.reach_json_inner(source, profile.as_deref(), max_hops, cost_cap, limit, include_attrs)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Run bounded single-source reachability with a full JSON options object.
+    #[wasm_bindgen(js_name = reachWithOptsJson)]
+    pub fn reach_with_opts_json(&self, source: u32, opts_json: Option<String>) -> Result<String, JsValue> {
+        let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
+        self.reach_with_spec(source, &spec).map_err(|e| to_js_err(&e))
+    }
+
+    /// Discover bridge / meeting-point nodes reachable from multiple `seeds`.
+    #[wasm_bindgen(js_name = meetJson)]
+    pub fn meet_json(
+        &self,
+        seeds: &[u32],
+        profile: Option<String>,
+        max_hops: Option<u8>,
+        cost_cap: Option<f64>,
+        min_seeds: u32,
+        limit: u32,
+        include_attrs: bool,
+    ) -> Result<String, JsValue> {
+        self.meet_json_inner(seeds, profile.as_deref(), max_hops, cost_cap, min_seeds, limit, include_attrs)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Discover bridge / meeting-point nodes with a full JSON options object.
+    #[wasm_bindgen(js_name = meetWithOptsJson)]
+    pub fn meet_with_opts_json(&self, seeds: &[u32], opts_json: Option<String>) -> Result<String, JsValue> {
+        let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
+        self.meet_with_spec(seeds, &spec).map_err(|e| to_js_err(&e))
+    }
+
+    /// Detect bounded simple cycles starting and ending at `seed`.
+    #[wasm_bindgen(js_name = cyclesJson)]
+    pub fn cycles_json(
+        &self,
+        seed: u32,
+        profile: Option<String>,
+        min_hops: u8,
+        max_hops: Option<u8>,
+        cost_cap: Option<f64>,
+        limit: u32,
+        include_attrs: bool,
+    ) -> Result<String, JsValue> {
+        self.cycles_json_inner(seed, profile.as_deref(), min_hops, max_hops, cost_cap, limit, include_attrs)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Detect bounded simple cycles with a full JSON options object.
+    #[wasm_bindgen(js_name = cyclesWithOptsJson)]
+    pub fn cycles_with_opts_json(&self, seed: u32, opts_json: Option<String>) -> Result<String, JsValue> {
+        let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
+        self.cycles_with_spec(seed, &spec).map_err(|e| to_js_err(&e))
+    }
+
+    /// Compute Local Push Personalized `PageRank` around `seeds`.
+    #[wasm_bindgen(js_name = pprJson)]
+    pub fn ppr_json(
+        &self,
+        seeds: &[u32],
+        profile: Option<String>,
+        alpha: Option<f64>,
+        eps: Option<f64>,
+        limit: u32,
+        include_attrs: bool,
+    ) -> Result<String, JsValue> {
+        self.ppr_json_inner(seeds, profile.as_deref(), alpha, eps, limit, include_attrs).map_err(|e| to_js_err(&e))
+    }
+
+    /// Compute Local Push Personalized `PageRank` with a full JSON options object.
+    #[wasm_bindgen(js_name = pprWithOptsJson)]
+    pub fn ppr_with_opts_json(&self, seeds: &[u32], opts_json: Option<String>) -> Result<String, JsValue> {
+        let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
+        self.ppr_with_spec(seeds, &spec).map_err(|e| to_js_err(&e))
+    }
+
+    /// Compute weakly connected components summary.
+    #[wasm_bindgen(js_name = componentsJson)]
+    pub fn components_json(&self, top: u32, profile: Option<String>) -> Result<String, JsValue> {
+        self.components_json_inner(top, profile.as_deref()).map_err(|e| to_js_err(&e))
+    }
+
+    /// Compute weakly connected components summary with a full JSON options object.
+    #[wasm_bindgen(js_name = componentsWithOptsJson)]
+    pub fn components_with_opts_json(&self, top: u32, opts_json: Option<String>) -> Result<String, JsValue> {
+        let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
+        self.components_with_spec(top, &spec).map_err(|e| to_js_err(&e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rgraph_core::attrs::{AttrValue, EdgeAttrsBuilder, NodeAttrsBuilder};
+    use rgraph_core::graph::{build_csr, build_csr_with_hot_cols};
+    use rgraph_core::pack::write_snapshot_to_vec;
+    use rgraph_core::schema::Schema;
+    use rgraph_core::snapshot::Provenance;
+
+    fn sample_bytes() -> Arc<[u8]> {
+        let mut s = Schema::new(0.0);
+        let person = s.add_label("Person", false).unwrap();
+        let org = s.add_label("Org", false).unwrap();
+        let knows = s.add_edge_type("KNOWS", 1.0, false).unwrap();
+        let owns = s.add_edge_type("OWNS", 1.5, true).unwrap();
+
+        let g = build_csr(
+            &s,
+            5,
+            vec![person, org, org, person, person],
+            &[(0, 1, owns, None), (1, 3, owns, None), (0, 2, knows, None), (2, 3, knows, None), (1, 2, knows, None)],
+            None,
+        );
+        let mut nb = NodeAttrsBuilder::new();
+        nb.push(0, "country", &AttrValue::String("US".into()));
+        let mut eb = EdgeAttrsBuilder::new();
+        eb.push(0, 1, owns, "share", &AttrValue::Float(75.0));
+        let prov = Provenance { node_count: 5, edge_count: 5, created_at: 1_700_000_000, dataset: "wasm-test".into() };
+        let snap = Snapshot::from_parts(
+            s,
+            prov,
+            g,
+            nb.finish(),
+            eb.finish(),
+            &["p0".into(), "o1".into(), "o2".into(), "p3".into(), "iso".into()],
+            &["Alice".into(), "Acme A".into(), "Acme B".into(), "Bob".into(), "Solo".into()],
+        );
+        Arc::from(write_snapshot_to_vec(&snap).expect("serialize"))
+    }
+
+    fn hot_sample_bytes() -> Arc<[u8]> {
+        let mut s = Schema::new(0.0);
+        let person = s.add_label("Person", false).unwrap();
+        let org = s.add_label("Org", false).unwrap();
+        let knows = s.add_edge_type("KNOWS", 1.0, false).unwrap();
+        let owns = s.add_edge_type("OWNS", 1.0, true).unwrap();
+        let pays = s.add_edge_type("PAYS", 1.0, true).unwrap();
+
+        let g = build_csr_with_hot_cols(
+            &s,
+            4,
+            vec![person, org, org, person],
+            &[(0, 1, owns, None), (1, 2, pays, None), (2, 3, owns, None)],
+            None,
+            Some(&[1000, 1100, 1200]),
+            Some(&[500.0, 2000.0, 5000.0]),
+            Some(vec![1, 2, 2, 1]),
+            Some(vec![0.2, 0.8, 0.9, 0.4]),
+        );
+        let snap = Snapshot::from_parts(
+            s,
+            Provenance { node_count: 4, edge_count: 3, created_at: 1_700_000_000, dataset: "wasm-v04".into() },
+            g,
+            NodeAttrsBuilder::new().finish(),
+            EdgeAttrsBuilder::new().finish(),
+            &["p0".into(), "o1".into(), "o2".into(), "p3".into()],
+            &["Alice".into(), "Org1".into(), "Org2".into(), "Bob".into()],
+        );
+        let _ = knows;
+        Arc::from(write_snapshot_to_vec(&snap).expect("serialize"))
+    }
+
+    #[test]
+    fn wasm_snapshot_all_methods_work_end_to_end() {
+        let ws = WasmSnapshot::from_shared_bytes(sample_bytes(), true).expect("open bytes");
+        assert_eq!(ws.node_count(), 5);
+        assert_eq!(ws.edge_count(), 5);
+        assert!(ws.info_json().contains("\"dataset\":\"wasm-test\""));
+        assert!(ws.schema_json().contains("\"OWNS\""));
+        assert_eq!(ws.resolve_ref("Person:p0"), 0);
+        assert_eq!(ws.resolve_ref("missing"), -1);
+
+        let n0 = ws.node_json_inner(0, true).expect("node0");
+        assert!(n0.contains("\"country\":\"US\""), "{n0}");
+        assert!(ws.node_json_inner(999, false).is_err());
+
+        let found = ws.search_nodes_json_inner("acme", Some("Org"), 10, false, false).expect("search");
+        assert!(found.contains("\"key\":\"o1\"") && found.contains("\"key\":\"o2\""), "{found}");
+
+        let pair = ws.pair_json_inner(0, 3, None, Some(4), Some(10.0), true).expect("pair");
+        assert!(pair.contains("\"found\":true"), "{pair}");
+
+        let yens = ws.yens_json_inner(0, 3, 2, None, Some(4), Some(10.0), true).expect("yens");
+        assert!(yens.contains("\"share\":75"), "{yens}");
+
+        let shortest = ws.shortest_json_inner(0, 3, None, 1, Some(4), 10, false).expect("shortest");
+        assert!(shortest.contains("\"paths\":["), "{shortest}");
+
+        let pattern = ws.pattern_json_inner(0, 3, None, 1, Some(4), 10, false).expect("pattern");
+        assert!(pattern.contains("\"paths\":["), "{pattern}");
+
+        let expand = ws.expand_json_inner(0, 2, 20, None, false).expect("expand");
+        assert!(expand.contains("\"nodeCount\":4"), "{expand}");
+
+        let reach = ws.reach_json_inner(0, None, Some(4), Some(10.0), 20, false).expect("reach");
+        assert!(reach.contains("\"totalReached\":3"), "{reach}");
+
+        let meet = ws.meet_json_inner(&[0, 3], None, Some(4), Some(10.0), 2, 10, false).expect("meet");
+        assert!(meet.contains("\"bridges\":[{"), "{meet}");
+
+        let cycles = ws.cycles_json_inner(0, None, 3, Some(4), Some(10.0), 10, false).expect("cycles");
+        assert!(cycles.contains("\"cycles\":[{"), "{cycles}");
+
+        let ppr = ws.ppr_json_inner(&[0], None, Some(0.15), Some(1e-4), 10, false).expect("ppr");
+        assert!(ppr.contains("\"scores\":[{"), "{ppr}");
+
+        let comp = ws.components_json_inner(5, None).expect("components");
+        assert!(comp.contains("\"componentCount\":2") && comp.contains("\"isolated\":1"), "{comp}");
+
+        assert!(ws.pair_json_inner(0, 3, Some("nonexistent_profile"), None, None, false).is_err());
+    }
+
+    #[test]
+    fn wasm_v04_parity_predicate_temporal_hop_template_and_delta() {
+        let ws = WasmSnapshot::from_shared_bytes(hot_sample_bytes(), true).expect("open hot");
+
+        // 1. EdgePredicate (minAmount + allowedNodeCodes + minNodeScore).
+        let ok_pred = QuerySpec::from_json(Some(
+            r#"{"predicate":{"minAmount":500,"allowedNodeCodes":[1,2],"minNodeScore":0.1}}"#,
+        ))
+        .unwrap();
+        let res = ws.pair_with_spec(0, 3, &ok_pred).unwrap();
+        assert!(res.contains("\"found\":true") && res.contains("\"hops\":3"), "{res}");
+
+        let blocked_pred = QuerySpec::from_json(Some(r#"{"predicate":{"minAmount":1000}}"#)).unwrap();
+        let res = ws.pair_with_spec(0, 3, &blocked_pred).unwrap();
+        assert!(res.contains("\"found\":false"), "{res}");
+
+        // 2. TemporalBounds (maxGap=150 allows 100s steps; maxGap=50 blocks them).
+        let temp_ok = QuerySpec::from_json(Some(r#"{"temporal":{"monotonic":true,"maxGap":150}}"#)).unwrap();
+        let res = ws.pair_with_spec(0, 3, &temp_ok).unwrap();
+        assert!(res.contains("\"found\":true"), "{res}");
+
+        let temp_no = QuerySpec::from_json(Some(r#"{"temporal":{"monotonic":true,"maxGap":50}}"#)).unwrap();
+        let res = ws.pair_with_spec(0, 3, &temp_no).unwrap();
+        assert!(res.contains("\"found\":false"), "{res}");
+
+        // 3. HopTemplate (both string and structured stage array).
+        let tpl_ok = QuerySpec::from_json(Some(r#"{"hopTemplate":"OWNS,PAYS,OWNS"}"#)).unwrap();
+        let res = ws.pair_with_spec(0, 3, &tpl_ok).unwrap();
+        assert!(res.contains("\"found\":true"), "{res}");
+
+        let tpl_no = QuerySpec::from_json(Some(r#"{"hopTemplate":[{"edgeTypes":["KNOWS"]}]}"#)).unwrap();
+        let res = ws.pair_with_spec(0, 3, &tpl_no).unwrap();
+        assert!(res.contains("\"found\":false"), "{res}");
+
+        // 4. DeltaOverlay: add direct edge p0->p3 KNOWS, patch node p0 attrs, then clear.
+        let stats = ws
+            .apply_delta_json_inner(
+                r#"{"addEdges":[{"from":"p0","to":"p3","edgeType":"KNOWS","weight":0.5,"timestamp":1300,"amount":9999.0}],"patchNodes":[{"node":"p0","attrs":{"flag":"hot"}}]}"#,
+            )
+            .unwrap();
+        assert!(stats.contains("\"addedEdges\":1") && stats.contains("\"patchedNodes\":1"), "{stats}");
+
+        let res = ws.pair_json_inner(0, 3, None, Some(4), Some(10.0), true).unwrap();
+        assert!(res.contains("\"hops\":1") && res.contains("\"flag\":\"hot\""), "{res}");
+
+        ws.clear_delta_inner();
+        let after_clear = ws.delta_stats_json_inner();
+        assert!(after_clear.contains("\"addedEdges\":0"), "{after_clear}");
+        assert!(
+            after_clear.contains("\"revision\":3"),
+            "clear_delta must advance revision monotonically: {after_clear}"
+        );
+        let res = ws.pair_json_inner(0, 3, None, Some(4), Some(10.0), false).unwrap();
+        assert!(res.contains("\"hops\":3"), "{res}");
+
+        // 5. Named hot-column predicates: fail-closed on missing column + reject `in` combined with `min`.
+        let missing_named =
+            QuerySpec::from_json(Some(r#"{"namedPredicates":[{"name":"fee","scope":"arc","type":"f64","min":1.0}]}"#))
+                .unwrap();
+        let res_missing = ws.pair_with_spec(0, 3, &missing_named).unwrap();
+        assert!(res_missing.contains("\"found\":false"), "{res_missing}");
+        assert!(
+            WasmSnapshot::parse_opts(Some(
+                r#"{"namedPredicates":[{"name":"tier","scope":"node","type":"u32","in":[1],"min":0}]}"#
+            ))
+            .is_err()
+        );
+    }
+}

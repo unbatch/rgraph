@@ -1,0 +1,28 @@
+services:
+  rgraphd:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/var/lib/rgraph/data
+    environment:
+      RGRAPH_SNAPSHOT_URL: "${RGRAPH_SNAPSHOT_URL:-}"
+      RGRAPH_SNAPSHOT_SHA256: "${RGRAPH_SNAPSHOT_SHA256:-}"
+      RGRAPH_SNAPSHOT_FORCE: "${RGRAPH_SNAPSHOT_FORCE:-0}"
+      RGRAPH_AUTO_DEMO: "1"
+    command:
+      - "--snapshot"
+      - "/var/lib/rgraph/data/graph.rgraph"
+      - "--bind"
+      - "0.0.0.0:8080"
+      - "--allow-anonymous"
+      - "--cors"
+      - "*"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3

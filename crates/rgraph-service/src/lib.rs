@@ -1,0 +1,1301 @@
+//! Resident HTTP service (`rgraphd`) over zero-copy mmap snapshots.
+//!
+//! Features:
+//! - Fixed-size reusable [`Arenas`] pool with interactive vs. batch `QoS` reservation;
+//! - Cooperative cancellation on `request_timeout` (`504`) and `DELETE /jobs/{id}`;
+//! - Disk-backed persistent async cross-product jobs (`jobs_dir`);
+//! - Zero-downtime atomic snapshot hot-reload (`POST /admin/reload`) confined to `snapshot_dir`;
+//! - Constant-time bearer authentication (plus optional `allow_anonymous` for local dev);
+//! - Built-in `OpenAPI` 3.1 specification (`GET /openapi.json`) and Prometheus `/metrics`.
+
+pub mod dto;
+pub mod handlers;
+pub mod jobs;
+pub mod mcp;
+pub mod memory;
+pub mod metrics;
+pub mod openapi;
+pub mod pool;
+pub mod settings;
+pub mod sync;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::net::SocketAddr;
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+
+use rgraph_core::accel::{AccelScratch, ProfileAccelerator};
+use rgraph_core::delta::{DeltaOverlay, DeltaStats};
+use rgraph_core::engine::ResolvedQuery;
+use rgraph_core::graph::NodeId;
+use rgraph_core::hot_cols::EdgePredicate;
+use rgraph_core::pack::open_snapshot;
+use rgraph_core::schema::{Direction, Profile};
+use rgraph_core::snapshot::Snapshot;
+use rgraph_core::temporal::{HopTemplate, TemporalBounds};
+
+pub use jobs::Jobs;
+pub use memory::MemoryPlan;
+pub use metrics::Metrics;
+pub use pool::{AcquireError, Arenas, ClientLimits, ClientSlot, Lease, SlotRefusal};
+
+/// Authenticated API client entry configured in `rgraphd.toml`.
+#[derive(Clone)]
+pub struct Client {
+    pub name: String,
+    pub token: String,
+    pub admin: bool,
+    pub max_searches: Option<usize>,
+    pub interactive: bool,
+    /// Optional dataset allowlist (`None` = all configured graphs; `Some(list)` = restricted).
+    pub allowed_graphs: Option<Vec<String>>,
+}
+
+impl Client {
+    /// Return `true` if this client is authorized to query or administer `dataset`.
+    #[must_use]
+    pub fn can_access_graph(&self, dataset: &str) -> bool {
+        match self.allowed_graphs.as_deref() {
+            None => true,
+            Some(list) => list.iter().any(|g| g == dataset),
+        }
+    }
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("name", &self.name)
+            .field("admin", &self.admin)
+            .field("max_searches", &self.max_searches)
+            .field("interactive", &self.interactive)
+            .field("allowed_graphs", &self.allowed_graphs)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Destination for structured JSON audit log lines.
+#[derive(Clone, Default)]
+pub enum AuditSink {
+    #[default]
+    Stdout,
+    /// Write structured audit lines to stderr (used by stdio transports such as `rgraph-mcp`).
+    Stderr,
+    /// Drop audit log lines silently.
+    Discard,
+    /// In-memory buffer intended for contract tests.
+    Memory(Arc<Mutex<Vec<String>>>),
+}
+
+impl std::fmt::Debug for AuditSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stdout => f.write_str("Stdout"),
+            Self::Stderr => f.write_str("Stderr"),
+            Self::Discard => f.write_str("Discard"),
+            Self::Memory(_) => f.write_str("Memory"),
+        }
+    }
+}
+
+impl AuditSink {
+    pub(crate) fn write(&self, line: &str) {
+        match self {
+            Self::Stdout => println!("{line}"),
+            Self::Stderr => eprintln!("{line}"),
+            Self::Discard => {}
+            Self::Memory(lines) => lines.lock().unwrap_or_else(PoisonError::into_inner).push(line.to_string()),
+        }
+    }
+}
+
+/// Validate a dataset identifier used in `/v1/graphs/{dataset}/...` routes and filenames.
+#[must_use]
+pub fn is_valid_graph_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Per-dataset runtime configuration entry (`[graphs.<name>]` in `rgraphd.toml` or `--graph`).
+#[derive(Debug, Clone)]
+pub struct GraphConfig {
+    pub name: String,
+    pub snapshot: PathBuf,
+    pub snapshot_dir: PathBuf,
+    pub default_profile: String,
+    pub accelerate_profiles: Vec<String>,
+    pub max_hot_bytes: Option<u64>,
+    pub manifest_url: Option<String>,
+    pub sync_interval: Option<Duration>,
+}
+
+impl GraphConfig {
+    /// Construct a per-dataset config with `snapshot_dir` derived from `snapshot`'s parent.
+    #[must_use]
+    pub fn new(name: impl Into<String>, snapshot: PathBuf) -> Self {
+        let snapshot_dir = snapshot
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        Self {
+            name: name.into(),
+            snapshot,
+            snapshot_dir,
+            default_profile: "default".to_string(),
+            accelerate_profiles: Vec::new(),
+            max_hot_bytes: None,
+            manifest_url: None,
+            sync_interval: None,
+        }
+    }
+}
+
+/// Full runtime configuration for `rgraphd`.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub bind: SocketAddr,
+    pub snapshot: PathBuf,
+    pub permits: usize,
+    /// Optional explicit capacity of the high-concurrency sparse arena pool.
+    /// Defaults to `max(effective_dense_permits() * 4, 16)`.
+    pub sparse_permits: Option<usize>,
+    /// Optional explicit capacity of the bounded dense spill arena pool.
+    /// Defaults to `permits` (`search_permits`).
+    pub dense_permits: Option<usize>,
+    pub batch_workers: usize,
+    pub batch_permits: usize,
+    pub max_cross_jobs: usize,
+    pub max_queued_jobs: usize,
+    pub max_cross_pairs: u64,
+    pub max_job_result_bytes: u64,
+    pub max_results_bytes: u64,
+    pub jobs_dir: Option<PathBuf>,
+    pub job_ttl: Duration,
+    pub memory_limit: Option<u64>,
+    pub queue_timeout: Duration,
+    pub request_timeout: Duration,
+    pub default_profile: String,
+    /// Profile names to pre-materialize into RAM-boosted [`ProfileAccelerator`] CSRs for the default dataset.
+    pub accelerate_profiles: Vec<String>,
+    pub snapshot_dir: PathBuf,
+    /// Optional hot CSR memory quota for the default single-snapshot dataset.
+    pub max_hot_bytes: Option<u64>,
+    /// Optional `manifest.json` URL for the default single-snapshot dataset (`http://`, `https://`, or `file://` when `allow_file_sync` is enabled).
+    pub manifest_url: Option<String>,
+    /// Optional periodic sync poll interval for the default dataset (and fallback for datasets with `manifest_url`).
+    pub sync_interval: Option<Duration>,
+    /// Allow `file://` URLs for manifest/artifact sync (disabled by default for security).
+    pub allow_file_sync: bool,
+    /// Allow private/loopback/link-local targets and HTTP redirects during manifest sync (disabled by default for SSRF protection).
+    pub allow_private_sync_urls: bool,
+    /// Maximum compressed or uncompressed snapshot size accepted by manifest sync (default: 32 GiB).
+    pub max_sync_download_bytes: u64,
+    /// Name of the default dataset served on root routes (`/paths/...`, `/nodes/...`, etc.).
+    pub default_graph: String,
+    /// Optional multi-dataset registry (`[graphs.<name>]`). When empty, a single dataset named
+    /// `default_graph` is synthesized from `snapshot` / `snapshot_dir` / `default_profile`.
+    pub graphs: BTreeMap<String, GraphConfig>,
+    pub max_body_bytes: usize,
+    pub cors_allow_origin: Option<String>,
+    pub allow_anonymous: bool,
+    pub clients: Vec<Client>,
+    pub audit: AuditSink,
+    max_results_explicit: bool,
+}
+
+impl Config {
+    /// Default aggregate in-memory cross-job result budget (256 MiB).
+    pub const DEFAULT_MAX_RESULTS_BYTES: u64 = 256 << 20;
+    /// Default maximum snapshot download / uncompressed size accepted by manifest sync (32 GiB).
+    pub const DEFAULT_MAX_SYNC_DOWNLOAD_BYTES: u64 = 32u64 << 30;
+
+    /// Construct a config with sensible defaults for the current host.
+    #[must_use]
+    pub fn new(bind: SocketAddr, snapshot: PathBuf, clients: Vec<Client>) -> Self {
+        let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        let permits = (cores / 2).clamp(1, 8);
+        let snapshot_dir = snapshot
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let mut cfg = Self {
+            bind,
+            snapshot,
+            permits,
+            sparse_permits: None,
+            dense_permits: None,
+            batch_workers: permits.saturating_sub(2).max(1),
+            batch_permits: permits.saturating_sub(2).max(1),
+            max_cross_jobs: 4,
+            max_queued_jobs: 64,
+            max_cross_pairs: 1_000_000,
+            max_job_result_bytes: 64 << 20,
+            max_results_bytes: Self::DEFAULT_MAX_RESULTS_BYTES,
+            jobs_dir: None,
+            job_ttl: Duration::from_secs(3600),
+            memory_limit: None,
+            queue_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(30),
+            default_profile: "default".to_string(),
+            accelerate_profiles: Vec::new(),
+            snapshot_dir,
+            max_hot_bytes: None,
+            manifest_url: None,
+            sync_interval: None,
+            allow_file_sync: false,
+            allow_private_sync_urls: false,
+            max_sync_download_bytes: Self::DEFAULT_MAX_SYNC_DOWNLOAD_BYTES,
+            default_graph: "default".to_string(),
+            graphs: BTreeMap::new(),
+            max_body_bytes: 16 << 20,
+            cors_allow_origin: None,
+            allow_anonymous: false,
+            clients,
+            audit: AuditSink::Stdout,
+            max_results_explicit: false,
+        };
+        cfg.reserve_for_interactive();
+        cfg
+    }
+
+    /// Effective dense spill arena pool capacity (`dense_permits.unwrap_or(permits).max(1)`).
+    #[must_use]
+    pub fn effective_dense_permits(&self) -> usize {
+        self.dense_permits.unwrap_or(self.permits).max(1)
+    }
+
+    /// Effective high-concurrency sparse arena pool capacity (`max(dense_permits * 4, 16)` when unset).
+    #[must_use]
+    pub fn effective_sparse_permits(&self) -> usize {
+        self.sparse_permits.unwrap_or_else(|| self.effective_dense_permits().saturating_mul(4).max(16)).max(1)
+    }
+
+    #[must_use]
+    pub fn default_client_searches(&self) -> usize {
+        self.effective_sparse_permits().saturating_sub(2).max(1)
+    }
+
+    #[must_use]
+    pub fn reserve_interactive(batch_workers: usize, permits: usize) -> usize {
+        batch_workers.min(permits.saturating_sub(1)).max(1)
+    }
+
+    /// Ensure batch workloads never starve interactive clients when `dense_permits > 1`.
+    pub fn reserve_for_interactive(&mut self) {
+        let dense = self.effective_dense_permits();
+        self.batch_permits = Self::reserve_interactive(self.batch_permits, dense);
+        self.batch_workers = Self::reserve_interactive(self.batch_workers, dense).min(self.batch_permits);
+        self.max_cross_jobs = self.max_cross_jobs.max(1);
+    }
+
+    /// Explicitly set the aggregate cross-job result budget in bytes, disabling automatic
+    /// zero-config downscaling on memory-constrained hosts, and clamping `max_job_result_bytes`
+    /// so single-job limits never exceed the aggregate budget.
+    pub fn set_max_results_bytes(&mut self, bytes: u64) {
+        self.max_results_bytes = bytes;
+        self.max_job_result_bytes = self.max_job_result_bytes.min(bytes);
+        self.max_results_explicit = true;
+    }
+
+    pub(crate) fn mark_max_results_explicit(&mut self) {
+        self.max_results_explicit = true;
+    }
+
+    /// Scale down the default `max_results_bytes` budget on memory-constrained hosts/containers
+    /// so zero-config startups do not OOM-fail `MemoryPlan::check`.
+    pub(crate) fn scale_default_results_budget(&mut self, memory_limit: Option<u64>) {
+        if !self.max_results_explicit
+            && self.max_results_bytes == Self::DEFAULT_MAX_RESULTS_BYTES
+            && let Some(limit) = memory_limit
+        {
+            let cap = (limit / 4).clamp(16 << 20, Self::DEFAULT_MAX_RESULTS_BYTES);
+            if cap < self.max_results_bytes {
+                self.max_results_bytes = cap;
+                self.max_job_result_bytes = self.max_job_result_bytes.min(cap);
+            }
+        }
+    }
+
+    /// Return the effective list of configured datasets (ordered by name).
+    #[must_use]
+    pub fn effective_graphs(&self) -> Vec<GraphConfig> {
+        if self.graphs.is_empty() {
+            vec![GraphConfig {
+                name: self.default_graph.clone(),
+                snapshot: self.snapshot.clone(),
+                snapshot_dir: self.snapshot_dir.clone(),
+                default_profile: self.default_profile.clone(),
+                accelerate_profiles: self.accelerate_profiles.clone(),
+                max_hot_bytes: self.max_hot_bytes,
+                manifest_url: self.manifest_url.clone(),
+                sync_interval: self.sync_interval,
+            }]
+        } else {
+            self.graphs.values().cloned().collect()
+        }
+    }
+
+    /// Authenticate an `Authorization: Bearer <token>` header using constant-time comparison
+    /// across all configured clients (case-insensitive `Bearer` scheme per RFC 6750).
+    #[must_use]
+    pub fn client(&self, header: Option<&str>) -> Option<&Client> {
+        let value = header?.trim();
+        let (scheme, token) = value.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return None;
+        }
+        let presented = token.trim().as_bytes();
+        if presented.is_empty() {
+            return None;
+        }
+        let mut found = None;
+        for c in &self.clients {
+            if constant_time_eq(presented, c.token.as_bytes()) {
+                found = Some(c);
+            }
+        }
+        found
+    }
+}
+
+/// Constant-time equality over byte slices without early return on length mismatch.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+/// Currently resident snapshot, its source path, and any pre-materialized [`ProfileAccelerator`]s.
+#[derive(Debug)]
+pub struct Loaded {
+    pub snapshot: Arc<Snapshot>,
+    pub path: PathBuf,
+    pub accelerators: BTreeMap<String, Arc<ProfileAccelerator>>,
+    pub accelerator_bytes: usize,
+}
+
+/// Panic-safe RAII lease of a pooled [`AccelScratch`].
+///
+/// Automatically trims and returns the scratch arena to the pool on drop (capped at pool capacity).
+#[derive(Debug)]
+pub struct AccelScratchLease {
+    scratch: Option<AccelScratch>,
+    pool: Arc<Mutex<Vec<AccelScratch>>>,
+    cap: usize,
+}
+
+impl Deref for AccelScratchLease {
+    type Target = AccelScratch;
+
+    fn deref(&self) -> &Self::Target {
+        self.scratch.as_ref().expect("accel scratch lease active")
+    }
+}
+
+impl DerefMut for AccelScratchLease {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.scratch.as_mut().expect("accel scratch lease active")
+    }
+}
+
+impl Drop for AccelScratchLease {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.scratch.take() {
+            s.release();
+            let mut guard = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.len() < self.cap {
+                guard.push(s);
+            }
+        }
+    }
+}
+
+/// Validate that every configured `accelerate_profiles` entry exists in `snap.schema`.
+pub(crate) fn validate_accelerate_profiles(dataset: &str, snap: &Snapshot, profile_names: &[String]) -> io::Result<()> {
+    for name in profile_names {
+        if snap.schema.profile_by_name(name).is_none() {
+            let available: Vec<&str> = snap.schema.profiles.iter().map(|p| p.name.as_str()).collect();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "dataset '{dataset}': unknown profile '{name}' in accelerate_profiles (available: [{}])",
+                    available.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Build all configured [`ProfileAccelerator`]s for `snap` after validating profile names.
+pub(crate) fn build_accelerators(
+    dataset: &str,
+    snap: &Snapshot,
+    profile_names: &[String],
+) -> io::Result<(BTreeMap<String, Arc<ProfileAccelerator>>, usize)> {
+    validate_accelerate_profiles(dataset, snap, profile_names)?;
+    let mut accelerators = BTreeMap::new();
+    let mut accelerator_bytes = 0usize;
+    for name in profile_names {
+        if accelerators.contains_key(name) {
+            continue;
+        }
+        let accel = snap.build_profile_accelerator(name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("dataset '{dataset}': unknown profile '{name}' in accelerate_profiles"),
+            )
+        })?;
+        accelerator_bytes = accelerator_bytes.saturating_add(accel.resident_bytes());
+        accelerators.insert(name.clone(), Arc::new(accel));
+    }
+    Ok((accelerators, accelerator_bytes))
+}
+
+/// Return `true` iff this query can be transparently served by a pre-materialized
+/// [`ProfileAccelerator`] with exact parity against Tier 0.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn can_use_accelerator(
+    loaded: &Loaded,
+    delta: &DeltaOverlay,
+    profile: &Profile,
+    dir_override: Option<Direction>,
+    hub_override: Option<u32>,
+    et_override: Option<u64>,
+    label_mask: Option<[u64; 4]>,
+    pred: &EdgePredicate<'_>,
+    temporal_bounds: TemporalBounds,
+    hop_template: Option<&HopTemplate>,
+) -> bool {
+    let resolved = ResolvedQuery {
+        profile: profile.clone(),
+        rules: loaded.snapshot.profile_rules(profile),
+        direction_override: dir_override,
+        hub_override,
+        edge_types_override: et_override,
+        label_mask,
+        temporal: temporal_bounds,
+        hop_template: hop_template.cloned(),
+        max_hops: profile.max_hops,
+        cost_cap: profile.default_cost_cap,
+    };
+    resolved.can_use_accelerator(pred, !delta.is_empty()) && loaded.accelerators.contains_key(&profile.name)
+}
+
+/// Return the matching pre-materialized [`ProfileAccelerator`] when [`can_use_accelerator`] holds.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_accelerator(
+    loaded: &Loaded,
+    delta: &DeltaOverlay,
+    profile: &Profile,
+    dir_override: Option<Direction>,
+    hub_override: Option<u32>,
+    et_override: Option<u64>,
+    label_mask: Option<[u64; 4]>,
+    pred: &EdgePredicate<'_>,
+    temporal_bounds: TemporalBounds,
+    hop_template: Option<&HopTemplate>,
+) -> Option<Arc<ProfileAccelerator>> {
+    if can_use_accelerator(
+        loaded,
+        delta,
+        profile,
+        dir_override,
+        hub_override,
+        et_override,
+        label_mask,
+        pred,
+        temporal_bounds,
+        hop_template,
+    ) {
+        loaded.accelerators.get(&profile.name).cloned()
+    } else {
+        None
+    }
+}
+
+/// Construct a [`View`] via the shared [`ResolvedQuery::view`] facade.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_resolved_view<'a>(
+    snap: &'a Snapshot,
+    delta: &'a DeltaOverlay,
+    profile: &Profile,
+    rules: &'a rgraph_core::graph::HopRules,
+    dir_override: Option<Direction>,
+    hub_override: Option<u32>,
+    et_override: Option<u64>,
+    label_mask: Option<[u64; 4]>,
+) -> rgraph_core::graph::View<'a> {
+    let mut view = snap.view_with_rules(profile, rules).with_delta(delta);
+    if let Some(d) = dir_override {
+        view = view.with_direction(d);
+    }
+    if let Some(h) = hub_override {
+        view = view.with_hub_threshold(h);
+    }
+    if let Some(et) = et_override {
+        view = view.with_allowed_types(et);
+    }
+    if let Some(lm) = label_mask {
+        view = view.with_allowed_labels(lm);
+    }
+    view
+}
+
+/// Compact cached summary of weakly connected components for one `(snapshot_ptr, allowed_types)` key.
+#[derive(Debug, Clone)]
+pub(crate) struct ComponentsCacheEntry {
+    pub(crate) component_count: usize,
+    pub(crate) isolated: u64,
+    /// Up to top 100 `(root_node, component_size)` entries sorted descending by size.
+    pub(crate) top_roots: Vec<(NodeId, u32)>,
+}
+
+const COMPONENTS_CACHE_CAP: usize = 4;
+
+/// Cache key: `(monotonic_snapshot_generation, canonical_allowed_types_mask)`.
+type ComponentsCacheKey = (u64, u64);
+
+/// Per-dataset runtime slot owning its snapshot generation, CDC [`DeltaOverlay`],
+/// `/components` cache, reload guard, and per-dataset `max_hot_bytes` quota.
+#[derive(Debug)]
+pub struct GraphSlot {
+    pub name: String,
+    pub config: GraphConfig,
+    loaded: RwLock<(Arc<Loaded>, u64)>,
+    delta: RwLock<(Arc<DeltaOverlay>, u64)>,
+    delta_write_lock: Mutex<()>,
+    reloading: AtomicBool,
+    components_cache: Mutex<VecDeque<(ComponentsCacheKey, Arc<ComponentsCacheEntry>)>>,
+    pub(crate) components_compute_lock: Arc<tokio::sync::Mutex<()>>,
+    sync_status: RwLock<sync::SyncStatus>,
+    synced_files: Mutex<Vec<PathBuf>>,
+}
+
+impl GraphSlot {
+    fn new(config: GraphConfig, loaded: Loaded) -> Arc<Self> {
+        let name = config.name.clone();
+        let redacted_manifest = config.manifest_url.as_deref().map(sync::redact_url);
+        let initial_sync = sync::SyncStatus::initial(redacted_manifest, config.sync_interval);
+        let loaded = Arc::new(loaded);
+        Arc::new(Self {
+            name,
+            config,
+            loaded: RwLock::new((loaded, 1)),
+            delta: RwLock::new((Arc::new(DeltaOverlay::new()), 0)),
+            delta_write_lock: Mutex::new(()),
+            reloading: AtomicBool::new(false),
+            components_cache: Mutex::new(VecDeque::with_capacity(COMPONENTS_CACHE_CAP)),
+            components_compute_lock: Arc::new(tokio::sync::Mutex::new(())),
+            sync_status: RwLock::new(initial_sync),
+            synced_files: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Snapshot of this dataset's `manifest.json` synchronization status.
+    #[must_use]
+    pub fn sync_status(&self) -> sync::SyncStatus {
+        self.sync_status.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn set_initial_sha256_if_unset(&self, sha256: String) -> sync::SyncStatus {
+        let mut st = self.sync_status.write().unwrap_or_else(PoisonError::into_inner);
+        if st.current_sha256.is_none() {
+            st.current_sha256 = Some(sha256);
+        }
+        st.clone()
+    }
+
+    pub(crate) fn record_sync_up_to_date(&self, url: &str, checked_at: i64) -> sync::SyncStatus {
+        let mut st = self.sync_status.write().unwrap_or_else(PoisonError::into_inner);
+        st.manifest_url = Some(sync::redact_url(url));
+        st.state = "up_to_date".to_string();
+        st.last_checked_at = Some(checked_at);
+        st.last_error = None;
+        st.clone()
+    }
+
+    pub(crate) fn record_sync_error(&self, url: &str, checked_at: i64, err: &str) {
+        let mut st = self.sync_status.write().unwrap_or_else(PoisonError::into_inner);
+        st.manifest_url = Some(sync::redact_url(url));
+        st.state = "error".to_string();
+        st.last_checked_at = Some(checked_at);
+        st.last_error = Some(err.to_string());
+    }
+
+    pub(crate) fn record_sync_success(
+        &self,
+        url: &str,
+        checked_at: i64,
+        synced_at: i64,
+        snapshot_sha256: String,
+        artifact_sha256: String,
+        active_path: PathBuf,
+    ) -> (sync::SyncStatus, Vec<PathBuf>) {
+        let status = {
+            let mut st = self.sync_status.write().unwrap_or_else(PoisonError::into_inner);
+            st.manifest_url = Some(sync::redact_url(url));
+            st.state = "synced".to_string();
+            st.current_sha256 = Some(snapshot_sha256);
+            st.current_artifact_sha256 = Some(artifact_sha256);
+            st.last_checked_at = Some(checked_at);
+            st.last_synced_at = Some(synced_at);
+            st.last_error = None;
+            st.sync_count = st.sync_count.saturating_add(1);
+            st.clone()
+        };
+        let mut files = self.synced_files.lock().unwrap_or_else(PoisonError::into_inner);
+        let superseded: Vec<PathBuf> = files.iter().filter(|p| **p != active_path).cloned().collect();
+        if !files.contains(&active_path) {
+            files.push(active_path);
+        }
+        (status, superseded)
+    }
+
+    pub(crate) fn mark_superseded_removed(&self, removed: &[PathBuf]) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut files = self.synced_files.lock().unwrap_or_else(PoisonError::into_inner);
+        files.retain(|p| !removed.contains(p));
+    }
+
+    /// Verify that `snap`'s hot CSR footprint fits inside this dataset's optional `max_hot_bytes`.
+    pub fn check_hot_quota(&self, snap: &Snapshot) -> io::Result<()> {
+        check_dataset_hot_quota(&self.name, self.config.max_hot_bytes, snap)
+    }
+
+    #[must_use]
+    pub fn loaded(&self) -> Arc<Loaded> {
+        Arc::clone(&self.loaded.read().unwrap_or_else(PoisonError::into_inner).0)
+    }
+
+    #[must_use]
+    pub fn delta(&self) -> Arc<DeltaOverlay> {
+        Arc::clone(&self.delta.read().unwrap_or_else(PoisonError::into_inner).0)
+    }
+
+    /// Return current [`DeltaStats`] with strictly monotonic revision across clears/reloads.
+    #[must_use]
+    pub fn delta_stats(&self) -> DeltaStats {
+        let guard = self.delta.read().unwrap_or_else(PoisonError::into_inner);
+        let mut stats = guard.0.stats();
+        stats.revision = guard.1.saturating_add(stats.revision);
+        stats
+    }
+
+    /// Atomically sample a consistent `(Loaded, DeltaOverlay)` pair (locks `loaded` before `delta`).
+    #[must_use]
+    pub fn loaded_with_delta(&self) -> (Arc<Loaded>, Arc<DeltaOverlay>) {
+        let guard = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
+        let delta = self.delta.read().unwrap_or_else(PoisonError::into_inner);
+        (Arc::clone(&guard.0), Arc::clone(&delta.0))
+    }
+
+    /// Atomically sample `(Loaded, DeltaStats)` with strictly monotonic revision.
+    #[must_use]
+    pub fn loaded_with_delta_stats(&self) -> (Arc<Loaded>, DeltaStats) {
+        let guard = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
+        let delta = self.delta.read().unwrap_or_else(PoisonError::into_inner);
+        let mut stats = delta.0.stats();
+        stats.revision = delta.1.saturating_add(stats.revision);
+        (Arc::clone(&guard.0), stats)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loaded_with_gen(&self) -> (Arc<Loaded>, u64) {
+        let guard = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
+        (Arc::clone(&guard.0), guard.1)
+    }
+
+    pub(crate) fn loaded_with_delta_and_gen(&self) -> (Arc<Loaded>, Arc<DeltaOverlay>, u64) {
+        let guard = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
+        let delta = self.delta.read().unwrap_or_else(PoisonError::into_inner);
+        (Arc::clone(&guard.0), Arc::clone(&delta.0), guard.1)
+    }
+
+    /// Atomically replace the active snapshot, clearing any active [`DeltaOverlay`] and
+    /// `/components` cache under strict lock order `delta_write_lock` -> `loaded` -> `delta` -> `components_cache`.
+    pub fn swap_loaded(&self, next: Arc<Loaded>) {
+        let _write_guard = self.delta_write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.loaded.write().unwrap_or_else(PoisonError::into_inner);
+        let next_gen = guard.1.wrapping_add(1);
+        *guard = (next, next_gen);
+        let mut delta_guard = self.delta.write().unwrap_or_else(PoisonError::into_inner);
+        if !delta_guard.0.is_empty() {
+            let current_rev = delta_guard.1.saturating_add(delta_guard.0.revision());
+            eprintln!(
+                "warning: dataset '{}' snapshot swap discarded non-empty delta overlay (revision={}, added_edges={}, deleted_edges={}, patched_nodes={})",
+                self.name,
+                current_rev,
+                delta_guard.0.added_edge_count(),
+                delta_guard.0.deleted_edge_count(),
+                delta_guard.0.patched_node_count(),
+            );
+            let next_base = current_rev.saturating_add(1);
+            let fresh = DeltaOverlay::with_limits(delta_guard.0.limits());
+            *delta_guard = (Arc::new(fresh), next_base);
+        }
+        self.components_cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    /// Atomically apply a transactional delta mutation against this dataset's current snapshot.
+    ///
+    /// Serializes writers via `delta_write_lock` while keeping `loaded` and `delta` `RwLock`s
+    /// unlocked during `f` (node resolution + overlay clone/mutation) so concurrent readers
+    /// never stall behind delta writes.
+    pub fn update_delta<F, E>(&self, f: F) -> Result<DeltaStats, E>
+    where
+        F: FnOnce(&Snapshot, &mut DeltaOverlay) -> Result<(), E>,
+    {
+        let _write_guard = self.delta_write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (loaded_arc, delta_arc, rev_base) = {
+            let loaded_guard = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
+            let delta_guard = self.delta.read().unwrap_or_else(PoisonError::into_inner);
+            (Arc::clone(&loaded_guard.0), Arc::clone(&delta_guard.0), delta_guard.1)
+        };
+        let prev_rev = delta_arc.revision();
+        let mut next = (*delta_arc).clone();
+        f(&loaded_arc.snapshot, &mut next)?;
+        let mut stats = next.stats();
+        stats.revision = rev_base.saturating_add(stats.revision);
+        if next.revision() != prev_rev {
+            let mut loaded_guard = self.loaded.write().unwrap_or_else(PoisonError::into_inner);
+            let mut delta_guard = self.delta.write().unwrap_or_else(PoisonError::into_inner);
+            delta_guard.0 = Arc::new(next);
+            loaded_guard.1 = loaded_guard.1.wrapping_add(1);
+            self.components_cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        }
+        Ok(stats)
+    }
+
+    /// Clear all entries in this dataset's active [`DeltaOverlay`], bumping generation and caches
+    /// without deep-cloning the previous overlay.
+    pub fn clear_delta(&self) -> DeltaStats {
+        let _write_guard = self.delta_write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut loaded_guard = self.loaded.write().unwrap_or_else(PoisonError::into_inner);
+        let mut delta_guard = self.delta.write().unwrap_or_else(PoisonError::into_inner);
+        if delta_guard.0.is_empty() {
+            let mut stats = delta_guard.0.stats();
+            stats.revision = delta_guard.1.saturating_add(stats.revision);
+            stats
+        } else {
+            let next_base = delta_guard.1.saturating_add(delta_guard.0.revision()).saturating_add(1);
+            let fresh = DeltaOverlay::with_limits(delta_guard.0.limits());
+            let mut stats = fresh.stats();
+            stats.revision = next_base;
+            *delta_guard = (Arc::new(fresh), next_base);
+            loaded_guard.1 = loaded_guard.1.wrapping_add(1);
+            self.components_cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            stats
+        }
+    }
+
+    pub(crate) fn get_cached_components(&self, key: ComponentsCacheKey) -> Option<Arc<ComponentsCacheEntry>> {
+        let mut cache = self.components_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let pos = cache.iter().position(|(k, _)| *k == key)?;
+        let item = cache.remove(pos)?;
+        let entry = Arc::clone(&item.1);
+        cache.push_back(item);
+        Some(entry)
+    }
+
+    pub(crate) fn put_cached_components(&self, key: ComponentsCacheKey, entry: Arc<ComponentsCacheEntry>) {
+        let loaded_guard = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
+        if loaded_guard.1 != key.0 {
+            return;
+        }
+        let mut cache = self.components_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+            cache.remove(pos);
+        } else if cache.len() >= COMPONENTS_CACHE_CAP {
+            cache.pop_front();
+        }
+        cache.push_back((key, entry));
+    }
+
+    #[must_use]
+    pub fn try_begin_reload(&self) -> bool {
+        !self.reloading.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn finish_reload(&self) {
+        self.reloading.store(false, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_reloading(&self) -> bool {
+        self.reloading.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) fn check_dataset_hot_quota(name: &str, quota: Option<u64>, snap: &Snapshot) -> io::Result<()> {
+    let Some(limit) = quota else {
+        return Ok(());
+    };
+    let hot = snap.hot_bytes() as u64;
+    if hot > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!(
+                "dataset '{name}' hot CSR footprint ({hot} bytes / {} MiB) exceeds max_hot_mb quota ({limit} bytes / {} MiB)",
+                hot >> 20,
+                limit >> 20,
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Shared service state mounted on the Axum router.
+#[derive(Debug)]
+pub struct State {
+    pub config: Config,
+    pub arenas: Arenas,
+    accel_pool: Arc<Mutex<Vec<AccelScratch>>>,
+    accel_pool_cap: usize,
+    pub client_limits: ClientLimits,
+    pub jobs: Jobs,
+    pub metrics: Metrics,
+    pub memory_limit: Option<u64>,
+    pub default_graph: String,
+    graphs: BTreeMap<String, Arc<GraphSlot>>,
+    pub(crate) reload_mem_lock: tokio::sync::Mutex<()>,
+    pub(crate) sync_http_client: reqwest::Client,
+    shutting_down: AtomicBool,
+}
+
+impl State {
+    /// Load all configured snapshots from disk, validate per-dataset quotas and the aggregate
+    /// memory plan, warm hot CSR sections, build configured profile accelerators, and initialize
+    /// shared arenas & jobs.
+    pub fn load(mut config: Config) -> io::Result<Arc<Self>> {
+        config.reserve_for_interactive();
+        let graph_cfgs = config.effective_graphs();
+        if graph_cfgs.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no graph snapshots configured"));
+        }
+        let mut opened: Vec<(GraphConfig, Snapshot)> = Vec::with_capacity(graph_cfgs.len());
+        for gc in graph_cfgs {
+            let snap = open_snapshot(&gc.snapshot).map_err(|e| {
+                io::Error::new(e.kind(), format!("dataset '{}' ({}): {e}", gc.name, gc.snapshot.display()))
+            })?;
+            check_dataset_hot_quota(&gc.name, gc.max_hot_bytes, &snap)?;
+            validate_accelerate_profiles(&gc.name, &snap, &gc.accelerate_profiles)?;
+            opened.push((gc, snap));
+        }
+
+        let memory_limit = config.memory_limit.or_else(memory::detect_limit);
+        config.scale_default_results_budget(memory_limit);
+        let snap_refs: Vec<&Snapshot> = opened.iter().map(|(_, s)| s).collect();
+        let plan = MemoryPlan::estimate_multi(
+            &snap_refs,
+            config.effective_sparse_permits(),
+            config.effective_dense_permits(),
+            config.max_results_bytes,
+        );
+        plan.check(memory_limit)?;
+        for (_, snap) in &opened {
+            snap.warm();
+        }
+        for (gc, _) in &opened {
+            sync::sweep_stale_temps(&gc.snapshot_dir);
+        }
+        Self::from_snapshots(config, opened, memory_limit)
+    }
+
+    /// Build service state around a single already-loaded in-memory [`Snapshot`] (ideal for tests).
+    pub fn from_snapshot(config: Config, snapshot: Snapshot, memory_limit: Option<u64>) -> io::Result<Arc<Self>> {
+        let gc = GraphConfig {
+            name: config.default_graph.clone(),
+            snapshot: config.snapshot.clone(),
+            snapshot_dir: config.snapshot_dir.clone(),
+            default_profile: config.default_profile.clone(),
+            accelerate_profiles: config.accelerate_profiles.clone(),
+            max_hot_bytes: config.max_hot_bytes,
+            manifest_url: config.manifest_url.clone(),
+            sync_interval: config.sync_interval,
+        };
+        Self::from_snapshots(config, vec![(gc, snapshot)], memory_limit)
+    }
+
+    /// Build service state around multiple already-loaded in-memory snapshots.
+    pub fn from_snapshots(
+        mut config: Config,
+        snapshots: Vec<(GraphConfig, Snapshot)>,
+        memory_limit: Option<u64>,
+    ) -> io::Result<Arc<Self>> {
+        if snapshots.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "at least one snapshot is required"));
+        }
+        if config.allow_anonymous && config.clients.iter().any(|c| c.name == "anonymous") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "client name 'anonymous' is reserved when allow_anonymous = true",
+            ));
+        }
+        let sync_http_client = sync::build_http_client(config.allow_private_sync_urls)
+            .map_err(|e| io::Error::other(format!("failed to initialize sync HTTP client: {e}")))?;
+        config.reserve_for_interactive();
+        let memory_limit = memory_limit.or(config.memory_limit);
+        config.scale_default_results_budget(memory_limit);
+
+        let mut max_nodes = 0usize;
+        let mut total_hot_snap_bytes = 0u64;
+        let mut total_accel_bytes = 0u64;
+        let mut prepared: Vec<(GraphConfig, Loaded)> = Vec::with_capacity(snapshots.len());
+        for (gc, snap) in snapshots {
+            check_dataset_hot_quota(&gc.name, gc.max_hot_bytes, &snap)?;
+            let (accelerators, accelerator_bytes) = build_accelerators(&gc.name, &snap, &gc.accelerate_profiles)?;
+            max_nodes = max_nodes.max(snap.graph.node_count());
+            total_hot_snap_bytes = total_hot_snap_bytes.saturating_add(snap.hot_bytes() as u64);
+            total_accel_bytes = total_accel_bytes.saturating_add(accelerator_bytes as u64);
+            let path = gc.snapshot.clone();
+            prepared.push((gc, Loaded { snapshot: Arc::new(snap), path, accelerators, accelerator_bytes }));
+        }
+
+        let plan = MemoryPlan::estimate_bytes(
+            total_hot_snap_bytes,
+            max_nodes,
+            config.effective_sparse_permits(),
+            config.effective_dense_permits(),
+            config.max_results_bytes,
+        )
+        .with_accelerator_bytes(total_accel_bytes);
+        plan.check(memory_limit)?;
+
+        let mut graphs = BTreeMap::new();
+        for (gc, loaded) in prepared {
+            let name = gc.name.clone();
+            graphs.insert(name, GraphSlot::new(gc, loaded));
+        }
+
+        let default_graph = if graphs.contains_key(&config.default_graph) {
+            config.default_graph.clone()
+        } else {
+            graphs.keys().next().cloned().expect("non-empty graphs")
+        };
+
+        let sparse_permits = config.effective_sparse_permits();
+        let arenas = Arenas::new_split(sparse_permits, config.effective_dense_permits(), max_nodes);
+        let accel_pool_cap = sparse_permits.max(16);
+        let default_cap = config.default_client_searches();
+        let mut client_specs: Vec<(String, usize, bool)> = config
+            .clients
+            .iter()
+            .map(|c| (c.name.clone(), c.max_searches.unwrap_or(default_cap), c.interactive))
+            .collect();
+        if config.allow_anonymous && !client_specs.iter().any(|(n, _, _)| n == "anonymous") {
+            client_specs.push(("anonymous".to_string(), default_cap, true));
+        }
+        let client_limits = ClientLimits::new(&client_specs, config.batch_permits);
+        let jobs = Jobs::new(
+            config.max_cross_jobs,
+            config.max_queued_jobs,
+            config.max_job_result_bytes,
+            config.max_results_bytes,
+            config.job_ttl,
+            config.jobs_dir.clone(),
+        )?;
+        Ok(Arc::new(Self {
+            config,
+            arenas,
+            accel_pool: Arc::new(Mutex::new(Vec::new())),
+            accel_pool_cap,
+            client_limits,
+            jobs,
+            metrics: Metrics::new(),
+            memory_limit,
+            default_graph,
+            graphs,
+            reload_mem_lock: tokio::sync::Mutex::new(()),
+            sync_http_client,
+            shutting_down: AtomicBool::new(false),
+        }))
+    }
+
+    /// Borrow a pooled [`AccelScratch`] arena; automatically calls [`AccelScratch::release`] and
+    /// returns it to the pool on drop (including unwinds).
+    #[must_use]
+    pub fn lease_accel_scratch(&self) -> AccelScratchLease {
+        let scratch = {
+            let mut guard = self.accel_pool.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pop()
+        }
+        .unwrap_or_default();
+        AccelScratchLease { scratch: Some(scratch), pool: Arc::clone(&self.accel_pool), cap: self.accel_pool_cap }
+    }
+
+    /// Return the default dataset slot.
+    #[must_use]
+    pub fn default_slot(&self) -> &Arc<GraphSlot> {
+        self.graphs.get(&self.default_graph).expect("default graph slot present")
+    }
+
+    /// Look up a named dataset slot.
+    #[must_use]
+    pub fn graph(&self, name: &str) -> Option<&Arc<GraphSlot>> {
+        self.graphs.get(name)
+    }
+
+    /// Iterate over all configured dataset slots ordered by dataset name.
+    #[must_use]
+    pub fn graphs(&self) -> &BTreeMap<String, Arc<GraphSlot>> {
+        &self.graphs
+    }
+
+    /// Aggregate hot CSR + resident accelerator bytes across all currently resident datasets.
+    #[must_use]
+    pub fn total_hot_bytes(&self) -> u64 {
+        self.graphs.values().fold(0u64, |acc, slot| {
+            let loaded = slot.loaded();
+            acc.saturating_add(loaded.snapshot.hot_bytes() as u64).saturating_add(loaded.accelerator_bytes as u64)
+        })
+    }
+
+    /// Aggregate resident profile accelerator bytes across all currently resident datasets.
+    #[must_use]
+    pub fn total_accelerator_bytes(&self) -> u64 {
+        self.graphs.values().fold(0u64, |acc, slot| acc.saturating_add(slot.loaded().accelerator_bytes as u64))
+    }
+
+    /// Peak node count across all currently resident datasets.
+    #[must_use]
+    pub fn max_node_count(&self) -> usize {
+        self.graphs.values().map(|slot| slot.loaded().snapshot.graph.node_count()).max().unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn loaded(&self) -> Arc<Loaded> {
+        self.default_slot().loaded()
+    }
+
+    /// Return the default dataset's current [`DeltaOverlay`] handle.
+    #[must_use]
+    pub fn delta(&self) -> Arc<DeltaOverlay> {
+        self.default_slot().delta()
+    }
+
+    /// Return the default dataset's current [`DeltaStats`] with monotonic revision.
+    #[must_use]
+    pub fn delta_stats(&self) -> DeltaStats {
+        self.default_slot().delta_stats()
+    }
+
+    /// Atomically sample a consistent `(Loaded, DeltaOverlay)` pair for the default dataset.
+    #[must_use]
+    pub fn loaded_with_delta(&self) -> (Arc<Loaded>, Arc<DeltaOverlay>) {
+        self.default_slot().loaded_with_delta()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loaded_with_gen(&self) -> (Arc<Loaded>, u64) {
+        self.default_slot().loaded_with_gen()
+    }
+
+    pub fn swap_loaded(&self, next: Arc<Loaded>) {
+        self.default_slot().swap_loaded(next);
+    }
+
+    /// Atomically apply a transactional delta mutation against the default dataset's snapshot.
+    pub fn update_delta<F, E>(&self, f: F) -> Result<DeltaStats, E>
+    where
+        F: FnOnce(&Snapshot, &mut DeltaOverlay) -> Result<(), E>,
+    {
+        self.default_slot().update_delta(f)
+    }
+
+    /// Clear all entries in the default dataset's active [`DeltaOverlay`].
+    pub fn clear_delta(&self) -> DeltaStats {
+        self.default_slot().clear_delta()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_cached_components(&self, key: ComponentsCacheKey) -> Option<Arc<ComponentsCacheEntry>> {
+        self.default_slot().get_cached_components(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_cached_components(&self, key: ComponentsCacheKey, entry: Arc<ComponentsCacheEntry>) {
+        self.default_slot().put_cached_components(key, entry);
+    }
+
+    /// Attempt to acquire the exclusive reload lock on the default dataset.
+    #[must_use]
+    pub fn try_begin_reload(&self) -> bool {
+        self.default_slot().try_begin_reload()
+    }
+
+    pub fn finish_reload(&self) {
+        self.default_slot().finish_reload();
+    }
+
+    #[must_use]
+    pub fn is_reloading(&self) -> bool {
+        self.default_slot().is_reloading()
+    }
+
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Relaxed)
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Relaxed);
+        self.jobs.cancel_all();
+    }
+}
+
+/// Bind a TCP listener on `state.config.bind`.
+pub async fn bind(state: &State) -> io::Result<TcpListener> {
+    TcpListener::bind(state.config.bind).await
+}
+
+/// Serve the HTTP API with graceful shutdown on Ctrl+C / SIGTERM, periodic job sweeping,
+/// and background `manifest.json` sync watchers.
+pub async fn serve(state: Arc<State>, listener: TcpListener) -> io::Result<()> {
+    let app = handlers::router(Arc::clone(&state));
+    let sweeper_handle = tokio::spawn(jobs::sweeper(Arc::clone(&state)));
+    let sync_handles = sync::spawn_watchers(&state);
+    let shutdown_state = Arc::clone(&state);
+    let res = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown_state.begin_shutdown();
+        })
+        .await;
+    sweeper_handle.abort();
+    for h in sync_handles {
+        h.abort();
+    }
+    res
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = term => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rgraph_core::ingest::{SynthConfig, generate_synthetic};
+
+    #[test]
+    fn components_cache_rejects_stale_generation_after_reload() {
+        let snap1 = generate_synthetic(&SynthConfig {
+            node_count: 16,
+            avg_degree: 2.0,
+            hub_count: 0,
+            seed: 1,
+            include_attrs: false,
+            dataset: "gen1".into(),
+            schema: None,
+        });
+        let snap2 = generate_synthetic(&SynthConfig {
+            node_count: 32,
+            avg_degree: 2.0,
+            hub_count: 0,
+            seed: 2,
+            include_attrs: false,
+            dataset: "gen2".into(),
+            schema: None,
+        });
+        let mut cfg = Config::new("127.0.0.1:0".parse().unwrap(), PathBuf::from("gen1.rgraph"), Vec::new());
+        cfg.allow_anonymous = true;
+        let state = State::from_snapshot(cfg, snap1, None).expect("state");
+
+        let (_, gen1) = state.loaded_with_gen();
+        let stale_entry = Arc::new(ComponentsCacheEntry { component_count: 111, isolated: 0, top_roots: Vec::new() });
+        state.put_cached_components((gen1, 1), Arc::clone(&stale_entry));
+        assert!(state.get_cached_components((gen1, 1)).is_some());
+
+        // Reload advances generation and clears cache.
+        state.swap_loaded(Arc::new(Loaded {
+            snapshot: Arc::new(snap2),
+            path: PathBuf::from("gen2.rgraph"),
+            accelerators: BTreeMap::new(),
+            accelerator_bytes: 0,
+        }));
+        let (_, gen2) = state.loaded_with_gen();
+        assert_ne!(gen1, gen2);
+        assert!(state.get_cached_components((gen1, 1)).is_none());
+
+        // Late completion from gen1 MUST NOT pollute the cache.
+        state.put_cached_components((gen1, 1), stale_entry);
+        assert!(state.get_cached_components((gen1, 1)).is_none());
+
+        // Current generation gen2 inserts normally.
+        let fresh_entry = Arc::new(ComponentsCacheEntry { component_count: 222, isolated: 1, top_roots: Vec::new() });
+        state.put_cached_components((gen2, 1), fresh_entry);
+        assert_eq!(state.get_cached_components((gen2, 1)).unwrap().component_count, 222);
+    }
+
+    #[tokio::test]
+    async fn components_handler_returns_504_when_compute_lock_held_past_timeout() {
+        let snap = generate_synthetic(&SynthConfig {
+            node_count: 16,
+            avg_degree: 2.0,
+            hub_count: 0,
+            seed: 3,
+            include_attrs: false,
+            dataset: "timeout-lock".into(),
+            schema: None,
+        });
+        let mut cfg = Config::new("127.0.0.1:0".parse().unwrap(), PathBuf::from("t.rgraph"), Vec::new());
+        cfg.allow_anonymous = true;
+        cfg.request_timeout = Duration::from_millis(60);
+        let state = State::from_snapshot(cfg, snap, None).expect("state");
+
+        let listener = bind(&state).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let s2 = Arc::clone(&state);
+        let server = tokio::spawn(async move {
+            let _ = serve(s2, listener).await;
+        });
+
+        // Hold `components_compute_lock` past `request_timeout` to simulate an active slow compute.
+        let held = Arc::clone(&state.default_slot().components_compute_lock).lock_owned().await;
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        tokio::io::AsyncWriteExt::write_all(
+            &mut stream,
+            b"GET /components HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write");
+        let mut resp = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut resp).await.expect("read");
+        assert!(resp.starts_with("HTTP/1.1 504"), "expected 504 timeout, got: {resp}");
+        assert!(resp.contains("request_timeout"), "expected request_timeout error body: {resp}");
+
+        drop(held);
+        server.abort();
+    }
+}

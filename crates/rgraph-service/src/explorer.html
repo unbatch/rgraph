@@ -1,0 +1,2418 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rgraph Explorer</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --bg-panel: #161b22;
+    --bg-elev: #1f2630;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #9aa4b0;
+    --accent: #388bfd;
+    --accent-bg: #1f6feb;
+    --accent-bg-hover: #1a60d1;
+    --accent-text: #58a6ff;
+    --accent-hover: #58a6ff;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --err: #ff7b72;
+    --canvas-bg: #0a0e14;
+    --grid: rgba(139, 148, 158, 0.08);
+    --edge: rgba(139, 148, 158, 0.56);
+    --edge-hi: #58a6ff;
+    --edge-sel: #f0883e;
+    --shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
+    --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  }
+  [data-theme="light"] {
+    --bg: #f6f8fa;
+    --bg-panel: #ffffff;
+    --bg-elev: #eef2f6;
+    --border: #d0d7de;
+    --text: #1f2328;
+    --muted: #57606a;
+    --accent: #0969da;
+    --accent-bg: #0969da;
+    --accent-bg-hover: #0550ae;
+    --accent-text: #0550ae;
+    --accent-hover: #0550ae;
+    --ok: #1a7f37;
+    --warn: #9a6700;
+    --err: #cf222e;
+    --canvas-bg: #fafbfc;
+    --grid: rgba(31, 35, 40, 0.06);
+    --edge: rgba(87, 96, 106, 0.52);
+    --edge-hi: #0969da;
+    --edge-sel: #bc4c00;
+    --shadow: 0 4px 16px rgba(31, 35, 40, 0.12);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: var(--font-sans); font-size: 13px; line-height: 1.45;
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent-hover);
+    outline-offset: 2px;
+  }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  }
+  .app {
+    display: grid;
+    grid-template-rows: 50px 1fr;
+    grid-template-columns: 332px 1fr 324px;
+    height: 100vh; width: 100vw;
+  }
+  header {
+    grid-column: 1 / -1;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; gap: 12px;
+    background: var(--bg-panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; }
+  .brand-badge {
+    background: var(--accent-bg); color: #fff; font-family: var(--font-mono);
+    font-size: 11px; padding: 2px 7px; border-radius: 5px; letter-spacing: 0.02em;
+  }
+  .snap-meta {
+    display: flex; align-items: center; gap: 12px; color: var(--muted);
+    font-size: 12px; font-family: var(--font-mono); overflow: hidden; white-space: nowrap;
+  }
+  .delta-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px;
+    border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: rgba(210, 153, 34, 0.18); border: 1px solid var(--warn); color: var(--warn);
+  }
+  details.adv-filters {
+    margin-bottom: 8px; padding: 6px 8px; border: 1px solid var(--border);
+    border-radius: 6px; background: var(--bg-elev);
+  }
+  details.adv-filters > summary {
+    cursor: pointer; font-size: 11px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.05em; color: var(--muted); user-select: none;
+  }
+  details.adv-filters[open] > summary { margin-bottom: 8px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); margin-right: 4px; }
+  .dot.ok { background: var(--ok); }
+  .dot.err { background: var(--err); }
+  .hdr-actions { display: flex; align-items: center; gap: 8px; }
+
+  .btn, select, input, textarea {
+    font-family: inherit; font-size: 12.5px; color: var(--text);
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 9px; min-height: 28px;
+  }
+  input:focus-visible, select:focus-visible, textarea:focus-visible { border-color: var(--accent); }
+  .btn {
+    cursor: pointer; font-weight: 500; display: inline-flex; align-items: center; justify-content: center;
+    gap: 5px; min-width: 28px;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .btn, .item, .chip { transition: background 0.12s, border-color 0.12s; }
+  }
+  .btn:hover:not(:disabled) { background: var(--border); }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn-primary { background: var(--accent-bg); border-color: var(--accent-bg); color: #fff; }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-bg-hover); border-color: var(--accent-bg-hover); }
+  .btn-sm { padding: 4px 8px; font-size: 11.5px; min-height: 26px; }
+  a.btn { text-decoration: none; }
+
+  aside {
+    background: var(--bg-panel); overflow-y: auto; padding: 12px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  aside.left { border-right: 1px solid var(--border); }
+  aside.right { border-left: 1px solid var(--border); }
+
+  .search-wrap { position: relative; }
+  .search-row { display: flex; gap: 6px; }
+  .search-dropdown {
+    position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 25;
+    background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px;
+    box-shadow: var(--shadow); max-height: 260px; overflow-y: auto; display: none;
+    padding: 4px;
+  }
+  .search-dropdown.open { display: flex; flex-direction: column; gap: 3px; }
+  .search-opt {
+    width: 100%; text-align: left; background: transparent; border: 1px solid transparent;
+    border-radius: 5px; padding: 6px 8px; color: var(--text); cursor: pointer;
+    display: flex; flex-direction: column; gap: 2px; font-size: 12px;
+  }
+  .search-opt:hover, .search-opt.active { background: var(--bg-elev); border-color: var(--accent); }
+  .search-opt-top { display: flex; justify-content: space-between; font-family: var(--font-mono); font-size: 11px; color: var(--accent-text); }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 8px; min-height: 24px; border-radius: 999px;
+    background: var(--bg-elev); border: 1px solid var(--border);
+    color: var(--muted); font-size: 11px; font-family: var(--font-mono); cursor: pointer;
+  }
+  .chip[aria-pressed="true"] {
+    background: rgba(56, 139, 253, 0.16); border-color: var(--accent); color: var(--text);
+  }
+  .chip-example {
+    font-family: var(--font-sans); color: var(--text); border-color: var(--border);
+  }
+  .chip-example:hover { border-color: var(--accent); background: var(--border); }
+
+  .tabs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+  .tab {
+    padding: 6px 3px; text-align: center; font-size: 11px; font-weight: 600;
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 6px;
+    cursor: pointer; color: var(--muted); min-height: 28px;
+  }
+  .tab[aria-selected="true"] { background: var(--accent-bg); border-color: var(--accent-bg); color: #fff; }
+
+  .section-title {
+    font-size: 11px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--muted); margin-bottom: 6px;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+  .field label { font-size: 11.5px; color: var(--muted); display: flex; justify-content: space-between; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .check-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); cursor: pointer; }
+  .check-row input { width: auto; min-height: auto; }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+  .stage { position: relative; background: var(--canvas-bg); overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .canvas-toolbar {
+    position: absolute; top: 10px; right: 10px; display: flex; gap: 5px;
+    background: var(--bg-panel); padding: 5px; border-radius: 8px;
+    border: 1px solid var(--border); box-shadow: var(--shadow);
+  }
+  .canvas-stats {
+    position: absolute; bottom: 10px; left: 10px;
+    background: var(--bg-panel); padding: 6px 10px; border-radius: 8px;
+    border: 1px solid var(--border); font-family: var(--font-mono); font-size: 11.5px;
+    color: var(--muted); box-shadow: var(--shadow);
+  }
+  .kbd-hint {
+    position: absolute; bottom: 10px; right: 10px;
+    background: var(--bg-panel); padding: 5px 9px; border-radius: 8px;
+    border: 1px solid var(--border); font-family: var(--font-mono); font-size: 10.5px;
+    color: var(--muted); opacity: 0.85; pointer-events: none;
+  }
+  .legend {
+    position: absolute; top: 10px; left: 10px; display: flex; flex-wrap: wrap; gap: 6px;
+    max-width: 60%; pointer-events: none;
+  }
+  .legend-chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px;
+    border-radius: 999px; background: var(--bg-panel); border: 1px solid var(--border);
+    font-size: 11px; color: var(--text);
+  }
+  .legend-dot { width: 8px; height: 8px; border-radius: 50%; }
+  .tooltip {
+    position: absolute; z-index: 20; pointer-events: none; display: none;
+    background: var(--bg-panel); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 9px; box-shadow: var(--shadow); font-size: 11.5px; max-width: 260px;
+  }
+  .tooltip.show { display: block; }
+  .tooltip-title { font-weight: 600; color: var(--text); word-break: break-word; }
+  .tooltip-sub { font-family: var(--font-mono); font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  .banner {
+    padding: 8px 10px; border-radius: 6px; font-size: 12px;
+    border: 1px solid var(--err); background: rgba(248, 81, 73, 0.12); color: var(--err);
+    display: none; word-break: break-word;
+  }
+  .banner.show { display: block; }
+  .banner.info { border-color: var(--ok); background: rgba(63, 185, 80, 0.12); color: var(--ok); }
+
+  .card {
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 8px; padding: 9px;
+  }
+  .kv { display: grid; grid-template-columns: 82px 1fr; gap: 4px 8px; font-size: 12px; }
+  .kv .k { color: var(--muted); }
+  .kv .v { font-family: var(--font-mono); word-break: break-all; }
+
+  .list { display: flex; flex-direction: column; gap: 6px; }
+  .item {
+    width: 100%; text-align: left; color: var(--text);
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 6px;
+    padding: 7px 9px; cursor: pointer; font-size: 12px; font-family: inherit;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .item:hover, .item.active { border-color: var(--accent); }
+  .item-head {
+    width: 100%; display: flex; justify-content: space-between; gap: 6px;
+    font-family: var(--font-mono); font-size: 11.5px; color: var(--accent-text);
+  }
+  .item-body { color: var(--text); word-break: break-word; }
+  .item-sub { color: var(--muted); font-size: 11px; font-family: var(--font-mono); word-break: break-word; }
+
+  pre.json {
+    margin: 0; padding: 8px; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 6px; font-family: var(--font-mono); font-size: 11px;
+    max-height: 420px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+  }
+  .subtabs { display: flex; gap: 4px; }
+  .subtab {
+    flex: 1; padding: 5px; text-align: center; font-size: 11.5px; font-weight: 600;
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 6px;
+    cursor: pointer; color: var(--muted); min-height: 28px;
+  }
+  .subtab[aria-selected="true"] { color: var(--text); border-color: var(--accent); }
+
+  @media (max-width: 1080px) {
+    .app { grid-template-columns: 290px 1fr; grid-template-rows: 50px 1fr 250px; }
+    aside.right { grid-column: 1 / -1; border-left: none; border-top: 1px solid var(--border); }
+    .kbd-hint { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <span class="brand-badge">rgraph</span>
+      <span>Graph Explorer</span>
+    </div>
+    <div class="snap-meta" id="snapMeta" aria-live="polite">
+      <span><span class="dot" aria-hidden="true"></span>Connecting...</span>
+    </div>
+    <div class="hdr-actions">
+      <div id="datasetWrap" style="display:none; align-items:center; gap:6px;">
+        <label for="datasetSel" style="font-size:11.5px; color:var(--muted);">Dataset</label>
+        <select id="datasetSel" aria-label="Select graph dataset" style="max-width:190px; padding:4px 8px; min-height:26px;"></select>
+      </div>
+      <button class="btn btn-sm" id="shareBtn" type="button" title="Copy shareable link to current query">Share</button>
+      <a class="btn btn-sm" href="/openapi.json" target="_blank" rel="noopener">OpenAPI</a>
+      <a class="btn btn-sm" href="/metrics" target="_blank" rel="noopener">Metrics</a>
+      <button class="btn btn-sm" id="themeBtn" type="button" title="Toggle dark/light theme">Light</button>
+    </div>
+  </header>
+
+  <aside class="left" aria-label="Query Controls">
+    <div>
+      <div class="section-title"><label for="searchInput">Entity Search</label><span>/</span></div>
+      <div class="search-wrap">
+        <div class="search-row">
+          <input id="searchInput" type="search" autocomplete="off"
+                 role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="searchList"
+                 placeholder="Search by name or key..." style="flex:1; min-width:0;">
+          <label for="searchLabelSel" class="sr-only">Filter search by label</label>
+          <select id="searchLabelSel" style="max-width:104px;"><option value="">All</option></select>
+        </div>
+        <div id="searchList" class="search-dropdown" role="listbox" aria-label="Matching entities"></div>
+      </div>
+    </div>
+
+    <div id="examplesSection" style="display:none;">
+      <div class="section-title">Try Example</div>
+      <div class="chips" id="exampleChips"></div>
+    </div>
+
+    <div>
+      <div class="section-title"><label for="tokenInput">Authentication (Optional)</label></div>
+      <div style="display:flex; gap:6px;">
+        <input id="tokenInput" type="password" autocomplete="off" placeholder="Bearer token (blank if anonymous)" style="flex:1; min-width:0;">
+        <button class="btn btn-sm" id="connectBtn" type="button">Connect</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title" id="algoHeading">Algorithm</div>
+      <div class="tabs" id="modeTabs" role="tablist" aria-labelledby="algoHeading">
+        <button class="tab" role="tab" id="tab-expand" data-mode="expand" aria-controls="modeFields" aria-selected="true" tabindex="0" type="button">Expand</button>
+        <button class="tab" role="tab" id="tab-pair" data-mode="pair" aria-controls="modeFields" aria-selected="false" tabindex="-1" type="button">Pair</button>
+        <button class="tab" role="tab" id="tab-yens" data-mode="yens" aria-controls="modeFields" aria-selected="false" tabindex="-1" type="button">Yen's</button>
+        <button class="tab" role="tab" id="tab-shortest" data-mode="shortest" aria-controls="modeFields" aria-selected="false" tabindex="-1" type="button">Shortest</button>
+        <button class="tab" role="tab" id="tab-pattern" data-mode="pattern" aria-controls="modeFields" aria-selected="false" tabindex="-1" type="button">Pattern</button>
+        <button class="tab" role="tab" id="tab-reach" data-mode="reach" aria-controls="modeFields" aria-selected="false" tabindex="-1" type="button">Reach</button>
+        <button class="tab" role="tab" id="tab-meet" data-mode="meet" aria-controls="modeFields" aria-selected="false" tabindex="-1" type="button">Meet</button>
+        <button class="tab" role="tab" id="tab-cycles" data-mode="cycles" aria-controls="modeFields" aria-selected="false" tabindex="-1" type="button">Cycles</button>
+        <button class="tab" role="tab" id="tab-ppr" data-mode="ppr" aria-controls="modeFields" aria-selected="false" tabindex="-1" type="button">PPR</button>
+        <button class="tab" role="tab" id="tab-components" data-mode="components" aria-controls="modeFields" aria-selected="false" tabindex="-1" type="button">Comp.</button>
+      </div>
+    </div>
+
+    <div id="banner" class="banner" role="alert"></div>
+    <div id="statusLive" class="sr-only" role="status" aria-live="polite"></div>
+
+    <form id="queryForm" novalidate>
+      <div id="modeFields" role="tabpanel" aria-labelledby="tab-expand"></div>
+
+      <div class="row" id="commonProfileRow">
+        <div class="field">
+          <label for="profileSel">Profile</label>
+          <select id="profileSel"><option value="">(default)</option></select>
+        </div>
+        <div class="field" id="dirField">
+          <label for="dirSel">Direction</label>
+          <select id="dirSel">
+            <option value="">(profile)</option>
+            <option value="undirected">undirected</option>
+            <option value="outgoing">outgoing</option>
+            <option value="incoming">incoming</option>
+            <option value="schema">schema</option>
+            <option value="schema_reverse">schema_reverse</option>
+          </select>
+        </div>
+      </div>
+
+      <details id="advFilters" class="adv-filters">
+        <summary>Filters &amp; Temporal</summary>
+        <div class="row">
+          <div class="field"><label for="fMinTs">Min Ts</label><input id="fMinTs" type="number" step="1" placeholder="any"></div>
+          <div class="field"><label for="fMaxTs">Max Ts</label><input id="fMaxTs" type="number" step="1" placeholder="any"></div>
+        </div>
+        <div class="row">
+          <div class="field"><label for="fMinAmt">Min Amount</label><input id="fMinAmt" type="number" step="any" placeholder="any"></div>
+          <div class="field"><label for="fMaxAmt">Max Amount</label><input id="fMaxAmt" type="number" step="any" placeholder="any"></div>
+        </div>
+        <div id="temporalFiltersWrap" style="display:none;">
+          <div class="row" style="align-items:end;">
+            <div class="field"><label class="check-row"><input id="fMonotonic" type="checkbox"> Monotonic ts</label></div>
+            <div class="field"><label for="fMaxGap">Max Gap</label><input id="fMaxGap" type="number" step="1" min="0" placeholder="any"></div>
+          </div>
+          <div class="field" style="margin-bottom:2px;">
+            <label for="fHopTemplate">Hop Template</label>
+            <input id="fHopTemplate" type="text" placeholder="e.g. OWNS->Account; WIRE->Account">
+          </div>
+        </div>
+      </details>
+
+      <div class="field" id="edgeTypesChipsWrap" style="display:none;">
+        <div class="section-title" style="margin-bottom:4px;"><span>Edge Types</span><button type="button" class="btn btn-sm" id="resetEtBtn" style="padding:1px 6px; min-height:20px; font-size:10px;">All</button></div>
+        <div class="chips" id="edgeTypeChips" role="group" aria-label="Edge type filters"></div>
+      </div>
+
+      <div class="field" id="labelsChipsWrap" style="display:none;">
+        <div class="section-title" style="margin-bottom:4px;"><span>Allowed Labels</span><button type="button" class="btn btn-sm" id="resetLblBtn" style="padding:1px 6px; min-height:20px; font-size:10px;">All</button></div>
+        <div class="chips" id="labelFilterChips" role="group" aria-label="Allowed node label filters"></div>
+      </div>
+
+      <div class="field" id="attrsField">
+        <label class="check-row"><input id="attrsChk" type="checkbox" checked> Include node &amp; edge attributes</label>
+      </div>
+
+      <div class="actions">
+        <button class="btn btn-primary" type="submit" id="runBtn" style="flex:1;">Run Query</button>
+        <button class="btn" type="button" id="clearBtn">Clear</button>
+      </div>
+    </form>
+
+    <div>
+      <div class="section-title">Export Visible Graph</div>
+      <div class="actions">
+        <button class="btn btn-sm" type="button" id="copyDotBtn">Copy .dot</button>
+        <button class="btn btn-sm" type="button" id="copyMmdBtn">Copy Mermaid</button>
+      </div>
+    </div>
+  </aside>
+
+  <main class="stage" aria-label="Graph Canvas">
+    <canvas id="canvas" aria-label="Interactive graph visualization"></canvas>
+    <div class="legend" id="legend" aria-hidden="true"></div>
+    <div class="tooltip" id="tooltip" aria-hidden="true"></div>
+    <div class="canvas-toolbar" role="toolbar" aria-label="Canvas controls">
+      <button class="btn btn-sm" type="button" id="zoomInBtn" aria-label="Zoom in" title="Zoom in (+)">+</button>
+      <button class="btn btn-sm" type="button" id="zoomOutBtn" aria-label="Zoom out" title="Zoom out (-)">&minus;</button>
+      <button class="btn btn-sm" type="button" id="fitBtn" title="Fit to view (F)">Fit</button>
+      <button class="btn btn-sm" type="button" id="relayoutBtn" title="Re-run layout">Layout</button>
+    </div>
+    <div class="canvas-stats" id="canvasStats" role="status" aria-live="polite">Nodes: 0 | Edges: 0 | Ready</div>
+    <div class="kbd-hint" aria-hidden="true">/ search · F fit · +/- zoom · dbl-click expand · Esc clear</div>
+  </main>
+
+  <aside class="right" aria-label="Results and Inspector">
+    <div class="subtabs" id="rightTabs" role="tablist" aria-label="Inspector views">
+      <button class="subtab" role="tab" id="rtab-results" data-pane="results" aria-controls="paneResults" aria-selected="true" tabindex="0" type="button">Results</button>
+      <button class="subtab" role="tab" id="rtab-inspector" data-pane="inspector" aria-controls="paneInspector" aria-selected="false" tabindex="-1" type="button">Inspector</button>
+      <button class="subtab" role="tab" id="rtab-raw" data-pane="raw" aria-controls="paneRaw" aria-selected="false" tabindex="-1" type="button">JSON</button>
+    </div>
+    <div id="paneResults" class="list" role="tabpanel" aria-labelledby="rtab-results">
+      <div class="card" style="color:var(--muted);">Run any query or use Entity Search to visualize nodes, paths, bridges, cycles, PPR scores, or connected components. Double-click a node to expand +1 hop, or click an edge to inspect attributes.</div>
+    </div>
+    <div id="paneInspector" role="tabpanel" aria-labelledby="rtab-inspector" style="display:none;">
+      <div class="card" style="color:var(--muted);">Click any node or edge on the canvas to inspect metadata and attributes.</div>
+    </div>
+    <div id="paneRaw" role="tabpanel" aria-labelledby="rtab-raw" style="display:none;">
+      <pre class="json" id="rawJson">{}</pre>
+    </div>
+  </aside>
+</div>
+
+<script>
+(() => {
+  const PALETTE = ['#58a6ff', '#3fb950', '#d29922', '#bc8cff', '#f778ba', '#39c5cf', '#ffa657', '#ff7b72'];
+  const TWO_END_MODES = new Set(['pair', 'yens', 'shortest', 'pattern']);
+  const FORCE_LIMIT = 400;
+  const DRAG_THRESHOLD_PX = 4;
+
+  const state = {
+    mode: 'expand',
+    schema: null,
+    datasets: [],
+    defaultGraph: 'default',
+    activeDataset: '',
+    starters: [],
+    activeEdgeTypes: new Set(),
+    activeLabels: new Set(),
+    directedEdgeTypes: new Set(),
+    nodes: new Map(), // id -> { id, label, key, name, degree, attrs, x, y, vx, vy, badge }
+    edges: new Map(), // key -> { key, from, to, type, attrs, highlight, synthetic }
+    edgeGeom: [],     // cached draw/hit-test geometry from last draw()
+    selectedId: null,
+    selectedEdgeKey: null,
+    hoverTarget: null,
+    highlightPathNodes: new Set(),
+    highlightPathEdges: new Set(),
+    cam: { x: 0, y: 0, zoom: 1 },
+    draggingNode: null,
+    panning: false,
+    downPos: { x: 0, y: 0 },
+    panStart: { x: 0, y: 0, cx: 0, cy: 0 },
+    moved: false,
+    simFrames: 0,
+    rafId: null,
+    labelColors: new Map(),
+    lastJson: {},
+    lastSrc: '',
+    lastDst: '',
+    searchResults: [],
+    searchActiveIdx: -1,
+    searchTimer: null,
+    controllers: { query: null, search: null, node: null, dataset: null },
+    theme: {},
+  };
+
+  function nextSignal(slot) {
+    if (state.controllers[slot]) {
+      try { state.controllers[slot].abort(); } catch { /* ignore */ }
+    }
+    const ctrl = new AbortController();
+    state.controllers[slot] = ctrl;
+    return ctrl.signal;
+  }
+
+  function abortAllRequests() {
+    for (const k of Object.keys(state.controllers)) {
+      if (state.controllers[k]) {
+        try { state.controllers[k].abort(); } catch { /* ignore */ }
+        state.controllers[k] = null;
+      }
+    }
+  }
+
+  function isAbortError(err) {
+    return Boolean(err && (err.name === 'AbortError' || String(err.message || '').includes('aborted')));
+  }
+
+  const $ = id => document.getElementById(id);
+  const canvas = $('canvas');
+  const ctx = canvas.getContext('2d');
+  const prefersReducedMotion = () => window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  function refreshThemeCache() {
+    const cs = getComputedStyle(document.documentElement);
+    state.theme = {
+      grid: cs.getPropertyValue('--grid').trim(),
+      edge: cs.getPropertyValue('--edge').trim(),
+      edgeHi: cs.getPropertyValue('--edge-hi').trim(),
+      edgeSel: cs.getPropertyValue('--edge-sel').trim(),
+      text: cs.getPropertyValue('--text').trim(),
+      muted: cs.getPropertyValue('--muted').trim(),
+      bgPanel: cs.getPropertyValue('--bg-panel').trim(),
+    };
+  }
+
+  // Theme initialization
+  const savedTheme = localStorage.getItem('rgraph_theme') || 'dark';
+  document.documentElement.setAttribute('data-theme', savedTheme);
+  $('themeBtn').textContent = savedTheme === 'dark' ? 'Light' : 'Dark';
+  refreshThemeCache();
+  $('themeBtn').addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    const next = cur === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem('rgraph_theme', next);
+    $('themeBtn').textContent = next === 'dark' ? 'Light' : 'Dark';
+    refreshThemeCache();
+    draw();
+  });
+
+  // Token persistence in sessionStorage
+  $('tokenInput').value = sessionStorage.getItem('rgraph_token') || '';
+  $('connectBtn').addEventListener('click', () => {
+    sessionStorage.setItem('rgraph_token', $('tokenInput').value.trim());
+    clearDatasetUiState();
+    loadBootstrap();
+  });
+
+  function showBanner(msg, isInfo = false) {
+    const el = $('banner');
+    if (!msg) { el.className = 'banner'; el.textContent = ''; return; }
+    el.className = isInfo ? 'banner show info' : 'banner show';
+    el.textContent = msg;
+    if (isInfo) $('statusLive').textContent = msg;
+  }
+
+  function announce(msg) {
+    $('statusLive').textContent = msg;
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function fmtBytes(b) {
+    if (!b) return '0 B';
+    const u = ['B', 'KiB', 'MiB', 'GiB'];
+    let i = 0, v = b;
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+    return `${v.toFixed(i ? 1 : 0)} ${u[i]}`;
+  }
+
+  function nodeRef(n) {
+    if (!n) return '';
+    if (n.label && n.key) return `${n.label}:${n.key}`;
+    if (n.key) return n.key;
+    return `#${n.id}`;
+  }
+
+  function nodeCaption(n) {
+    return n.name || n.key || ('#' + n.id);
+  }
+
+  function isEdgeDirected(typeName) {
+    return state.directedEdgeTypes.has(typeName);
+  }
+
+  async function api(path, method = 'GET', body = null, signal = undefined) {
+    const headers = {};
+    const tok = $('tokenInput').value.trim();
+    if (tok) headers['Authorization'] = tok.toLowerCase().startsWith('bearer ') ? tok : 'Bearer ' + tok;
+    if (body !== null) headers['Content-Type'] = 'application/json';
+    const resp = await fetch(path, {
+      method,
+      headers,
+      body: body !== null ? JSON.stringify(body) : undefined,
+      signal,
+    });
+    const text = await resp.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch { data = { detail: text }; }
+    if (!resp.ok) {
+      throw new Error(`${resp.status} ${data?.error || ''}: ${data?.detail || resp.statusText}`);
+    }
+    return data;
+  }
+
+  function isServerDefaultDataset(name) {
+    if (!name) return true;
+    const info = state.datasets.find(g => g.name === name);
+    return info ? Boolean(info.default) : name === state.defaultGraph;
+  }
+
+  function graphPrefix() {
+    if (state.activeDataset && !isServerDefaultDataset(state.activeDataset)) {
+      return '/v1/graphs/' + encodeURIComponent(state.activeDataset);
+    }
+    return '';
+  }
+
+  function graphApi(path, method = 'GET', body = null, signal = undefined) {
+    return api(graphPrefix() + path, method, body, signal);
+  }
+
+  function renderSnapMeta(s, delta = null) {
+    if (!s) {
+      $('snapMeta').innerHTML = `<span><span class="dot" aria-hidden="true"></span>Ready (auth required)</span>`;
+      return;
+    }
+    const nodeCount = s.nodeCount || 0;
+    const label = state.activeDataset && state.datasets.length > 1
+      ? `${state.activeDataset} (${s.dataset})`
+      : (s.dataset || state.activeDataset || 'graph');
+    const deltaActive = delta && (delta.revision > 0 || delta.addedEdges > 0 || delta.deletedEdges > 0 || delta.patchedNodes > 0);
+    const deltaHtml = deltaActive
+      ? `<span class="delta-badge" title="Active CDC DeltaOverlay">Δ rev ${delta.revision} (+${delta.addedEdges}/-${delta.deletedEdges}/~${delta.patchedNodes})</span>`
+      : '';
+    $('snapMeta').innerHTML =
+      `<span><span class="dot ok" aria-hidden="true"></span>${escapeHtml(label)}</span>` +
+      `<span>${nodeCount.toLocaleString()} nodes</span>` +
+      `<span>${(s.edgeCount || 0).toLocaleString()} edges</span>` +
+      `<span>hot ${fmtBytes(s.hotBytes)}</span>` +
+      deltaHtml;
+  }
+
+  function clearDatasetUiState() {
+    abortAllRequests();
+    clearTimeout(state.searchTimer);
+    state.lastSrc = '';
+    state.lastDst = '';
+    state.starters = [];
+    state.searchResults = [];
+    state.lastJson = {};
+    $('searchInput').value = '';
+    closeSearch();
+    renderStarterChips();
+    resetCanvasState();
+    $('paneResults').innerHTML = '<div class="card" style="color:var(--muted);">Run any query or use Entity Search to visualize nodes, paths, bridges, cycles, PPR scores, or connected components. Double-click a node to expand +1 hop, or click an edge to inspect attributes.</div>';
+    $('paneInspector').innerHTML = '<div class="card" style="color:var(--muted);">Click any node or edge on the canvas to inspect metadata and attributes.</div>';
+    $('rawJson').textContent = '{}';
+    updateStats('Ready');
+    draw();
+  }
+
+  function renderDatasetSelector() {
+    const wrap = $('datasetWrap');
+    const sel = $('datasetSel');
+    sel.innerHTML = '';
+    if (state.datasets.length <= 1) {
+      wrap.style.display = 'none';
+      return;
+    }
+    wrap.style.display = 'flex';
+    for (const g of state.datasets) {
+      const opt = document.createElement('option');
+      opt.value = g.name;
+      opt.textContent = `${g.name} (${(g.snapshot?.nodeCount || 0).toLocaleString()})`;
+      sel.appendChild(opt);
+    }
+    sel.value = state.activeDataset;
+  }
+
+  $('datasetSel').addEventListener('change', () => {
+    const next = $('datasetSel').value;
+    if (!next || next === state.activeDataset) return;
+    state.activeDataset = next;
+    clearDatasetUiState();
+    loadActiveDataset(false);
+  });
+
+  function colorForLabel(label) {
+    if (!state.labelColors.has(label)) {
+      const idx = state.labelColors.size % PALETTE.length;
+      state.labelColors.set(label, PALETTE[idx]);
+      renderLegend();
+    }
+    return state.labelColors.get(label);
+  }
+
+  function renderLegend() {
+    const el = $('legend');
+    el.innerHTML = '';
+    for (const [label, col] of state.labelColors.entries()) {
+      const chip = document.createElement('span');
+      chip.className = 'legend-chip';
+      chip.innerHTML = `<span class="legend-dot" style="background:${col}"></span>${escapeHtml(label)}`;
+      el.appendChild(chip);
+    }
+  }
+
+  // Schema-driven edge-type & label filter chips
+  function renderSchemaControls(sch) {
+    const sel = $('profileSel');
+    sel.innerHTML = '<option value="">(default)</option>';
+    for (const p of sch.profiles || []) {
+      const opt = document.createElement('option');
+      opt.value = p.name;
+      opt.textContent = `${p.name} (${p.direction}, hops=${p.maxHops})`;
+      sel.appendChild(opt);
+    }
+
+    state.directedEdgeTypes.clear();
+    state.activeEdgeTypes.clear();
+    const etWrap = $('edgeTypesChipsWrap');
+    const etBox = $('edgeTypeChips');
+    etBox.innerHTML = '';
+    const ets = sch.edgeTypes || [];
+    if (ets.length) {
+      etWrap.style.display = 'block';
+      for (const et of ets) {
+        if (et.directed) state.directedEdgeTypes.add(et.name);
+        state.activeEdgeTypes.add(et.name);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'chip';
+        btn.dataset.et = et.name;
+        btn.setAttribute('aria-pressed', 'true');
+        btn.textContent = et.directed ? `${et.name} ->` : et.name;
+        btn.addEventListener('click', () => {
+          const on = btn.getAttribute('aria-pressed') === 'true';
+          if (on) state.activeEdgeTypes.delete(et.name);
+          else state.activeEdgeTypes.add(et.name);
+          btn.setAttribute('aria-pressed', String(!on));
+        });
+        etBox.appendChild(btn);
+      }
+    } else {
+      etWrap.style.display = 'none';
+    }
+
+    state.activeLabels.clear();
+    const lblWrap = $('labelsChipsWrap');
+    const lblBox = $('labelFilterChips');
+    const searchSel = $('searchLabelSel');
+    lblBox.innerHTML = '';
+    searchSel.innerHTML = '<option value="">All</option>';
+    const lbls = sch.labels || [];
+    if (lbls.length) {
+      lblWrap.style.display = 'block';
+      for (const l of lbls) {
+        state.activeLabels.add(l.name);
+        const opt = document.createElement('option');
+        opt.value = l.name;
+        opt.textContent = l.name;
+        searchSel.appendChild(opt);
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'chip';
+        btn.dataset.lbl = l.name;
+        btn.setAttribute('aria-pressed', 'true');
+        btn.textContent = l.name;
+        btn.addEventListener('click', () => {
+          const on = btn.getAttribute('aria-pressed') === 'true';
+          if (on) state.activeLabels.delete(l.name);
+          else state.activeLabels.add(l.name);
+          btn.setAttribute('aria-pressed', String(!on));
+        });
+        lblBox.appendChild(btn);
+      }
+    } else {
+      lblWrap.style.display = 'none';
+    }
+  }
+
+  $('resetEtBtn').addEventListener('click', () => {
+    for (const btn of $('edgeTypeChips').querySelectorAll('.chip')) {
+      state.activeEdgeTypes.add(btn.dataset.et);
+      btn.setAttribute('aria-pressed', 'true');
+    }
+  });
+  $('resetLblBtn').addEventListener('click', () => {
+    for (const btn of $('labelFilterChips').querySelectorAll('.chip')) {
+      state.activeLabels.add(btn.dataset.lbl);
+      btn.setAttribute('aria-pressed', 'true');
+    }
+  });
+
+  function renderStarterChips() {
+    const sec = $('examplesSection');
+    const box = $('exampleChips');
+    box.innerHTML = '';
+    if (!state.starters.length) { sec.style.display = 'none'; return; }
+    sec.style.display = 'block';
+    const n0 = state.starters[0];
+    const n1 = state.starters[1] || n0;
+    const examples = [
+      {
+        label: `Expand ${nodeCaption(n0).slice(0, 14)}`,
+        run: () => { setMode('expand'); $('fNode').value = nodeRef(n0); $('fDepth').value = '1'; runQuery(false); },
+      },
+    ];
+    if (state.starters.length >= 2) {
+      examples.push({
+        label: `Pair #1 -> #2`,
+        run: () => { setMode('pair'); $('fSrc').value = nodeRef(n0); $('fDst').value = nodeRef(n1); runQuery(false); },
+      });
+      examples.push({
+        label: `Meet top 2`,
+        run: () => { setMode('meet'); $('fSeeds').value = `${nodeRef(n0)}, ${nodeRef(n1)}`; runQuery(false); },
+      });
+    }
+    examples.push({
+      label: 'Components',
+      run: () => { setMode('components'); runQuery(false); },
+    });
+    for (const ex of examples) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'chip chip-example';
+      btn.textContent = ex.label;
+      btn.addEventListener('click', ex.run);
+      box.appendChild(btn);
+    }
+  }
+
+  // Dynamic form fields per mode
+  function defaultRef(idx = 0) {
+    if (state.starters[idx]) return nodeRef(state.starters[idx]);
+    return '';
+  }
+
+  function activeProfile() {
+    const profiles = state.schema?.profiles || [];
+    if (!profiles.length) return null;
+    const selected = $('profileSel')?.value;
+    if (selected) {
+      const hit = profiles.find(p => p.name === selected);
+      if (hit) return hit;
+    }
+    const dsInfo = state.datasets.find(g => g.name === state.activeDataset);
+    const defName = dsInfo?.defaultProfile || 'default';
+    return profiles.find(p => p.name === defName) || profiles[0];
+  }
+
+  function hopsPlaceholder(capAt = null) {
+    const p = activeProfile();
+    if (!p) return 'profile default';
+    const v = capAt !== null ? Math.min(p.maxHops, capAt) : p.maxHops;
+    return `profile (${v})`;
+  }
+
+  function costCapPlaceholder() {
+    const p = activeProfile();
+    return p ? `profile (${p.defaultCostCap})` : 'profile default';
+  }
+
+  function refreshProfilePlaceholders() {
+    const h = $('fHops');
+    if (h) h.placeholder = hopsPlaceholder(state.mode === 'shortest' || state.mode === 'pattern' || state.mode === 'cycles' ? 6 : null);
+    const c = $('fCap');
+    if (c) c.placeholder = costCapPlaceholder();
+  }
+
+  $('profileSel').addEventListener('change', refreshProfilePlaceholders);
+
+  const MODE_FORMS = {
+    expand: () => `
+      <div class="field"><label for="fNode">Node (Label:key, key, or #id)</label><input id="fNode" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="e.g. Person:alice or #0" required></div>
+      <div class="row">
+        <div class="field"><label for="fDepth">Depth</label><input id="fDepth" type="number" min="1" max="8" value="2"></div>
+        <div class="field"><label for="fLimit">Node Limit</label><input id="fLimit" type="number" min="1" max="5000" value="40"></div>
+      </div>`,
+    pair: () => `
+      <div class="field"><label for="fSrc">Source</label><input id="fSrc" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="Source node ref" required></div>
+      <div class="field"><label for="fDst">Target</label><input id="fDst" value="${escapeHtml(state.lastDst || defaultRef(1))}" placeholder="Target node ref" required></div>
+      <div class="row">
+        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="1" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder())}"></div>
+        <div class="field"><label for="fCap">Cost Cap</label><input id="fCap" type="number" step="0.5" min="0.1" value="" placeholder="${escapeHtml(costCapPlaceholder())}"></div>
+      </div>`,
+    yens: () => `
+      <div class="field"><label for="fSrc">Source</label><input id="fSrc" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="Source node ref" required></div>
+      <div class="field"><label for="fDst">Target</label><input id="fDst" value="${escapeHtml(state.lastDst || defaultRef(1))}" placeholder="Target node ref" required></div>
+      <div class="row">
+        <div class="field"><label for="fK">Top K Paths</label><input id="fK" type="number" min="1" max="50" value="5"></div>
+        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="1" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder())}"></div>
+      </div>
+      <div class="field"><label for="fCap">Cost Cap</label><input id="fCap" type="number" step="0.5" min="0.1" value="" placeholder="${escapeHtml(costCapPlaceholder())}"></div>`,
+    shortest: () => `
+      <div class="field"><label for="fSrc">Source</label><input id="fSrc" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="Source node ref" required></div>
+      <div class="field"><label for="fDst">Target</label><input id="fDst" value="${escapeHtml(state.lastDst || defaultRef(1))}" placeholder="Target node ref" required></div>
+      <div class="row">
+        <div class="field"><label for="fMinHops">Min Hops</label><input id="fMinHops" type="number" min="1" max="16" value="" placeholder="1"></div>
+        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="1" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder(6))}"></div>
+      </div>
+      <div class="field"><label for="fLimit">Path Limit</label><input id="fLimit" type="number" min="1" max="200" value="25"></div>`,
+    pattern: () => `
+      <div class="field"><label for="fSrc">Source</label><input id="fSrc" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="Source node ref" required></div>
+      <div class="field"><label for="fDst">Target</label><input id="fDst" value="${escapeHtml(state.lastDst || defaultRef(1))}" placeholder="Target node ref" required></div>
+      <div class="row">
+        <div class="field"><label for="fMinHops">Min Hops</label><input id="fMinHops" type="number" min="1" max="16" value="" placeholder="1"></div>
+        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="1" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder(6))}"></div>
+      </div>
+      <div class="field"><label for="fLimit">Path Limit</label><input id="fLimit" type="number" min="1" max="200" value="25"></div>`,
+    reach: () => `
+      <div class="field"><label for="fSeed">Seed Node</label><input id="fSeed" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="Seed node ref" required></div>
+      <div class="row">
+        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="1" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder())}"></div>
+        <div class="field"><label for="fCap">Cost Cap</label><input id="fCap" type="number" step="0.5" min="0.1" value="" placeholder="${escapeHtml(costCapPlaceholder())}"></div>
+      </div>
+      <div class="field"><label for="fLimit">Limit</label><input id="fLimit" type="number" min="1" max="2000" value="50"></div>`,
+    meet: () => `
+      <div class="field"><label for="fSeeds">Seeds (comma-separated, &ge;2)</label><input id="fSeeds" value="${escapeHtml(state.lastSrc && state.lastDst ? `${state.lastSrc}, ${state.lastDst}` : (defaultRef(0) && defaultRef(1) ? `${defaultRef(0)}, ${defaultRef(1)}` : ''))}" placeholder="seed1, seed2" required></div>
+      <div class="row">
+        <div class="field"><label for="fMinSeeds">Min Seeds</label><input id="fMinSeeds" type="number" min="2" value="2"></div>
+        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="1" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder())}"></div>
+      </div>
+      <div class="row">
+        <div class="field"><label for="fCap">Cost Cap</label><input id="fCap" type="number" step="0.5" min="0.1" value="" placeholder="${escapeHtml(costCapPlaceholder())}"></div>
+        <div class="field"><label for="fLimit">Limit</label><input id="fLimit" type="number" min="1" max="500" value="30"></div>
+      </div>`,
+    cycles: () => `
+      <div class="field"><label for="fSeed">Seed Node</label><input id="fSeed" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="Seed node ref" required></div>
+      <div class="row">
+        <div class="field"><label for="fMinHops">Min Hops</label><input id="fMinHops" type="number" min="2" max="16" value="" placeholder="2"></div>
+        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="2" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder(6))}"></div>
+      </div>
+      <div class="row">
+        <div class="field"><label for="fCap">Cost Cap</label><input id="fCap" type="number" step="0.5" min="0.1" value="" placeholder="${escapeHtml(costCapPlaceholder())}"></div>
+        <div class="field"><label for="fLimit">Limit</label><input id="fLimit" type="number" min="1" max="100" value="15"></div>
+      </div>`,
+    ppr: () => `
+      <div class="field"><label for="fSeeds">Seed Nodes (comma-separated)</label><input id="fSeeds" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="seed1, seed2" required></div>
+      <div class="row">
+        <div class="field"><label for="fAlpha">Alpha</label><input id="fAlpha" type="number" step="0.05" min="0.01" max="0.99" value="0.15"></div>
+        <div class="field"><label for="fEps">Epsilon</label><input id="fEps" type="number" step="0.0001" min="0.000001" value="0.0001"></div>
+      </div>
+      <div class="field"><label for="fLimit">Top Limit</label><input id="fLimit" type="number" min="1" max="500" value="30"></div>`,
+    components: () => `
+      <div class="field"><label for="fTop">Top Largest Components</label><input id="fTop" type="number" min="1" max="100" value="15"></div>`,
+  };
+
+  function captureEndpointInputs() {
+    const s = $('fSrc');
+    const d = $('fDst');
+    if (s && s.value.trim()) state.lastSrc = s.value.trim();
+    if (d && d.value.trim()) state.lastDst = d.value.trim();
+  }
+
+  function setMode(mode, focusTab = false) {
+    if (!MODE_FORMS[mode]) mode = 'expand';
+    captureEndpointInputs();
+    state.mode = mode;
+    document.querySelectorAll('#modeTabs .tab').forEach(b => {
+      const sel = b.dataset.mode === mode;
+      b.setAttribute('aria-selected', String(sel));
+      b.tabIndex = sel ? 0 : -1;
+      if (sel && focusTab) b.focus();
+    });
+    $('modeFields').setAttribute('aria-labelledby', `tab-${mode}`);
+    $('modeFields').innerHTML = MODE_FORMS[mode]();
+    const isComp = mode === 'components';
+    const hasTemporal = mode === 'pair' || mode === 'yens';
+    $('dirField').style.display = isComp ? 'none' : 'flex';
+    $('attrsField').style.display = isComp ? 'none' : 'flex';
+    $('advFilters').style.display = isComp ? 'none' : 'block';
+    $('temporalFiltersWrap').style.display = hasTemporal ? 'block' : 'none';
+    if ($('labelsChipsWrap').querySelector('.chip')) {
+      $('labelsChipsWrap').style.display = isComp ? 'none' : 'block';
+    }
+    refreshProfilePlaceholders();
+  }
+  setMode('expand');
+
+  function wireTablistKeyboard(containerSelector, tabSelector, onActivate) {
+    const box = document.querySelector(containerSelector);
+    box.addEventListener('keydown', e => {
+      const tabs = Array.from(box.querySelectorAll(tabSelector));
+      const idx = tabs.indexOf(document.activeElement);
+      if (idx < 0) return;
+      let next = idx;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = (idx + 1) % tabs.length;
+      else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === 'Home') next = 0;
+      else if (e.key === 'End') next = tabs.length - 1;
+      else return;
+      e.preventDefault();
+      onActivate(tabs[next], true);
+    });
+  }
+
+  $('modeTabs').addEventListener('click', e => {
+    const btn = e.target.closest('.tab');
+    if (btn) setMode(btn.dataset.mode, false);
+  });
+  wireTablistKeyboard('#modeTabs', '.tab', (btn, focus) => setMode(btn.dataset.mode, focus));
+
+  function switchRightPane(pane, focusTab = false) {
+    document.querySelectorAll('#rightTabs .subtab').forEach(b => {
+      const sel = b.dataset.pane === pane;
+      b.setAttribute('aria-selected', String(sel));
+      b.tabIndex = sel ? 0 : -1;
+      if (sel && focusTab) b.focus();
+    });
+    $('paneResults').style.display = pane === 'results' ? 'flex' : 'none';
+    $('paneInspector').style.display = pane === 'inspector' ? 'block' : 'none';
+    $('paneRaw').style.display = pane === 'raw' ? 'block' : 'none';
+  }
+  $('rightTabs').addEventListener('click', e => {
+    const btn = e.target.closest('.subtab');
+    if (btn) switchRightPane(btn.dataset.pane, false);
+  });
+  wireTablistKeyboard('#rightTabs', '.subtab', (btn, focus) => switchRightPane(btn.dataset.pane, focus));
+
+  // URL hash sync for shareable links
+  function writeHashFromForm() {
+    const p = new URLSearchParams();
+    if (state.activeDataset && !isServerDefaultDataset(state.activeDataset)) {
+      p.set('graph', state.activeDataset);
+    }
+    p.set('mode', state.mode);
+    const addIf = (k, elId) => { const el = $(elId); if (el && el.value.trim()) p.set(k, el.value.trim()); };
+    addIf('node', 'fNode');
+    addIf('src', 'fSrc');
+    addIf('dst', 'fDst');
+    addIf('seed', 'fSeed');
+    addIf('seeds', 'fSeeds');
+    addIf('depth', 'fDepth');
+    addIf('minHops', 'fMinHops');
+    addIf('hops', 'fHops');
+    addIf('cap', 'fCap');
+    addIf('k', 'fK');
+    addIf('limit', 'fLimit');
+    addIf('minSeeds', 'fMinSeeds');
+    addIf('alpha', 'fAlpha');
+    addIf('eps', 'fEps');
+    addIf('top', 'fTop');
+    if ($('profileSel').value) p.set('profile', $('profileSel').value);
+    if ($('dirSel').value) p.set('dir', $('dirSel').value);
+    addIf('minTs', 'fMinTs');
+    addIf('maxTs', 'fMaxTs');
+    addIf('minAmt', 'fMinAmt');
+    addIf('maxAmt', 'fMaxAmt');
+    if ($('fMonotonic').checked) p.set('mono', '1');
+    addIf('maxGap', 'fMaxGap');
+    addIf('hopTpl', 'fHopTemplate');
+    const totalEt = state.schema?.edgeTypes?.length || 0;
+    if (totalEt && state.activeEdgeTypes.size < totalEt) {
+      p.set('et', Array.from(state.activeEdgeTypes).join(','));
+    }
+    const totalLbl = state.schema?.labels?.length || 0;
+    if (totalLbl && state.activeLabels.size < totalLbl) {
+      p.set('lbl', Array.from(state.activeLabels).join(','));
+    }
+    history.replaceState(null, '', '#' + p.toString());
+  }
+
+  function applyHashToForm() {
+    if (!location.hash || location.hash.length <= 1) return false;
+    const p = new URLSearchParams(location.hash.slice(1));
+    const mode = p.get('mode');
+    if (!mode || !MODE_FORMS[mode]) return false;
+    setMode(mode);
+    const setIf = (k, elId) => { const el = $(elId); if (el && p.has(k)) el.value = p.get(k); };
+    setIf('node', 'fNode');
+    setIf('src', 'fSrc');
+    setIf('dst', 'fDst');
+    setIf('seed', 'fSeed');
+    setIf('seeds', 'fSeeds');
+    setIf('depth', 'fDepth');
+    setIf('minHops', 'fMinHops');
+    setIf('hops', 'fHops');
+    setIf('cap', 'fCap');
+    setIf('k', 'fK');
+    setIf('limit', 'fLimit');
+    setIf('minSeeds', 'fMinSeeds');
+    setIf('alpha', 'fAlpha');
+    setIf('eps', 'fEps');
+    setIf('top', 'fTop');
+    $('profileSel').value = p.get('profile') || '';
+    $('dirSel').value = p.get('dir') || '';
+    $('fMinTs').value = p.get('minTs') || '';
+    $('fMaxTs').value = p.get('maxTs') || '';
+    $('fMinAmt').value = p.get('minAmt') || '';
+    $('fMaxAmt').value = p.get('maxAmt') || '';
+    $('fMonotonic').checked = p.get('mono') === '1' || p.get('mono') === 'true';
+    $('fMaxGap').value = p.get('maxGap') || '';
+    $('fHopTemplate').value = p.get('hopTpl') || '';
+    refreshProfilePlaceholders();
+    if (state.schema?.edgeTypes?.length) {
+      const wanted = p.has('et') ? new Set(p.get('et').split(',').filter(Boolean)) : null;
+      state.activeEdgeTypes.clear();
+      for (const btn of $('edgeTypeChips').querySelectorAll('.chip')) {
+        const on = wanted === null || wanted.has(btn.dataset.et);
+        if (on) state.activeEdgeTypes.add(btn.dataset.et);
+        btn.setAttribute('aria-pressed', String(on));
+      }
+    }
+    if (state.schema?.labels?.length) {
+      const wanted = p.has('lbl') ? new Set(p.get('lbl').split(',').filter(Boolean)) : null;
+      state.activeLabels.clear();
+      for (const btn of $('labelFilterChips').querySelectorAll('.chip')) {
+        const on = wanted === null || wanted.has(btn.dataset.lbl);
+        if (on) state.activeLabels.add(btn.dataset.lbl);
+        btn.setAttribute('aria-pressed', String(on));
+      }
+    }
+    return true;
+  }
+
+  $('shareBtn').addEventListener('click', () => {
+    writeHashFromForm();
+    copyText(location.href, 'shareable URL');
+  });
+  window.addEventListener('hashchange', async () => {
+    const p = location.hash.length > 1 ? new URLSearchParams(location.hash.slice(1)) : null;
+    const hashGraph = p?.get('graph');
+    const targetGraph = (hashGraph && state.datasets.some(g => g.name === hashGraph))
+      ? hashGraph
+      : state.defaultGraph;
+    if (state.datasets.length && targetGraph && targetGraph !== state.activeDataset) {
+      state.activeDataset = targetGraph;
+      $('datasetSel').value = targetGraph;
+      clearDatasetUiState();
+      await loadActiveDataset(true);
+      return;
+    }
+    if (applyHashToForm()) runQuery(false);
+  });
+
+  // Live Entity Search combobox
+  const searchInput = $('searchInput');
+  const searchList = $('searchList');
+
+  function closeSearch() {
+    searchList.classList.remove('open');
+    searchInput.setAttribute('aria-expanded', 'false');
+    searchInput.removeAttribute('aria-activedescendant');
+    state.searchActiveIdx = -1;
+  }
+
+  function renderSearchDropdown(nodes) {
+    state.searchResults = nodes;
+    state.searchActiveIdx = -1;
+    searchList.innerHTML = '';
+    if (!nodes.length) {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'padding:8px; color:var(--muted); font-size:12px;';
+      empty.textContent = 'No matching entities.';
+      searchList.appendChild(empty);
+    } else {
+      nodes.forEach((n, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.id = `search-opt-${idx}`;
+        btn.className = 'search-opt';
+        btn.tabIndex = -1;
+        btn.setAttribute('role', 'option');
+        btn.setAttribute('aria-selected', 'false');
+        btn.innerHTML = `<span class="search-opt-top"><span>${escapeHtml(n.label)}:${escapeHtml(n.key || ('#' + n.id))}</span><span>deg ${n.degree}</span></span><span>${escapeHtml(n.name || n.key || ('#' + n.id))}</span>`;
+        btn.addEventListener('click', () => pickSearchResult(n));
+        searchList.appendChild(btn);
+      });
+    }
+    searchList.classList.add('open');
+    searchInput.setAttribute('aria-expanded', 'true');
+  }
+
+  function setSearchActive(idx) {
+    const opts = searchList.querySelectorAll('.search-opt');
+    if (!opts.length) return;
+    state.searchActiveIdx = ((idx % opts.length) + opts.length) % opts.length;
+    opts.forEach((el, i) => {
+      const on = i === state.searchActiveIdx;
+      el.classList.toggle('active', on);
+      el.setAttribute('aria-selected', String(on));
+      if (on) {
+        searchInput.setAttribute('aria-activedescendant', el.id);
+        el.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  }
+
+  async function pickSearchResult(n) {
+    closeSearch();
+    const node = upsertNode(n);
+    state.cam.x = node.x;
+    state.cam.y = node.y;
+    updateStats(`Selected ${nodeRef(n)}`);
+    draw();
+    await selectNode(n.id);
+  }
+
+  async function triggerSearch() {
+    const q = searchInput.value.trim();
+    const lbl = $('searchLabelSel').value;
+    if (!q && !lbl && state.starters.length) {
+      renderSearchDropdown(state.starters);
+      return;
+    }
+    const qs = new URLSearchParams({ limit: '12' });
+    if (q) qs.set('q', q);
+    else qs.set('sort', 'degree');
+    if (lbl) qs.set('label', lbl);
+    const signal = nextSignal('search');
+    try {
+      const data = await graphApi('/nodes/search?' + qs.toString(), 'GET', null, signal);
+      renderSearchDropdown(data.nodes || []);
+    } catch (e) {
+      if (!isAbortError(e)) showBanner('Search failed: ' + e.message);
+    }
+  }
+
+  searchInput.addEventListener('input', () => {
+    clearTimeout(state.searchTimer);
+    state.searchTimer = setTimeout(triggerSearch, 180);
+  });
+  searchInput.addEventListener('focus', () => {
+    if (!searchInput.value.trim() && !$('searchLabelSel').value && state.starters.length) {
+      renderSearchDropdown(state.starters);
+    } else if (searchInput.value.trim()) {
+      triggerSearch();
+    }
+  });
+  $('searchLabelSel').addEventListener('change', () => {
+    if (searchList.classList.contains('open') || searchInput.value.trim()) triggerSearch();
+  });
+  searchInput.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!searchList.classList.contains('open')) triggerSearch();
+      else setSearchActive(state.searchActiveIdx + 1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setSearchActive(state.searchActiveIdx - 1);
+    } else if (e.key === 'Enter' && searchList.classList.contains('open') && state.searchResults.length > 0) {
+      e.preventDefault();
+      const pickIdx = state.searchActiveIdx >= 0 ? state.searchActiveIdx : 0;
+      pickSearchResult(state.searchResults[pickIdx]);
+    } else if (e.key === 'Escape') {
+      closeSearch();
+    }
+  });
+  document.addEventListener('click', e => {
+    if (!e.target.closest('.search-wrap')) closeSearch();
+  });
+
+  function parseOptNum(elId, isInt = false) {
+    const el = $(elId);
+    if (!el) return null;
+    const raw = el.value.trim();
+    if (!raw) return null;
+    const n = isInt ? Number.parseInt(raw, 10) : Number(raw);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function parseHopTemplateInput(raw) {
+    const s = (raw || '').trim();
+    if (!s) return null;
+    if (s.startsWith('[')) {
+      const parsed = JSON.parse(s);
+      if (!Array.isArray(parsed)) throw new Error('hopTemplate JSON must be an array');
+      return parsed;
+    }
+    const stages = [];
+    for (const part of s.split(';').map(x => x.trim()).filter(Boolean)) {
+      const [etPart, lblPart] = part.split('->').map(x => x.trim());
+      const stage = {};
+      if (etPart && etPart !== '*') {
+        stage.edgeTypes = etPart.split(',').map(x => x.trim()).filter(Boolean);
+      }
+      if (lblPart && lblPart !== '*') {
+        stage.targetLabels = lblPart.split(',').map(x => x.trim()).filter(Boolean);
+      }
+      stages.push(stage);
+    }
+    return stages.length ? stages : null;
+  }
+
+  function commonOpts() {
+    const body = { includeAttrs: $('attrsChk').checked };
+    const profile = $('profileSel').value;
+    if (profile) body.profile = profile;
+    const dir = $('dirSel').value;
+    if (dir) body.direction = dir;
+    const allEt = state.schema?.edgeTypes || [];
+    if (allEt.length && state.activeEdgeTypes.size < allEt.length) {
+      body.edgeTypes = Array.from(state.activeEdgeTypes);
+    }
+    const allLbl = state.schema?.labels || [];
+    if (allLbl.length && state.activeLabels.size < allLbl.length) {
+      body.allowedLabels = Array.from(state.activeLabels);
+    }
+    const minTs = parseOptNum('fMinTs', true);
+    const maxTs = parseOptNum('fMaxTs', true);
+    const minAmt = parseOptNum('fMinAmt', false);
+    const maxAmt = parseOptNum('fMaxAmt', false);
+    if (minTs !== null) body.minTs = minTs;
+    if (maxTs !== null) body.maxTs = maxTs;
+    if (minAmt !== null) body.minAmount = minAmt;
+    if (maxAmt !== null) body.maxAmount = maxAmt;
+    return body;
+  }
+
+  function attachTemporalAndTemplate(body) {
+    const monotonic = Boolean($('fMonotonic')?.checked);
+    const maxGap = parseOptNum('fMaxGap', true);
+    if (monotonic || maxGap !== null) {
+      const t = { monotonic };
+      if (maxGap !== null) t.maxGap = maxGap;
+      body.temporal = t;
+    }
+    const tplRaw = $('fHopTemplate')?.value || '';
+    const tpl = parseHopTemplateInput(tplRaw);
+    if (tpl) body.hopTemplate = tpl;
+  }
+
+  function upsertNode(n, badge = null) {
+    colorForLabel(n.label || 'Node');
+    const existing = state.nodes.get(n.id);
+    if (existing) {
+      Object.assign(existing, n);
+      if (badge !== null) existing.badge = badge;
+      return existing;
+    }
+    const angle = state.nodes.size * 2.399963;
+    const radius = 60 + Math.sqrt(state.nodes.size) * 44;
+    const node = {
+      ...n,
+      badge: badge || '',
+      x: Math.cos(angle) * radius,
+      y: Math.sin(angle) * radius,
+      vx: 0,
+      vy: 0,
+    };
+    state.nodes.set(n.id, node);
+    return node;
+  }
+
+  function upsertEdge(from, to, type, attrs = null, highlight = false, synthetic = false, edgeIdx = 0) {
+    const key = `${from}->${to}:${type}#${edgeIdx}`;
+    const ex = state.edges.get(key);
+    if (ex) {
+      if (highlight) ex.highlight = true;
+      if (attrs) ex.attrs = attrs;
+      return ex;
+    }
+    const e = { key, from, to, type, attrs, highlight, synthetic };
+    state.edges.set(key, e);
+    return e;
+  }
+
+  function ingestEdgesList(edgeList, highlight = false) {
+    const counts = new Map();
+    for (const e of edgeList || []) {
+      const base = `${e.from}->${e.to}:${e.type}`;
+      const idx = counts.get(base) || 0;
+      counts.set(base, idx + 1);
+      upsertEdge(e.from, e.to, e.type, e.attrs || null, highlight, false, idx);
+    }
+  }
+
+  function ingestPath(p, highlight = true) {
+    for (const n of p.nodes || []) upsertNode(n);
+    const counts = new Map();
+    const keys = [];
+    for (const h of p.edges || []) {
+      const from = h.forward === false ? h.to : h.from;
+      const to = h.forward === false ? h.from : h.to;
+      const base = `${from}->${to}:${h.type}`;
+      const idx = counts.get(base) || 0;
+      counts.set(base, idx + 1);
+      const edge = upsertEdge(from, to, h.type, h.attrs || null, highlight, false, idx);
+      keys.push(edge.key);
+    }
+    return keys;
+  }
+
+  function stopLayout() {
+    state.simFrames = 0;
+    if (state.rafId !== null) {
+      cancelAnimationFrame(state.rafId);
+      state.rafId = null;
+    }
+  }
+
+  function resetCanvasState() {
+    stopLayout();
+    state.nodes.clear();
+    state.edges.clear();
+    state.edgeGeom = [];
+    state.selectedId = null;
+    state.selectedEdgeKey = null;
+    state.highlightPathNodes.clear();
+    state.highlightPathEdges.clear();
+    state.labelColors.clear();
+    renderLegend();
+  }
+
+  function clearGraph() {
+    resetCanvasState();
+    updateStats('Cleared');
+    draw();
+  }
+
+  function updateStats(extra = '') {
+    const msg = `Nodes: ${state.nodes.size} | Edges: ${state.edges.size}${extra ? ' | ' + extra : ''}`;
+    $('canvasStats').textContent = msg;
+  }
+
+  function renderPathCards(paths, pathEdgeKeys, emptyMsg) {
+    const el = $('paneResults');
+    el.innerHTML = '';
+    if (!paths.length) {
+      el.innerHTML = `<div class="card" style="color:var(--muted);">${escapeHtml(emptyMsg)}</div>`;
+      return;
+    }
+    paths.forEach((p, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'item';
+      const chain = (p.nodes || []).map(nodeCaption).join(' -> ');
+      btn.innerHTML = `<span class="item-head"><span>#${idx + 1}</span><span>cost ${p.cost.toFixed(3)} · ${p.hops} hops</span></span><span class="item-body">${escapeHtml(chain)}</span>`;
+      btn.addEventListener('click', () => {
+        el.querySelectorAll('.item').forEach(x => x.classList.remove('active'));
+        btn.classList.add('active');
+        state.highlightPathNodes = new Set((p.nodes || []).map(n => n.id));
+        state.highlightPathEdges = new Set(pathEdgeKeys[idx] || []);
+        draw();
+      });
+      el.appendChild(btn);
+    });
+  }
+
+  async function fetchNodeQuiet(refSpec, signal = undefined) {
+    try {
+      return await graphApi(`/nodes?ref=${encodeURIComponent(refSpec)}&includeAttrs=${$('attrsChk').checked}`, 'GET', null, signal);
+    } catch { return null; }
+  }
+
+  async function runQuery(append = false) {
+    showBanner('');
+    const btn = $('runBtn');
+    btn.disabled = true;
+    const signal = nextSignal('query');
+    try {
+      const body = commonOpts();
+      let data, elapsed = 0;
+      const mode = state.mode;
+      const optHops = parseOptNum('fHops', true);
+      const optCap = parseOptNum('fCap', false);
+      const optMinHops = parseOptNum('fMinHops', true);
+
+      // Always execute the API call BEFORE clearing existing graph state.
+      if (mode === 'expand') {
+        const nodeSpec = $('fNode').value.trim();
+        if (!nodeSpec) throw new Error('Please enter a node reference.');
+        body.node = nodeSpec;
+        body.depth = Number($('fDepth').value) || 2;
+        body.limit = Number($('fLimit').value) || 40;
+        data = await graphApi('/paths/expand', 'POST', body, signal);
+        elapsed = data.elapsedMs || 0;
+        if (!append) resetCanvasState();
+        for (const n of data.nodes || []) upsertNode(n, `h${n.hop}`);
+        ingestEdgesList(data.edges, false);
+        const el = $('paneResults');
+        el.innerHTML = `<div class="card"><b>${data.nodes.length}</b> nodes, <b>${data.edges.length}</b> edges (truncated=${data.truncated}, hubsHeld=${data.hubsHeld})</div>`;
+        for (const n of data.nodes || []) {
+          const item = document.createElement('button');
+          item.type = 'button';
+          item.className = 'item';
+          item.innerHTML = `<span class="item-head"><span>#${n.id} (${escapeHtml(n.label)})</span><span>hop ${n.hop} · deg ${n.degree}</span></span><span class="item-body">${escapeHtml(nodeCaption(n))}</span>`;
+          item.addEventListener('click', () => selectNode(n.id));
+          el.appendChild(item);
+        }
+      } else if (mode === 'pair') {
+        body.source = $('fSrc').value.trim();
+        body.target = $('fDst').value.trim();
+        if (!body.source || !body.target) throw new Error('Source and Target are required.');
+        if (optHops !== null) body.maxHops = optHops;
+        if (optCap !== null) body.costCap = optCap;
+        attachTemporalAndTemplate(body);
+        data = await graphApi('/paths/pair', 'POST', body, signal);
+        elapsed = data.stats?.elapsedMs || 0;
+        if (!append) resetCanvasState();
+        const paths = data.path ? [data.path] : [];
+        const edgeKeys = paths.map(p => ingestPath(p, true));
+        renderPathCards(paths, edgeKeys, 'No path found within bounds.');
+      } else if (mode === 'yens') {
+        body.source = $('fSrc').value.trim();
+        body.target = $('fDst').value.trim();
+        if (!body.source || !body.target) throw new Error('Source and Target are required.');
+        body.k = Number($('fK').value) || 5;
+        if (optHops !== null) body.maxHops = optHops;
+        if (optCap !== null) body.costCap = optCap;
+        attachTemporalAndTemplate(body);
+        data = await graphApi('/paths/yens', 'POST', body, signal);
+        elapsed = data.stats?.elapsedMs || 0;
+        if (!append) resetCanvasState();
+        const paths = data.paths || [];
+        const edgeKeys = paths.map(p => ingestPath(p, true));
+        renderPathCards(paths, edgeKeys, 'No paths found.');
+      } else if (mode === 'shortest' || mode === 'pattern') {
+        body.source = $('fSrc').value.trim();
+        body.target = $('fDst').value.trim();
+        if (!body.source || !body.target) throw new Error('Source and Target are required.');
+        if (optMinHops !== null) body.minHops = optMinHops;
+        if (optHops !== null) body.maxHops = optHops;
+        body.limit = Number($('fLimit').value) || 25;
+        data = await graphApi(`/paths/${mode}`, 'POST', body, signal);
+        elapsed = data.stats?.elapsedMs || 0;
+        if (!append) resetCanvasState();
+        const paths = data.paths || [];
+        const edgeKeys = paths.map(p => ingestPath(p, true));
+        renderPathCards(paths, edgeKeys, `No ${mode} paths found within bounds.`);
+      } else if (mode === 'reach') {
+        body.seed = $('fSeed').value.trim();
+        if (!body.seed) throw new Error('Seed node is required.');
+        if (optHops !== null) body.maxHops = optHops;
+        if (optCap !== null) body.costCap = optCap;
+        body.limit = Number($('fLimit').value) || 50;
+        const [resData, seedNode] = await Promise.all([
+          graphApi('/paths/reach', 'POST', body, signal),
+          fetchNodeQuiet(body.seed, signal),
+        ]);
+        data = resData;
+        elapsed = data.stats?.elapsedMs || 0;
+        if (!append) resetCanvasState();
+        if (seedNode) {
+          upsertNode(seedNode, 'seed');
+          state.highlightPathNodes.add(seedNode.id);
+        }
+        const el = $('paneResults');
+        el.innerHTML = `<div class="card">Reached <b>${data.totalReached}</b> nodes (showing ${data.entries.length})</div>`;
+        for (const e of data.entries || []) {
+          upsertNode(e.node, `h${e.hops}`);
+          if (seedNode && seedNode.id !== e.node.id) {
+            upsertEdge(seedNode.id, e.node.id, `h${e.hops} (${e.cost.toFixed(1)})`, { cost: e.cost, hops: e.hops }, false, true, 0);
+          }
+          const item = document.createElement('button');
+          item.type = 'button';
+          item.className = 'item';
+          item.innerHTML = `<span class="item-head"><span>#${e.node.id} (${escapeHtml(e.node.label)})</span><span>cost ${e.cost.toFixed(3)} · h${e.hops}</span></span><span class="item-body">${escapeHtml(nodeCaption(e.node))}</span>`;
+          item.addEventListener('click', () => selectNode(e.node.id));
+          el.appendChild(item);
+        }
+      } else if (mode === 'meet') {
+        body.seeds = $('fSeeds').value.split(',').map(s => s.trim()).filter(Boolean);
+        if (body.seeds.length < 2) throw new Error('Meet requires at least 2 comma-separated seeds.');
+        body.minSeeds = Number($('fMinSeeds').value) || 2;
+        if (optHops !== null) body.maxHops = optHops;
+        if (optCap !== null) body.costCap = optCap;
+        body.limit = Number($('fLimit').value) || 30;
+        const [resData, ...seedNodes] = await Promise.all([
+          graphApi('/paths/meet', 'POST', body, signal),
+          ...body.seeds.slice(0, 8).map(s => fetchNodeQuiet(s, signal)),
+        ]);
+        data = resData;
+        elapsed = data.stats?.elapsedMs || 0;
+        if (!append) resetCanvasState();
+        for (const sn of seedNodes) {
+          if (sn) {
+            upsertNode(sn, 'seed');
+            state.highlightPathNodes.add(sn.id);
+          }
+        }
+        const el = $('paneResults');
+        el.innerHTML = `<div class="card">Found <b>${data.bridges.length}</b> common bridge nodes</div>`;
+        for (const b of data.bridges || []) {
+          upsertNode(b.node, `${b.seedsReached}s`);
+          const legSummaries = [];
+          for (const leg of b.legs || []) {
+            upsertNode(leg.seed, 'seed');
+            state.highlightPathNodes.add(leg.seed.id);
+            upsertEdge(leg.seed.id, b.node.id, `h${leg.hops} (${leg.cost.toFixed(1)})`, { cost: leg.cost, hops: leg.hops }, true, true, 0);
+            legSummaries.push(`${nodeCaption(leg.seed)}: h${leg.hops} (${leg.cost.toFixed(2)})`);
+          }
+          const item = document.createElement('button');
+          item.type = 'button';
+          item.className = 'item';
+          item.innerHTML =
+            `<span class="item-head"><span>#${b.node.id} (${escapeHtml(b.node.label)})</span><span>${b.seedsReached} seeds · cost ${b.totalCost.toFixed(2)}</span></span>` +
+            `<span class="item-body">${escapeHtml(nodeCaption(b.node))}</span>` +
+            (legSummaries.length ? `<span class="item-sub">${escapeHtml(legSummaries.join(' | '))}</span>` : '');
+          item.addEventListener('click', () => selectNode(b.node.id));
+          el.appendChild(item);
+        }
+      } else if (mode === 'cycles') {
+        body.seed = $('fSeed').value.trim();
+        if (!body.seed) throw new Error('Seed node is required.');
+        if (optMinHops !== null) body.minHops = optMinHops;
+        if (optHops !== null) body.maxHops = optHops;
+        if (optCap !== null) body.costCap = optCap;
+        body.limit = Number($('fLimit').value) || 15;
+        data = await graphApi('/paths/cycles', 'POST', body, signal);
+        elapsed = data.stats?.elapsedMs || 0;
+        if (!append) resetCanvasState();
+        const cycles = data.cycles || [];
+        const edgeKeys = cycles.map(p => ingestPath(p, true));
+        renderPathCards(cycles, edgeKeys, 'No cycles found within bounds.');
+      } else if (mode === 'ppr') {
+        body.seeds = $('fSeeds').value.split(',').map(s => s.trim()).filter(Boolean);
+        if (!body.seeds.length) throw new Error('At least 1 seed node is required.');
+        body.alpha = Number($('fAlpha').value) || 0.15;
+        body.eps = Number($('fEps').value) || 0.0001;
+        body.limit = Number($('fLimit').value) || 30;
+        const [resData, ...seedNodes] = await Promise.all([
+          graphApi('/paths/ppr', 'POST', body, signal),
+          ...body.seeds.slice(0, 8).map(s => fetchNodeQuiet(s, signal)),
+        ]);
+        data = resData;
+        elapsed = data.elapsedMs || 0;
+        if (!append) resetCanvasState();
+        const seedIds = new Set();
+        for (const sn of seedNodes) {
+          if (sn) {
+            seedIds.add(sn.id);
+            upsertNode(sn, 'seed');
+            state.highlightPathNodes.add(sn.id);
+          }
+        }
+        const el = $('paneResults');
+        el.innerHTML = `<div class="card">Top <b>${data.scores.length}</b> nodes (${data.pushes.toLocaleString()} pushes, res=${data.residualSum.toFixed(5)})</div>`;
+        for (const s of data.scores || []) {
+          const badge = seedIds.has(s.node.id) ? 'seed' : s.score.toFixed(3);
+          upsertNode(s.node, badge);
+          const item = document.createElement('button');
+          item.type = 'button';
+          item.className = 'item';
+          item.innerHTML = `<span class="item-head"><span>#${s.node.id} (${escapeHtml(s.node.label)})</span><span>score ${s.score.toFixed(5)}</span></span><span class="item-body">${escapeHtml(nodeCaption(s.node))}</span>`;
+          item.addEventListener('click', () => selectNode(s.node.id));
+          el.appendChild(item);
+        }
+      } else if (mode === 'components') {
+        const qs = new URLSearchParams();
+        qs.set('top', String(Number($('fTop').value) || 15));
+        if ($('profileSel').value) qs.set('profile', $('profileSel').value);
+        const allEt = state.schema?.edgeTypes || [];
+        if (allEt.length && state.activeEdgeTypes.size < allEt.length) {
+          qs.set('edgeTypes', Array.from(state.activeEdgeTypes).join(','));
+        }
+        data = await graphApi('/components?' + qs.toString(), 'GET', null, signal);
+        elapsed = data.elapsedMs || 0;
+        if (!append) resetCanvasState();
+        const el = $('paneResults');
+        el.innerHTML = `<div class="card"><b>${data.componentCount.toLocaleString()}</b> components · <b>${data.isolated.toLocaleString()}</b> isolated</div>`;
+        for (const c of data.largest || []) {
+          upsertNode(c.root, `n=${c.size}`);
+          const item = document.createElement('button');
+          item.type = 'button';
+          item.className = 'item';
+          item.innerHTML = `<span class="item-head"><span>size ${c.size.toLocaleString()}</span><span>#${c.root.id} (${escapeHtml(c.root.label)})</span></span><span class="item-body">${escapeHtml(nodeCaption(c.root))}</span>`;
+          item.addEventListener('click', () => selectNode(c.root.id));
+          el.appendChild(item);
+        }
+      }
+
+      state.lastJson = data;
+      $('rawJson').textContent = JSON.stringify(data, null, 2);
+      updateStats(`${elapsed.toFixed(2)} ms`);
+      writeHashFromForm();
+      startLayout(140);
+      setTimeout(fitView, state.nodes.size > FORCE_LIMIT || prefersReducedMotion() ? 20 : 160);
+    } catch (e) {
+      if (!isAbortError(e)) showBanner(e.message);
+    } finally {
+      if (state.controllers.query?.signal === signal) btn.disabled = false;
+    }
+  }
+
+  $('queryForm').addEventListener('submit', e => { e.preventDefault(); runQuery(false); });
+  $('clearBtn').addEventListener('click', clearGraph);
+
+  async function expandOneHop(id) {
+    const signal = nextSignal('query');
+    try {
+      const body = { ...commonOpts(), node: '#' + id, depth: 1, limit: 35 };
+      const data = await graphApi('/paths/expand', 'POST', body, signal);
+      for (const x of data.nodes || []) upsertNode(x);
+      ingestEdgesList(data.edges, false);
+      updateStats(`+${data.nodes.length} expanded`);
+      startLayout(100);
+    } catch (err) {
+      if (!isAbortError(err)) showBanner(err.message);
+    }
+  }
+
+  function applyEndpoint(which, refVal) {
+    if (which === 'src') state.lastSrc = refVal;
+    else state.lastDst = refVal;
+    if (!TWO_END_MODES.has(state.mode)) {
+      setMode('pair');
+    }
+    const targetInput = which === 'src' ? $('fSrc') : $('fDst');
+    if (targetInput) {
+      targetInput.value = refVal;
+      targetInput.focus();
+    }
+    announce(`${which === 'src' ? 'Source' : 'Target'} set to ${refVal}`);
+  }
+
+  async function selectNode(id) {
+    state.selectedId = id;
+    state.selectedEdgeKey = null;
+    draw();
+    switchRightPane('inspector');
+    const signal = nextSignal('node');
+    let n = state.nodes.get(id);
+    try {
+      const fresh = await graphApi(`/nodes?ref=${encodeURIComponent('#' + id)}&includeAttrs=true`, 'GET', null, signal);
+      n = upsertNode(fresh, n?.badge || null);
+    } catch (e) {
+      if (isAbortError(e)) return;
+      /* fallback to cached node */
+    }
+    if (!n) return;
+    const refVal = nodeRef(n);
+    const attrsEntries = Object.entries(n.attrs || {});
+    const attrsHtml = attrsEntries.length
+      ? `<div class="section-title" style="margin-top:10px;">Attributes</div><div class="kv">${attrsEntries.map(([k, v]) => `<div class="k">${escapeHtml(k)}</div><div class="v">${escapeHtml(JSON.stringify(v))}</div>`).join('')}</div>`
+      : '<div style="color:var(--muted); margin-top:8px;">No attributes on this node.</div>';
+    $('paneInspector').innerHTML = `
+      <div class="card">
+        <div class="kv">
+          <div class="k">ID</div><div class="v">#${n.id}</div>
+          <div class="k">Label</div><div class="v">${escapeHtml(n.label)}</div>
+          <div class="k">Key</div><div class="v">${escapeHtml(n.key)}</div>
+          <div class="k">Name</div><div class="v">${escapeHtml(n.name || '-')}</div>
+          <div class="k">Degree</div><div class="v">${n.degree}</div>
+        </div>
+        ${attrsHtml}
+        <div class="actions" style="margin-top:12px;">
+          <button class="btn btn-sm btn-primary" type="button" id="actExpand1">Expand +1 hop</button>
+          <button class="btn btn-sm" type="button" id="actSetSrc">Set Source</button>
+          <button class="btn btn-sm" type="button" id="actSetDst">Set Target</button>
+          <button class="btn btn-sm" type="button" id="actCycles">Cycles</button>
+        </div>
+      </div>`;
+    $('actExpand1').addEventListener('click', () => expandOneHop(n.id));
+    $('actSetSrc').addEventListener('click', () => applyEndpoint('src', refVal));
+    $('actSetDst').addEventListener('click', () => applyEndpoint('dst', refVal));
+    $('actCycles').addEventListener('click', () => {
+      state.lastSrc = refVal;
+      setMode('cycles');
+      $('fSeed').value = refVal;
+      runQuery(false);
+    });
+  }
+
+  function selectEdge(edge) {
+    state.selectedEdgeKey = edge.key;
+    state.selectedId = null;
+    draw();
+    switchRightPane('inspector');
+    const a = state.nodes.get(edge.from);
+    const b = state.nodes.get(edge.to);
+    const dirLabel = edge.synthetic ? 'computed leg' : (isEdgeDirected(edge.type) ? 'directed' : 'undirected');
+    const attrsEntries = Object.entries(edge.attrs || {});
+    const attrsHtml = attrsEntries.length
+      ? `<div class="section-title" style="margin-top:10px;">Edge Attributes</div><div class="kv">${attrsEntries.map(([k, v]) => `<div class="k">${escapeHtml(k)}</div><div class="v">${escapeHtml(JSON.stringify(v))}</div>`).join('')}</div>`
+      : '<div style="color:var(--muted); margin-top:8px;">No attributes on this edge.</div>';
+    $('paneInspector').innerHTML = `
+      <div class="card">
+        <div class="section-title">Edge</div>
+        <div class="kv">
+          <div class="k">Type</div><div class="v">${escapeHtml(edge.type)}</div>
+          <div class="k">Kind</div><div class="v">${escapeHtml(dirLabel)}</div>
+          <div class="k">From</div><div class="v">${escapeHtml(a ? nodeRef(a) : ('#' + edge.from))}</div>
+          <div class="k">To</div><div class="v">${escapeHtml(b ? nodeRef(b) : ('#' + edge.to))}</div>
+        </div>
+        ${attrsHtml}
+        <div class="actions" style="margin-top:12px;">
+          <button class="btn btn-sm" type="button" id="actInspFrom">Inspect From</button>
+          <button class="btn btn-sm" type="button" id="actInspTo">Inspect To</button>
+        </div>
+      </div>`;
+    $('actInspFrom').addEventListener('click', () => selectNode(edge.from));
+    $('actInspTo').addEventListener('click', () => selectNode(edge.to));
+  }
+
+  // Export DOT / Mermaid from currently visible graph
+  function mermaidEsc(s) {
+    return String(s ?? '')
+      .replace(/"/g, "'")
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/\|/g, '/')
+      .replace(/\[/g, '(')
+      .replace(/\]/g, ')')
+      .replace(/#/g, 'No.')
+      .replace(/;/g, ',');
+  }
+
+  function buildDot() {
+    let out = 'digraph rgraph {\n  rankdir=LR;\n  node [shape=box, style=rounded];\n';
+    for (const n of state.nodes.values()) {
+      const lbl = `${n.label}:${nodeCaption(n)}`.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      out += `  n${n.id} [label="${lbl}"];\n`;
+    }
+    for (const e of state.edges.values()) {
+      const lbl = String(e.type).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      const dirAttr = (e.synthetic || isEdgeDirected(e.type)) ? '' : ', dir=none';
+      out += `  n${e.from} -> n${e.to} [label="${lbl}"${dirAttr}];\n`;
+    }
+    return out + '}\n';
+  }
+
+  function buildMermaid() {
+    let out = 'graph LR\n';
+    for (const n of state.nodes.values()) {
+      const lbl = mermaidEsc(`${n.label}:${nodeCaption(n)}`);
+      out += `  n${n.id}["${lbl}"]\n`;
+    }
+    for (const e of state.edges.values()) {
+      const lbl = mermaidEsc(e.type);
+      const link = (e.synthetic || isEdgeDirected(e.type)) ? '-->' : '---';
+      out += `  n${e.from} ${link}|${lbl}| n${e.to}\n`;
+    }
+    return out;
+  }
+
+  async function copyText(text, label) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showBanner(`Copied ${label} to clipboard.`, true);
+    } catch {
+      $('rawJson').textContent = text;
+      switchRightPane('raw');
+      showBanner(`Clipboard unavailable; ${label} shown in JSON tab.`, true);
+    }
+  }
+  $('copyDotBtn').addEventListener('click', () => copyText(buildDot(), 'GraphViz .dot'));
+  $('copyMmdBtn').addEventListener('click', () => copyText(buildMermaid(), 'Mermaid'));
+
+  // Layout engine (guarded O(N^2) above FORCE_LIMIT + single-rAF invariant)
+  function resizeCanvas() {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.parentElement.getBoundingClientRect();
+    canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+    canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    draw();
+  }
+  window.addEventListener('resize', resizeCanvas);
+
+  function applyDeterministicLayout() {
+    const nodes = Array.from(state.nodes.values());
+    const n = nodes.length;
+    if (!n) return;
+    if (n <= 1) { nodes[0].x = 0; nodes[0].y = 0; return; }
+    // Deterministic phyllotaxis / radial layout grouped by degree so hubs sit near center.
+    nodes.sort((a, b) => (b.degree || 0) - (a.degree || 0) || a.id - b.id);
+    const spacing = n > 1000 ? 32 : 46;
+    for (let i = 0; i < n; i++) {
+      const r = spacing * Math.sqrt(i + 0.5);
+      const theta = i * 2.399963229728653;
+      nodes[i].x = Math.cos(theta) * r;
+      nodes[i].y = Math.sin(theta) * r;
+      nodes[i].vx = 0;
+      nodes[i].vy = 0;
+    }
+  }
+
+  function startLayout(frames = 120) {
+    if (state.nodes.size > FORCE_LIMIT || prefersReducedMotion()) {
+      stopLayout();
+      applyDeterministicLayout();
+      draw();
+      return;
+    }
+    state.simFrames = Math.max(state.simFrames, frames);
+    if (state.rafId === null) {
+      state.rafId = requestAnimationFrame(tick);
+    }
+  }
+
+  function tick() {
+    state.rafId = null;
+    if (state.simFrames > 0) {
+      stepForce();
+      state.simFrames--;
+      draw();
+      if (state.simFrames > 0) {
+        state.rafId = requestAnimationFrame(tick);
+      }
+    }
+  }
+
+  function stepForce() {
+    const nodes = Array.from(state.nodes.values());
+    const n = nodes.length;
+    if (n <= 1 || n > FORCE_LIMIT) return;
+    const repulse = 4400;
+    const kSpring = 0.04;
+    const ideal = 120;
+    for (let i = 0; i < n; i++) {
+      const a = nodes[i];
+      if (a === state.draggingNode) continue;
+      a.vx -= a.x * 0.0025;
+      a.vy -= a.y * 0.0025;
+      for (let j = i + 1; j < n; j++) {
+        const b = nodes[j];
+        const dx = a.x - b.x, dy = a.y - b.y;
+        const d2 = dx * dx + dy * dy + 0.01;
+        if (d2 > 280000) continue;
+        const d = Math.sqrt(d2);
+        const f = repulse / d2;
+        const fx = (dx / d) * f, fy = (dy / d) * f;
+        a.vx += fx; a.vy += fy;
+        if (b !== state.draggingNode) { b.vx -= fx; b.vy -= fy; }
+      }
+    }
+    for (const e of state.edges.values()) {
+      const a = state.nodes.get(e.from), b = state.nodes.get(e.to);
+      if (!a || !b || a === b) continue;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const d = Math.sqrt(dx * dx + dy * dy) || 1;
+      const f = (d - ideal) * kSpring;
+      const fx = (dx / d) * f, fy = (dy / d) * f;
+      if (a !== state.draggingNode) { a.vx += fx; a.vy += fy; }
+      if (b !== state.draggingNode) { b.vx -= fx; b.vy -= fy; }
+    }
+    for (const a of nodes) {
+      if (a === state.draggingNode) continue;
+      a.vx *= 0.82; a.vy *= 0.82;
+      a.x += Math.max(-25, Math.min(25, a.vx));
+      a.y += Math.max(-25, Math.min(25, a.vy));
+    }
+  }
+
+  function screenToWorld(sx, sy) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (sx - rect.width / 2) / state.cam.zoom + state.cam.x,
+      y: (sy - rect.height / 2) / state.cam.zoom + state.cam.y,
+    };
+  }
+
+  function fitView() {
+    const nodes = Array.from(state.nodes.values());
+    if (!nodes.length) { state.cam = { x: 0, y: 0, zoom: 1 }; draw(); return; }
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const n of nodes) {
+      minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x);
+      minY = Math.min(minY, n.y); maxY = Math.max(maxY, n.y);
+    }
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(120, maxX - minX + 140);
+    const h = Math.max(120, maxY - minY + 140);
+    state.cam.x = (minX + maxX) / 2;
+    state.cam.y = (minY + maxY) / 2;
+    state.cam.zoom = Math.max(0.12, Math.min(2.2, Math.min(rect.width / w, rect.height / h) * 0.88));
+    draw();
+  }
+
+  function draw() {
+    const rect = canvas.getBoundingClientRect();
+    const w = rect.width, h = rect.height;
+    ctx.clearRect(0, 0, w, h);
+
+    // Subtle background grid
+    const step = 48 * state.cam.zoom;
+    if (step > 14) {
+      ctx.strokeStyle = state.theme.grid;
+      ctx.lineWidth = 1;
+      const ox = (w / 2 - state.cam.x * state.cam.zoom) % step;
+      const oy = (h / 2 - state.cam.y * state.cam.zoom) % step;
+      ctx.beginPath();
+      for (let x = ox; x < w; x += step) { ctx.moveTo(x, 0); ctx.lineTo(x, h); }
+      for (let y = oy; y < h; y += step) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
+      ctx.stroke();
+    }
+
+    ctx.save();
+    ctx.translate(w / 2, h / 2);
+    ctx.scale(state.cam.zoom, state.cam.zoom);
+    ctx.translate(-state.cam.x, -state.cam.y);
+
+    const { edge: edgeColor, edgeHi, edgeSel, text: textCol, muted: mutedCol } = state.theme;
+    const hasPathSel = state.highlightPathEdges.size > 0;
+
+    // Group edges by unordered endpoint pair to curve parallel & bidirectional edges
+    const pairGroups = new Map();
+    for (const e of state.edges.values()) {
+      const pk = e.from === e.to
+        ? `self:${e.from}`
+        : (e.from < e.to ? `${e.from}|${e.to}` : `${e.to}|${e.from}`);
+      if (!pairGroups.has(pk)) pairGroups.set(pk, []);
+      pairGroups.get(pk).push(e);
+    }
+
+    const geoms = [];
+    for (const group of pairGroups.values()) {
+      const m = group.length;
+      group.forEach((e, idx) => {
+        const a = state.nodes.get(e.from), b = state.nodes.get(e.to);
+        if (!a || !b) return;
+        const isSel = e.key === state.selectedEdgeKey;
+        const isHi = hasPathSel ? state.highlightPathEdges.has(e.key) : e.highlight;
+        const directed = e.synthetic || isEdgeDirected(e.type);
+
+        ctx.strokeStyle = isSel ? edgeSel : (isHi ? edgeHi : edgeColor);
+        ctx.lineWidth = isSel ? 3.0 : (isHi ? 2.3 : 1.3);
+        ctx.setLineDash(e.synthetic ? [5, 4] : []);
+
+        if (a === b) {
+          // Self-loop arc
+          const loopR = 18 + idx * 10;
+          const cx = a.x, cy = a.y - 14 - loopR;
+          ctx.beginPath();
+          ctx.arc(cx, cy, loopR, 0.35 * Math.PI, 2.15 * Math.PI);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          geoms.push({ kind: 'loop', edge: e, cx, cy, r: loopR });
+          if (state.cam.zoom >= 0.55) {
+            ctx.fillStyle = isSel ? edgeSel : (isHi ? edgeHi : mutedCol);
+            ctx.font = '10px ui-monospace, monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(e.type, cx, cy - loopR - 2);
+          }
+          return;
+        }
+
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const d = Math.hypot(dx, dy) || 1;
+        const ux = dx / d, uy = dy / d;
+        // Canonical normal for the unordered pair so A->B and B->A curve to opposite sides
+        const sign = e.from < e.to ? 1 : -1;
+        const nx = -uy * sign, ny = ux * sign;
+        const offset = m === 1 ? 0 : (idx - (m - 1) / 2) * 34;
+        const cx = (a.x + b.x) / 2 + nx * offset;
+        const cy = (a.y + b.y) / 2 + ny * offset;
+
+        const rStart = 14, rEnd = 17;
+        const t1x = cx - a.x, t1y = cy - a.y;
+        const t1d = Math.hypot(t1x, t1y) || 1;
+        const sx = a.x + (t1x / t1d) * rStart;
+        const sy = a.y + (t1y / t1d) * rStart;
+
+        const t2x = b.x - cx, t2y = b.y - cy;
+        const t2d = Math.hypot(t2x, t2y) || 1;
+        const ex = b.x - (t2x / t2d) * rEnd;
+        const ey = b.y - (t2y / t2d) * rEnd;
+
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        if (offset === 0) ctx.lineTo(ex, ey);
+        else ctx.quadraticCurveTo(cx, cy, ex, ey);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (directed) {
+          const ang = Math.atan2(t2y, t2x);
+          ctx.fillStyle = ctx.strokeStyle;
+          ctx.beginPath();
+          ctx.moveTo(ex, ey);
+          ctx.lineTo(ex - 8 * Math.cos(ang - 0.35), ey - 8 * Math.sin(ang - 0.35));
+          ctx.lineTo(ex - 8 * Math.cos(ang + 0.35), ey - 8 * Math.sin(ang + 0.35));
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        // Midpoint at t=0.5 on quadratic bezier
+        const mx = 0.25 * sx + 0.5 * cx + 0.25 * ex;
+        const my = 0.25 * sy + 0.5 * cy + 0.25 * ey;
+        geoms.push({ kind: 'curve', edge: e, sx, sy, cx, cy, ex, ey });
+
+        if (state.cam.zoom >= 0.55) {
+          ctx.fillStyle = isSel ? edgeSel : (isHi ? edgeHi : mutedCol);
+          ctx.font = '10px ui-monospace, monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText(e.type, mx, my - 3);
+        }
+      });
+    }
+    state.edgeGeom = geoms;
+
+    // Nodes
+    for (const n of state.nodes.values()) {
+      const col = colorForLabel(n.label || 'Node');
+      const isSel = n.id === state.selectedId;
+      const isHi = state.highlightPathNodes.has(n.id);
+      const r = isSel ? 17 : 13;
+
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = col;
+      ctx.fill();
+      if (isSel || isHi) {
+        ctx.lineWidth = isSel ? 3.2 : 2.5;
+        ctx.strokeStyle = textCol;
+        ctx.stroke();
+      }
+
+      if (n.badge) {
+        ctx.fillStyle = '#0d1117';
+        ctx.font = 'bold 9px ui-monospace, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(n.badge, n.x, n.y);
+      }
+
+      if (state.cam.zoom >= 0.42) {
+        ctx.fillStyle = textCol;
+        ctx.font = '11px ui-sans-serif, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        const caption = nodeCaption(n);
+        ctx.fillText(caption.length > 22 ? caption.slice(0, 21) + '…' : caption, n.x, n.y + r + 4);
+      }
+    }
+    ctx.restore();
+  }
+
+  function hitNode(sx, sy) {
+    const p = screenToWorld(sx, sy);
+    let best = null, bestD = 20 / Math.max(0.4, state.cam.zoom);
+    for (const n of state.nodes.values()) {
+      const d = Math.hypot(n.x - p.x, n.y - p.y);
+      if (d < bestD) { best = n; bestD = d; }
+    }
+    return best;
+  }
+
+  function distToSegment(px, py, ax, ay, bx, by) {
+    const abx = bx - ax, aby = by - ay;
+    const len2 = abx * abx + aby * aby;
+    if (len2 <= 1e-6) return Math.hypot(px - ax, py - ay);
+    const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / len2));
+    return Math.hypot(px - (ax + t * abx), py - (ay + t * aby));
+  }
+
+  function distToQuad(px, py, sx, sy, cx, cy, ex, ey) {
+    const steps = 12;
+    let best = Infinity;
+    let prevX = sx, prevY = sy;
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps, mt = 1 - t;
+      const qx = mt * mt * sx + 2 * mt * t * cx + t * t * ex;
+      const qy = mt * mt * sy + 2 * mt * t * cy + t * t * ey;
+      const d = distToSegment(px, py, prevX, prevY, qx, qy);
+      if (d < best) best = d;
+      prevX = qx; prevY = qy;
+    }
+    return best;
+  }
+
+  function hitEdge(sx, sy) {
+    const p = screenToWorld(sx, sy);
+    let best = null, bestD = 10 / Math.max(0.4, state.cam.zoom);
+    for (const g of state.edgeGeom) {
+      const d = g.kind === 'loop'
+        ? Math.abs(Math.hypot(p.x - g.cx, p.y - g.cy) - g.r)
+        : distToQuad(p.x, p.y, g.sx, g.sy, g.cx, g.cy, g.ex, g.ey);
+      if (d < bestD) { best = g.edge; bestD = d; }
+    }
+    return best;
+  }
+
+  // Hover tooltip
+  const tooltip = $('tooltip');
+  function updateTooltip(sx, sy) {
+    if (state.draggingNode || state.panning) { tooltip.classList.remove('show'); return; }
+    const hitN = hitNode(sx, sy);
+    if (hitN) {
+      const attrPreview = Object.entries(hitN.attrs || {}).slice(0, 3).map(([k, v]) => `${k}=${v}`).join(' · ');
+      tooltip.innerHTML =
+        `<div class="tooltip-title">${escapeHtml(nodeCaption(hitN))}</div>` +
+        `<div class="tooltip-sub">${escapeHtml(hitN.label)}:${escapeHtml(hitN.key || ('#' + hitN.id))} · deg ${hitN.degree}</div>` +
+        (attrPreview ? `<div class="tooltip-sub">${escapeHtml(attrPreview)}</div>` : '');
+      tooltip.style.left = Math.max(8, Math.min(canvas.clientWidth - 270, sx + 14)) + 'px';
+      tooltip.style.top = Math.max(8, Math.min(canvas.clientHeight - 80, sy + 14)) + 'px';
+      tooltip.classList.add('show');
+      canvas.style.cursor = 'pointer';
+      return;
+    }
+    const hitE = hitEdge(sx, sy);
+    if (hitE) {
+      const a = state.nodes.get(hitE.from), b = state.nodes.get(hitE.to);
+      tooltip.innerHTML =
+        `<div class="tooltip-title">${escapeHtml(hitE.type)}</div>` +
+        `<div class="tooltip-sub">${escapeHtml(a ? nodeCaption(a) : ('#' + hitE.from))} -> ${escapeHtml(b ? nodeCaption(b) : ('#' + hitE.to))}</div>`;
+      tooltip.style.left = Math.max(8, Math.min(canvas.clientWidth - 270, sx + 14)) + 'px';
+      tooltip.style.top = Math.max(8, Math.min(canvas.clientHeight - 60, sy + 14)) + 'px';
+      tooltip.classList.add('show');
+      canvas.style.cursor = 'pointer';
+      return;
+    }
+    tooltip.classList.remove('show');
+    canvas.style.cursor = 'grab';
+  }
+
+  // Pointer interactions with 4px drag threshold + double-click expand
+  canvas.addEventListener('mousedown', e => {
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+    state.downPos = { x: e.clientX, y: e.clientY };
+    state.moved = false;
+    const hit = hitNode(sx, sy);
+    if (hit) {
+      state.draggingNode = hit;
+    } else {
+      state.panning = true;
+      state.panStart = { x: e.clientX, y: e.clientY, cx: state.cam.x, cy: state.cam.y };
+    }
+  });
+
+  window.addEventListener('mousemove', e => {
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+    if (state.draggingNode || state.panning) {
+      const dist = Math.hypot(e.clientX - state.downPos.x, e.clientY - state.downPos.y);
+      if (!state.moved && dist < DRAG_THRESHOLD_PX) return;
+      state.moved = true;
+      tooltip.classList.remove('show');
+      if (state.draggingNode) {
+        const p = screenToWorld(sx, sy);
+        state.draggingNode.x = p.x; state.draggingNode.y = p.y;
+        state.draggingNode.vx = 0; state.draggingNode.vy = 0;
+        draw();
+      } else if (state.panning) {
+        state.cam.x = state.panStart.cx - (e.clientX - state.panStart.x) / state.cam.zoom;
+        state.cam.y = state.panStart.cy - (e.clientY - state.panStart.y) / state.cam.zoom;
+        draw();
+      }
+      return;
+    }
+    if (e.target === canvas) updateTooltip(sx, sy);
+    else tooltip.classList.remove('show');
+  });
+
+  window.addEventListener('mouseup', e => {
+    if (!state.moved && e.target === canvas) {
+      if (state.draggingNode) {
+        selectNode(state.draggingNode.id);
+      } else if (state.panning) {
+        const rect = canvas.getBoundingClientRect();
+        const hitE = hitEdge(e.clientX - rect.left, e.clientY - rect.top);
+        if (hitE) selectEdge(hitE);
+      }
+    }
+    state.draggingNode = null;
+    state.panning = false;
+  });
+
+  canvas.addEventListener('dblclick', e => {
+    const rect = canvas.getBoundingClientRect();
+    const hit = hitNode(e.clientX - rect.left, e.clientY - rect.top);
+    if (hit) expandOneHop(hit.id);
+  });
+
+  // Cursor-anchored wheel zoom
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+    const before = screenToWorld(sx, sy);
+    const factor = e.deltaY < 0 ? 1.15 : 0.87;
+    const nextZoom = Math.max(0.1, Math.min(4.5, state.cam.zoom * factor));
+    state.cam.zoom = nextZoom;
+    state.cam.x = before.x - (sx - rect.width / 2) / nextZoom;
+    state.cam.y = before.y - (sy - rect.height / 2) / nextZoom;
+    draw();
+  }, { passive: false });
+
+  $('zoomInBtn').addEventListener('click', () => { state.cam.zoom = Math.min(4.5, state.cam.zoom * 1.25); draw(); });
+  $('zoomOutBtn').addEventListener('click', () => { state.cam.zoom = Math.max(0.1, state.cam.zoom * 0.8); draw(); });
+  $('fitBtn').addEventListener('click', fitView);
+  $('relayoutBtn').addEventListener('click', () => startLayout(120));
+
+  // Global keyboard shortcuts (inactive while typing in inputs/selects/textareas)
+  document.addEventListener('keydown', e => {
+    const tag = document.activeElement?.tagName;
+    const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    if (e.key === 'Escape') {
+      closeSearch();
+      tooltip.classList.remove('show');
+      if (!typing) {
+        state.selectedId = null;
+        state.selectedEdgeKey = null;
+        state.highlightPathNodes.clear();
+        state.highlightPathEdges.clear();
+        draw();
+      }
+      return;
+    }
+    if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === '/') {
+      e.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+    } else if (e.key === 'f' || e.key === 'F') {
+      e.preventDefault();
+      fitView();
+    } else if (e.key === '+' || e.key === '=') {
+      e.preventDefault();
+      state.cam.zoom = Math.min(4.5, state.cam.zoom * 1.25);
+      draw();
+    } else if (e.key === '-' || e.key === '_') {
+      e.preventDefault();
+      state.cam.zoom = Math.max(0.1, state.cam.zoom * 0.8);
+      draw();
+    }
+  });
+
+  // Bootstrap: /readyz -> /v1/graphs -> /schema -> auto-discover top-degree starters -> restore hash or expand top hub
+  async function loadActiveDataset(applyHash = true) {
+    showBanner('');
+    const signal = nextSignal('dataset');
+    const currentInfo = state.datasets.find(g => g.name === state.activeDataset);
+    if (currentInfo?.snapshot) renderSnapMeta(currentInfo.snapshot, currentInfo.delta || null);
+    let nodeCount = currentInfo?.snapshot?.nodeCount ?? 1;
+    try {
+      const sch = await graphApi('/schema', 'GET', null, signal);
+      state.schema = sch;
+      renderSchemaControls(sch);
+      refreshProfilePlaceholders();
+    } catch (e) {
+      if (isAbortError(e)) return;
+      showBanner('Connected, but /schema requires auth: ' + e.message);
+      return;
+    }
+
+    if (nodeCount === 0) {
+      state.starters = [];
+      renderStarterChips();
+      updateStats('Empty graph');
+      showBanner('Snapshot contains 0 nodes.', true);
+      return;
+    }
+
+    try {
+      const top = await graphApi('/nodes/search?sort=degree&limit=6', 'GET', null, signal);
+      state.starters = top.nodes || [];
+      renderStarterChips();
+      if (state.starters.length) {
+        if (!state.lastSrc) state.lastSrc = nodeRef(state.starters[0]);
+        if (!state.lastDst && state.starters[1]) state.lastDst = nodeRef(state.starters[1]);
+      }
+    } catch (e) {
+      if (isAbortError(e)) return;
+      /* non-fatal */
+    }
+
+    if (applyHash && applyHashToForm()) {
+      runQuery(false);
+    } else if (state.nodes.size === 0 && state.starters.length > 0) {
+      setMode('expand');
+      $('fNode').value = nodeRef(state.starters[0]);
+      $('fDepth').value = '1';
+      runQuery(false);
+    }
+  }
+
+  async function loadBootstrap() {
+    showBanner('');
+    const signal = nextSignal('dataset');
+    let readySnap = null;
+    try {
+      const ready = await api('/readyz', 'GET', null, signal);
+      readySnap = ready.snapshot || null;
+      renderSnapMeta(readySnap, null);
+    } catch (e) {
+      if (isAbortError(e)) return;
+      $('snapMeta').innerHTML = `<span><span class="dot err" aria-hidden="true"></span>Unavailable</span>`;
+      showBanner('Failed to reach /readyz: ' + e.message);
+      return;
+    }
+    try {
+      const catalog = await api('/v1/graphs', 'GET', null, signal);
+      state.datasets = catalog.graphs || [];
+      state.defaultGraph = catalog.defaultGraph || state.datasets[0]?.name || 'default';
+      if (state.datasets.length === 0) {
+        state.activeDataset = '';
+        renderDatasetSelector();
+        showBanner('Connected, but this token has no accessible graph datasets.');
+        return;
+      }
+      const hashGraph = location.hash.length > 1 ? new URLSearchParams(location.hash.slice(1)).get('graph') : null;
+      if (hashGraph && state.datasets.some(g => g.name === hashGraph)) {
+        state.activeDataset = hashGraph;
+      } else {
+        state.activeDataset = state.defaultGraph;
+      }
+      renderDatasetSelector();
+    } catch (e) {
+      if (isAbortError(e)) return;
+      state.datasets = [];
+      state.activeDataset = '';
+      renderDatasetSelector();
+    }
+    await loadActiveDataset(true);
+  }
+
+  resizeCanvas();
+  loadBootstrap();
+})();
+</script>
+</body>
+</html>

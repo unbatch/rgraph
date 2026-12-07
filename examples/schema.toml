@@ -1,0 +1,89 @@
+# Example declarative schema for a heterogeneous entity & transaction graph.
+
+[model]
+degree_penalty_alpha = 0.5
+tie_break_eps = 1e-6
+
+[[labels]]
+name = "Person"
+penalized = false
+
+[[labels]]
+name = "Organization"
+penalized = true
+
+[[labels]]
+name = "Account"
+penalized = false
+
+[[labels]]
+name = "Address"
+penalized = false
+
+[[labels]]
+name = "Device"
+penalized = false
+
+[[edge_types]]
+name = "KNOWS"
+weight = 1.0
+directed = false
+
+[[edge_types]]
+name = "OWNS"
+weight = 1.5
+directed = true
+
+[[edge_types]]
+name = "WORKS_AT"
+weight = 2.5
+directed = true
+
+[[edge_types]]
+name = "TRANSFERS_TO"
+weight = 2.0
+reverse_weight = 3.5
+directed = true
+
+[[edge_types]]
+name = "HAS_ACCOUNT"
+weight = 1.2
+directed = true
+
+[[edge_types]]
+name = "REGISTERED_AT"
+weight = 4.0
+directed = true
+
+[[edge_types]]
+name = "USES_DEVICE"
+weight = 3.0
+directed = true
+
+[[profiles]]
+name = "default"
+allowed_types = "*"
+direction = "undirected"
+hub_threshold = 50_000
+max_hops = 7
+default_cost_cap = 18.0
+exempt_endpoints = true
+mass_limits = { REGISTERED_AT = 50, USES_DEVICE = 10 }
+
+[[profiles]]
+name = "cashflow"
+allowed_types = ["TRANSFERS_TO", "HAS_ACCOUNT"]
+direction = "outgoing"
+hub_threshold = 10_000
+max_hops = 6
+default_cost_cap = 20.0
+exempt_endpoints = true
+
+[[profiles]]
+name = "corporate"
+allowed_types = ["KNOWS", "OWNS", "WORKS_AT"]
+direction = "undirected"
+hub_threshold = 20_000
+max_hops = 5
+default_cost_cap = 15.0
+exempt_endpoints = true

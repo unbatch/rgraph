@@ -1,0 +1,80 @@
+# Example rgraphd configuration file.
+# IMPORTANT: `rgraphd` rejects placeholder bearer tokens starting with `replace-with-` at startup.
+# Replace all tokens below with unique 16+ character secrets before running in production.
+
+snapshot = "./data/graph.rgraph"
+snapshot_dir = "./data"
+bind = "127.0.0.1:8080"
+
+# Split sparse/dense search arena pools:
+# - `sparse_permits` (default: max(dense_permits * 4, 16)): tiny L2-resident sparse arenas.
+# - `dense_permits` / `search_permits`: bounded ~9 B/node dense spill arenas (used only on >32k spills).
+search_permits = 4
+# sparse_permits = 16
+# dense_permits = 4
+batch_permits = 2
+batch_workers = 2
+
+# Async cross-product job limits and persistent storage directory.
+max_cross_jobs = 2
+max_queued_jobs = 32
+max_cross_pairs = 500_000
+max_job_result_mb = 256
+max_results_mb = 1024
+jobs_dir = "./data/jobs"
+job_ttl_secs = 3600
+
+# Queue and per-request timeouts (request timeout cooperatively cancels running searches).
+queue_timeout_ms = 5000
+request_timeout_ms = 30000
+
+# Maximum HTTP JSON request body size in MiB (payloads above return 413).
+max_body_mb = 16
+
+# Optional Access-Control-Allow-Origin header for browser clients (omit to disable CORS).
+# cors_allow_origin = "https://app.example.com"
+
+# Default query profile name embedded in the snapshot schema.
+# Tip: On Windows, use versioned filenames (e.g. graph-v2.rgraph) when calling POST /admin/reload
+# so the newly mapped file does not overwrite an actively memory-mapped file in place.
+profile = "default"
+
+# Optional R2 / S3 / HTTP manifest.json sync puller for the default dataset:
+# manifest_url = "https://r2.example.com/rgraph/default/manifest.json"
+# sync_interval_secs = 300
+# max_hot_mb = 2048
+# Sync security policy (secure defaults: file:// disabled, private/loopback/redirect SSRF blocked):
+# allow_file_sync = false
+# allow_private_sync_urls = false
+# max_sync_download_mb = 32768
+
+# Optional multi-dataset serving (`/v1/graphs/{dataset}/...`):
+# default_graph = "icij"
+#
+# [graphs.icij]
+# snapshot = "./data/icij/icij.rgraph"
+# snapshot_dir = "./data/icij"
+# profile = "ownership"
+# max_hot_mb = 1024
+# manifest_url = "https://r2.example.com/rgraph/icij/manifest.json"
+# sync_interval_secs = 300
+#
+# [graphs.ted]
+# snapshot = "./data/ted/ted.rgraph"
+# snapshot_dir = "./data/ted"
+# max_hot_mb = 512
+
+# Set to true only for local development when no clients are configured.
+allow_anonymous = false
+
+[clients.app]
+token = "replace-with-secure-app-token-min-16-chars"
+interactive = true
+max_searches = 3
+# Optional per-client dataset allowlist (omit to allow all configured graphs):
+# allowed_graphs = ["default"]
+
+[clients.ops]
+token = "replace-with-secure-admin-token-min-16-chars"
+admin = true
+max_searches = 2

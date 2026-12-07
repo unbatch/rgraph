@@ -1,0 +1,147 @@
+# Declarative rgraph schema for the ICIJ Offshore Leaks Database.
+#
+# Edge orientation note:
+#   rgraph enforces `mass_limits` on the TARGET (far end) of a stored edge.
+#   The raw ICIJ `intermediary_of` relationship (`Intermediary -> Entity`) is
+#   flipped during ETL to `HAS_INTERMEDIARY` (`Entity -> Intermediary`) so that
+#   `mass_limits = { HAS_INTERMEDIARY = 50 }` suppresses super-intermediaries
+#   (e.g. Mossack Fonseca, Appleby, Portcullis TrustNet) during traversal.
+
+[model]
+degree_penalty_alpha = 0.5
+tie_break_eps = 1e-6
+
+[[labels]]
+name = "Entity"
+penalized = false
+
+[[labels]]
+name = "Officer"
+penalized = false
+
+[[labels]]
+name = "Intermediary"
+penalized = true
+
+[[labels]]
+name = "Address"
+penalized = true
+
+[[labels]]
+name = "Other"
+penalized = false
+
+# --- Directed ownership, governance, and administrative edges (7) ---
+
+[[edge_types]]
+name = "UBO_OF"
+weight = 1.0
+reverse_weight = 1.2
+directed = true
+
+[[edge_types]]
+name = "SHAREHOLDER_OF"
+weight = 1.3
+reverse_weight = 1.5
+directed = true
+
+[[edge_types]]
+name = "DIRECTOR_OF"
+weight = 1.6
+reverse_weight = 1.8
+directed = true
+
+[[edge_types]]
+name = "OFFICER_OF"
+weight = 2.0
+reverse_weight = 2.2
+directed = true
+
+[[edge_types]]
+name = "UNDERLYING"
+weight = 1.5
+reverse_weight = 1.7
+directed = true
+
+[[edge_types]]
+name = "HAS_INTERMEDIARY"
+weight = 3.0
+reverse_weight = 3.2
+directed = true
+
+[[edge_types]]
+name = "REGISTERED_ADDRESS"
+weight = 3.5
+reverse_weight = 3.5
+directed = true
+
+# --- Undirected entity-resolution and co-link edges (6) ---
+
+[[edge_types]]
+name = "SAME_ID_AS"
+weight = 0.5
+directed = false
+
+[[edge_types]]
+name = "SAME_AS"
+weight = 0.8
+directed = false
+
+[[edge_types]]
+name = "SAME_COMPANY_AS"
+weight = 1.0
+directed = false
+
+[[edge_types]]
+name = "SAME_NAME_AS"
+weight = 2.5
+directed = false
+
+[[edge_types]]
+name = "CONNECTED_TO"
+weight = 2.2
+directed = false
+
+[[edge_types]]
+name = "SIMILAR"
+weight = 3.0
+directed = false
+
+# --- Query profiles (4) ---
+
+[[profiles]]
+name = "default"
+allowed_types = "*"
+direction = "undirected"
+hub_threshold = 5000
+max_hops = 6
+default_cost_cap = 18.0
+exempt_endpoints = true
+mass_limits = { REGISTERED_ADDRESS = 30, HAS_INTERMEDIARY = 50 }
+
+[[profiles]]
+name = "ownership"
+allowed_types = ["UBO_OF", "SHAREHOLDER_OF", "DIRECTOR_OF", "OFFICER_OF", "UNDERLYING", "SAME_ID_AS", "SAME_AS", "SAME_COMPANY_AS"]
+direction = "undirected"
+hub_threshold = 5000
+max_hops = 6
+default_cost_cap = 16.0
+exempt_endpoints = true
+
+[[profiles]]
+name = "directed_control"
+allowed_types = ["UBO_OF", "SHAREHOLDER_OF", "DIRECTOR_OF", "OFFICER_OF", "UNDERLYING", "SAME_ID_AS", "SAME_AS", "SAME_COMPANY_AS"]
+direction = "schema"
+hub_threshold = 5000
+max_hops = 6
+default_cost_cap = 16.0
+exempt_endpoints = true
+
+[[profiles]]
+name = "unfiltered"
+allowed_types = "*"
+direction = "undirected"
+hub_threshold = 100000
+max_hops = 7
+default_cost_cap = 22.0
+exempt_endpoints = true

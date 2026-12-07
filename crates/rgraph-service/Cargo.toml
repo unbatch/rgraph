@@ -1,0 +1,48 @@
+[package]
+name = "rgraph-service"
+description = "Multi-snapshot HTTP/1.1 graph service (rgraphd), native MCP server (rgraph-mcp), R2/S3 manifest sync, CDC delta overlay, and Web Graph Explorer"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "rgraph_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rgraphd"
+path = "src/bin/rgraphd.rs"
+
+[[bin]]
+name = "rgraph-mcp"
+path = "src/bin/rgraph-mcp.rs"
+
+[dependencies]
+rgraph-core = { workspace = true, features = ["mmap"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { version = "1.45", default-features = false, features = [
+    "rt-multi-thread",
+    "net",
+    "signal",
+    "time",
+    "sync",
+    "macros",
+] }
+toml = { version = "1.2", default-features = false, features = ["parse", "display", "serde", "std"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+sha2 = { version = "0.11", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+tokio = { version = "1.45", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+
+[lints]
+workspace = true

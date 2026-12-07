@@ -1,0 +1,149 @@
+stages:
+  - check
+  - test
+  - build
+  - release
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_TAG'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+
+variables:
+  RUST_IMAGE: "rust:1.100"
+  CARGO_TERM_COLOR: always
+  CARGO_HOME: "${CI_PROJECT_DIR}/.cargo"
+  RGRAPH_GIT_SHA: "${CI_COMMIT_SHORT_SHA}"
+
+.rust_job:
+  image:
+    name: "${RUST_IMAGE}"
+    pull_policy: if-not-present
+  interruptible: true
+  cache:
+    key:
+      files:
+        - Cargo.lock
+    paths:
+      - .cargo/bin/
+      - .cargo/registry/index/
+      - .cargo/registry/cache/
+      - .cargo/git/db/
+  before_script:
+    - rustc --version && cargo --version
+
+fmt:
+  stage: check
+  extends: .rust_job
+  needs: []
+  script:
+    - rustup component add rustfmt
+    - cargo fmt --all -- --check
+
+clippy:
+  stage: check
+  extends: .rust_job
+  needs: []
+  script:
+    - rustup component add clippy
+    - cargo clippy --locked --workspace --all-targets -- -D warnings
+    - cargo clippy --locked -p rgraph-cli --features parquet --all-targets -- -D warnings
+
+deny:
+  stage: check
+  extends: .rust_job
+  needs: []
+  script:
+    - export PATH="${CARGO_HOME}/bin:${PATH}"
+    - command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny
+    - cargo deny check
+
+test_core:
+  stage: test
+  extends: .rust_job
+  needs: []
+  script:
+    - cargo test --locked -p rgraph-core -p rgraph-cli -p rgraph-ffi
+    - cargo test --locked -p rgraph-cli --features parquet
+    - cargo test --locked -p rgraph-core --no-default-features
+    - cargo bench --locked -p rgraph-core --bench engine_bench --no-run
+    - cargo run --locked -p rgraph-core --example custom_filter
+    - RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+
+test_service:
+  stage: test
+  extends: .rust_job
+  needs: []
+  script:
+    - cargo test --locked -p rgraph-service
+
+test_wasm:
+  stage: test
+  extends: .rust_job
+  needs: []
+  script:
+    - rustup target add wasm32-unknown-unknown
+    - cargo check --locked --target wasm32-unknown-unknown -p rgraph-wasm
+    - cargo test --locked -p rgraph-wasm
+
+test_release:
+  stage: test
+  extends: .rust_job
+  needs: []
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_TAG'
+  script:
+    - cargo test --locked --release --workspace
+
+build_linux:
+  stage: build
+  extends: .rust_job
+  needs:
+    - job: fmt
+    - job: clippy
+    - job: deny
+    - job: test_core
+    - job: test_service
+    - job: test_wasm
+    - job: test_release
+      optional: true
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v/'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+      allow_failure: true
+  script:
+    - export RGRAPH_GIT_SHA="${CI_COMMIT_SHORT_SHA}"
+    - cargo build --locked --release -p rgraph-cli -p rgraph-service -p rgraph-ffi --features rgraph-cli/parquet
+    - REF_LABEL="${CI_COMMIT_TAG:-${CI_COMMIT_SHORT_SHA}}"
+    - TARBALL="rgraph-${REF_LABEL}-linux-x86_64.tar.gz"
+    - mkdir -p dist/stage
+    - cp target/release/rgraph target/release/rgraphd target/release/rgraph-mcp target/release/librgraph_ffi.so crates/rgraph-ffi/include/rgraph.h dist/
+    - ./dist/rgraph --version
+    - ./dist/rgraphd --version
+    - ./dist/rgraph-mcp --version
+    - cp dist/rgraph dist/rgraphd dist/rgraph-mcp dist/librgraph_ffi.so dist/rgraph.h README.md LICENSE dist/stage/
+    - tar -C dist/stage -czf "dist/${TARBALL}" .
+    - rm -rf dist/stage
+    - (cd dist && sha256sum "${TARBALL}" rgraph rgraphd rgraph-mcp librgraph_ffi.so rgraph.h > SHA256SUMS)
+    - cat dist/SHA256SUMS
+  artifacts:
+    name: "rgraph-${CI_COMMIT_REF_SLUG}-linux-x86_64"
+    expire_in: 30 days
+    paths:
+      - dist/
+
+release_gitlab:
+  stage: release
+  extends: .rust_job
+  needs:
+    - job: build_linux
+      artifacts: true
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v/'
+  script:
+    - python3 scripts/gitlab_release.py --dist dist

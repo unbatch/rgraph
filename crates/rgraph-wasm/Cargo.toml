@@ -1,0 +1,22 @@
+[package]
+name = "rgraph-wasm"
+description = "WebAssembly bindings (wasm-bindgen) for zero-server browser queries over RGRAPH01 snapshots"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "rgraph_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rgraph-core = { workspace = true, default-features = false }
+wasm-bindgen = "0.2"
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "rgraph-ffi"
+description = "Flat purego-ready C-ABI bindings over rgraph-core"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "rgraph_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rgraph-core = { workspace = true, features = ["mmap"] }
+
+[lints]
+workspace = true
