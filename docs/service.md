@@ -267,16 +267,16 @@ Expected `manifest.json` (`schemaVersion = 1`):
 {
   "schemaVersion": 1,
   "dataset": "icij-offshore-leaks",
-  "builtAt": "2026-12-07T00:00:00Z",
+  "builtAt": "2026-12-08T14:31:58Z",
   "files": {
     "icij-offshore-leaks.rgraph.gz": {
-      "sizeBytes": 93120418,
-      "sha256": "<64-hex-sha256-of-gz-file>",
+      "sizeBytes": 93030143,
+      "sha256": "3d69fd0d74751dfcbfdcbc756b172c2b46384f5383a11b613c8faceef7298fe5",
       "url": "icij-offshore-leaks.rgraph.gz"
     },
     "icij-offshore-leaks.rgraph": {
-      "sizeBytes": 432013312,
-      "sha256": "<64-hex-sha256-of-raw-rgraph>"
+      "sizeBytes": 432314176,
+      "sha256": "1b25db025a060db5ddf0c0462fbd1791c245cbf1faa74983c66b87f24f1b212d"
     }
   }
 }

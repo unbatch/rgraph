@@ -66,6 +66,8 @@ profile = "default"
 # snapshot = "./data/ted/ted.rgraph"
 # snapshot_dir = "./data/ted"
 # max_hot_mb = 512
+# manifest_url = "https://data.unbatch.dev/rgraph/eu-ted-2023/latest/manifest.json"
+# sync_interval_secs = 300
 
 # Set to true only for local development when no clients are configured.
 allow_anonymous = false

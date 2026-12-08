@@ -1,17 +1,26 @@
 # Open Datasets & R2/S3 Bundles
 
-Public prebuilt `RGRAPH01` snapshots hosted on Cloudflare R2 (`https://data.unbatch.dev/rgraph/`) plus stdlib-only Python 3 ETL pipelines for building reproducible corporate and procurement graphs.
+Public verified `RGRAPH01` snapshots hosted on Cloudflare R2 (`https://data.unbatch.dev/rgraph/`) plus stdlib-only Python 3 ETL pipelines for reproducing corporate and procurement builds from upstream archives.
 
 > **Repository policy:** Never commit raw upstream archives or `.rgraph` binaries into Git. Write outputs to an untracked directory (such as `./r2_ready/`) and upload bundles to object storage.
 
+## Hosted R2 Catalog
+
+| Dataset | Nodes | Edges | `.rgraph.gz` | `.rgraph` | License | Manifest |
+|---|---:|---:|---:|---:|---|---|
+| `cc-2026-domain` | 145,593,231 | 1,664,605,536 | 10.95 GiB | 21.60 GiB | Common Crawl Terms | [`manifest.json`](https://data.unbatch.dev/rgraph/cc-2026-domain/latest/manifest.json) |
+| `icij-offshore-leaks` | 2,016,523 | 2,900,530 | 88.72 MiB | 412.29 MiB | ODbL v1.0 / CC BY-SA 3.0 | [`manifest.json`](https://data.unbatch.dev/rgraph/icij-offshore-leaks/latest/manifest.json) |
+| `eu-ted-2023` | 307,542 | 1,524,563 | 32.56 MiB | 140.17 MiB | EC Decision 2011/833/EU | [`manifest.json`](https://data.unbatch.dev/rgraph/eu-ted-2023/latest/manifest.json) |
+
 ---
 
-## Hosted Snapshot: Common Crawl 2026 (`cc-2026-domain`)
+## Hosted Snapshots
+
+### Common Crawl 2026 (`cc-2026-domain`)
 
 - **Scale**: 145,593,231 domain nodes, 1,664,605,536 directed edges, 3,329,211,072 CSR arcs (`21.60 GiB` `.rgraph`, `10.95 GiB` `.rgraph.gz`, `16.72 GiB` hot CSR).
 - **Bucket layout (`https://data.unbatch.dev/rgraph/cc-2026-domain/latest/`)**: `cc-2026-domain.rgraph.gz`, `.sha256` checksums, `NOTICE.txt`, and `manifest.json`.
-
-### Fetch Manually or Auto-Sync via `rgraphd`
+- **SHA-256 (`.rgraph.gz`)**: `1c75f4556fcd6e46178326be32e6ecb64ae83c321b23230050b3293d626f6b51`
 
 **Linux / macOS:**
 
@@ -41,6 +50,44 @@ Public prebuilt `RGRAPH01` snapshots hosted on Cloudflare R2 (`https://data.unba
   --allow-anonymous
 ```
 
+### ICIJ Offshore Leaks (`icij-offshore-leaks`)
+
+- **Scale**: 2,016,523 nodes, 2,900,530 collapsed edges (`412.29 MiB` `.rgraph`, `88.72 MiB` `.rgraph.gz`).
+- **Bucket layout (`https://data.unbatch.dev/rgraph/icij-offshore-leaks/latest/`)**: `icij-offshore-leaks.rgraph.gz`, `.sha256` checksums, `curated-queries.json`, `NOTICE.txt`, and `manifest.json`.
+- **SHA-256 (`.rgraph.gz`)**: `3d69fd0d74751dfcbfdcbc756b172c2b46384f5383a11b613c8faceef7298fe5`
+
+```bash
+./scripts/fetch-dataset.sh \
+  --url "https://data.unbatch.dev/rgraph/icij-offshore-leaks/latest/icij-offshore-leaks.rgraph.gz" \
+  --sha256 "3d69fd0d74751dfcbfdcbc756b172c2b46384f5383a11b613c8faceef7298fe5" \
+  --out ./data/icij-offshore-leaks.rgraph
+
+./target/release/rgraphd \
+  --snapshot ./data/icij-offshore-leaks.rgraph \
+  --manifest-url "https://data.unbatch.dev/rgraph/icij-offshore-leaks/latest/manifest.json" \
+  --sync-interval-secs 3600 \
+  --allow-anonymous
+```
+
+### EU TED 2023 Contract Award Notices (`eu-ted-2023`)
+
+- **Scale**: 307,542 nodes, 1,524,563 edges (`140.17 MiB` `.rgraph`, `32.56 MiB` `.rgraph.gz`).
+- **Bucket layout (`https://data.unbatch.dev/rgraph/eu-ted-2023/latest/`)**: `eu-ted-2023.rgraph.gz`, `.sha256` checksums, `NOTICE.txt`, and `manifest.json`.
+- **SHA-256 (`.rgraph.gz`)**: `20688e5ad71b01079a66f6c61f1aad98422e1c6d089a5e651bbe189563c49e7a`
+
+```bash
+./scripts/fetch-dataset.sh \
+  --url "https://data.unbatch.dev/rgraph/eu-ted-2023/latest/eu-ted-2023.rgraph.gz" \
+  --sha256 "20688e5ad71b01079a66f6c61f1aad98422e1c6d089a5e651bbe189563c49e7a" \
+  --out ./data/eu-ted-2023.rgraph
+
+./target/release/rgraphd \
+  --snapshot ./data/eu-ted-2023.rgraph \
+  --manifest-url "https://data.unbatch.dev/rgraph/eu-ted-2023/latest/manifest.json" \
+  --sync-interval-secs 3600 \
+  --allow-anonymous
+```
+
 See [`docs/service.md`](../../docs/service.md#r2--s3-manifestjson-sync-puller-adminsync) for per-dataset `[graphs.*]` sync settings and SSRF/redirect controls.
 
 ---
@@ -49,11 +96,11 @@ See [`docs/service.md`](../../docs/service.md#r2--s3-manifestjson-sync-puller-ad
 
 ### ICIJ Offshore Leaks (`icij-offshore-leaks`)
 
-- **Upstream**: `https://offshoreleaks-data.icij.org/offshoreleaks/csv/full-oldb.LATEST.zip` (~2.02M nodes, ~2.90M collapsed edges)
+- **Upstream**: `https://offshoreleaks-data.icij.org/offshoreleaks/csv/full-oldb.LATEST.zip` (2,016,523 nodes, 2,900,530 collapsed edges)
 - **Files**: [`build_icij.py`](build_icij.py) and [`icij_schema.toml`](icij_schema.toml)
 - **License**: **ODbL v1.0** (database) and **CC BY-SA 3.0** (contents). Public redistributions must include the generated `NOTICE.txt`.
 - **Modeling**:
-  - 5 labels (`Entity`, `Officer`, `Intermediary` penalized, `Address` penalized, `Other`); deduplicates ~1,139 dual-role IDs keeping `Intermediary`.
+  - 5 labels (`Entity`, `Officer`, `Intermediary` penalized, `Address` penalized, `Other`); deduplicates 1,139 dual-role IDs keeping `Intermediary`.
   - Flips raw `intermediary_of` (`Intermediary -> Entity`) to `HAS_INTERMEDIARY` (`Entity -> Intermediary`) so `mass_limits = { REGISTERED_ADDRESS = 30, HAS_INTERMEDIARY = 50 }` caps mega-agents on destination endpoints.
   - Maps 14 raw `rel_type` values to 13 edge types (7 directed, 6 undirected), collapsing parallel edges to lowest weight while preserving raw `link` values in `; `-joined `roles`.
   - Places curated corporate flagship nodes at `#0` (`Entity:82007599`) through `#5` (`Entity:82005612`).
