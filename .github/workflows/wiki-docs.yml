@@ -2,8 +2,10 @@ name: Wiki docs
 
 # Wiki edits trigger a redeploy of unbatch.dev, which renders the wiki at
 # https://unbatch.dev/docs/rgraph/. Without SITE_DISPATCH_TOKEN the site still
-# picks up changes on its daily build.
-on: gollum
+# picks up changes on its daily build. Run it by hand to force a rebuild.
+on:
+  gollum:
+  workflow_dispatch:
 
 permissions: {}
 
