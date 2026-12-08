@@ -1,28 +1,28 @@
-# Open Dataset ETL Pipelines & S3 / Cloudflare R2 Bundles
+# Open Dataset ETL Pipelines and R2/S3 Bundles
 
-This directory contains zero-pip-dependency Python 3 ETL pipelines and declarative `rgraph` schemas for building verified `RGRAPH01` snapshots ready to publish to **Cloudflare R2** or **Amazon S3**.
+Stdlib-only Python 3 ETL scripts and declarative schemas for building verified `RGRAPH01` snapshots ready to host on Cloudflare R2 or Amazon S3.
 
-> **Repository policy:** Never commit raw source archives or compiled `.rgraph` binary snapshots into Git. Always write build artifacts to an external folder (e.g. `./r2_ready/...` or `/tmp/r2_ready/...`) and upload the bundle to object storage.
+> **Repository policy:** Do not commit raw upstream archives or `.rgraph` binaries into Git. Write build outputs to an untracked directory such as `./r2_ready/` or `/tmp/r2_ready/` and upload to object storage.
 
 ---
 
-## 1. ICIJ Offshore Leaks Database (`icij-offshore-leaks`)
+## 1. ICIJ Offshore Leaks (`icij-offshore-leaks`)
 
-- **Upstream:** `https://offshoreleaks-data.icij.org/offshoreleaks/csv/full-oldb.LATEST.zip`
-- **Scale:** ~2.02M nodes, ~2.90M collapsed edges (Panama, Paradise, Pandora, Offshore, Bahamas Leaks)
-- **Schema:** [`icij_schema.toml`](icij_schema.toml)
-- **ETL script:** [`build_icij.py`](build_icij.py)
-- **License:** **ODbL v1.0** (database) + **CC BY-SA 3.0** (contents). Any public redistribution MUST ship the generated `NOTICE.txt` (attribution, ShareAlike terms, and ICIJ's official disclaimer).
+- **Upstream**: `https://offshoreleaks-data.icij.org/offshoreleaks/csv/full-oldb.LATEST.zip`
+- **Scale**: ~2.02M nodes, ~2.90M collapsed edges (Panama, Paradise, Pandora, Offshore, and Bahamas Leaks)
+- **Schema**: [`icij_schema.toml`](icij_schema.toml)
+- **ETL script**: [`build_icij.py`](build_icij.py)
+- **License**: **ODbL v1.0** (database) and **CC BY-SA 3.0** (contents). Public redistributions must include the generated `NOTICE.txt` (attribution, ShareAlike terms, and ICIJ's disclaimer).
 
-### Modeling Highlights
+### Schema and Transform Details
 
-1. **5 Labels:** `Entity`, `Officer`, `Intermediary` (`penalized = true`), `Address` (`penalized = true`), `Other`.
-2. **Dual-Role Deduplication:** ~1,139 `node_id` values appear in both `nodes-intermediaries.csv` and `nodes-officers.csv`. `build_icij.py` emits `Intermediary` rows first and drops colliding `Officer` duplicates so these hubs retain `penalized = true`.
-3. **`mass_limits` Orientation Flip:** `rgraph` applies `mass_limits` to the target (far) endpoint of each stored edge. Raw ICIJ `intermediary_of` edges (`Intermediary -> Entity`) are flipped to `HAS_INTERMEDIARY` (`Entity -> Intermediary`), allowing `mass_limits = { REGISTERED_ADDRESS = 30, HAS_INTERMEDIARY = 50 }` in the `default` profile to suppress mega-agents and virtual-office hubs.
-4. **13 Edge Types & Parallel Collapse:** All 14 raw `rel_type` values map into 7 directed (`UBO_OF`, `SHAREHOLDER_OF`, `DIRECTOR_OF`, `OFFICER_OF`, `UNDERLYING`, `HAS_INTERMEDIARY`, `REGISTERED_ADDRESS`) and 6 undirected (`SAME_ID_AS`, `SAME_AS`, `SAME_COMPANY_AS`, `SAME_NAME_AS`, `CONNECTED_TO`, `SIMILAR`) edge types. Parallel oriented `(u, v)` edges collapse to the lowest-weight edge type while aggregating unique raw `link` descriptions into `; `-joined `roles`.
-5. **Corporate Flagship Ordering:** Curated corporate entities occupy dense IDs `#0` (`Entity:82007599`, *Sturgeon Central Asia Balanced Fund Ltd.*) through `#5` (`Entity:82005612`, *Meridian Capital Limited*). All generated queries in `curated-queries.json` are 100% corporate-to-corporate.
+1. **5 labels**: `Entity`, `Officer`, `Intermediary` (`penalized = true`), `Address` (`penalized = true`), `Other`.
+2. **Dual-role deduplication**: ~1,139 `node_id` values appear in both `nodes-intermediaries.csv` and `nodes-officers.csv`. `build_icij.py` emits `Intermediary` rows first and drops colliding `Officer` rows so those hubs keep `penalized = true`.
+3. **`mass_limits` orientation flip**: `rgraph` checks `mass_limits` on the destination endpoint of each stored edge. Raw `intermediary_of` edges (`Intermediary -> Entity`) are flipped to `HAS_INTERMEDIARY` (`Entity -> Intermediary`), letting `mass_limits = { REGISTERED_ADDRESS = 30, HAS_INTERMEDIARY = 50 }` cap mega-agents and virtual-office hubs.
+4. **13 edge types and parallel collapse**: 14 raw `rel_type` strings map to 7 directed (`UBO_OF`, `SHAREHOLDER_OF`, `DIRECTOR_OF`, `OFFICER_OF`, `UNDERLYING`, `HAS_INTERMEDIARY`, `REGISTERED_ADDRESS`) and 6 undirected (`SAME_ID_AS`, `SAME_AS`, `SAME_COMPANY_AS`, `SAME_NAME_AS`, `CONNECTED_TO`, `SIMILAR`) types. Parallel `(u, v)` edges keep the lowest-weight edge type and aggregate raw `link` strings into `; `-joined `roles`.
+5. **Corporate flagship IDs**: curated corporate entities are assigned dense IDs `#0` (`Entity:82007599`, *Sturgeon Central Asia Balanced Fund Ltd.*) through `#5` (`Entity:82005612`, *Meridian Capital Limited*). Every entry in `curated-queries.json` is corporate-to-corporate.
 
-### Build Command
+### Build
 
 ```bash
 python3 scripts/datasets/build_icij.py \
@@ -30,7 +30,7 @@ python3 scripts/datasets/build_icij.py \
   --out-dir ./r2_ready/icij-offshore-leaks
 ```
 
-Or reuse a previously downloaded zip archive:
+Reuse a local zip archive:
 
 ```bash
 python3 scripts/datasets/build_icij.py \
@@ -43,25 +43,25 @@ python3 scripts/datasets/build_icij.py \
 
 ## 2. EU TED 2023 Contract Award Notices (`eu-ted-2023`)
 
-- **Upstream:** `https://data.europa.eu/api/hub/store/data/ted-contract-award-notices-2023.zip` *(downloaded via HTTP `GET`, not `HEAD`)*
-- **Schema:** [`eu_ted_schema.toml`](eu_ted_schema.toml)
-- **ETL script:** [`build_eu_ted.py`](build_eu_ted.py)
-- **License:** European Commission Reuse Notice (**Decision 2011/833/EU**).
+- **Upstream**: `https://data.europa.eu/api/hub/store/data/ted-contract-award-notices-2023.zip` (fetched via HTTP `GET`, not `HEAD`)
+- **Schema**: [`eu_ted_schema.toml`](eu_ted_schema.toml)
+- **ETL script**: [`build_eu_ted.py`](build_eu_ted.py)
+- **License**: European Commission Reuse Notice (**Decision 2011/833/EU**).
 
-### Modeling Highlights
+### Schema and Transform Details
 
-- **4 Labels:** `Buyer` (`penalized = true`), `Supplier`, `Sector` (CPV code, `penalized = true`), `Region` (NUTS code, `penalized = true`).
-- **Value-Weighted Procurement Edges:** `AWARDED_TO` (`Buyer -> Supplier`) sets an explicit per-edge weight derived from aggregated EUR award volume: `w = clamp(3.5 / (1 + 0.35 * log10(1 + total_eur)), 0.25, 3.5)`. Higher-value contract flows produce lower traversal costs.
-- **Consortia & Context:** Joint-award rows (`---`-delimited winners) emit undirected `CO_AWARDED` edges between co-winners; buyers and suppliers link to `Sector` (`IN_SECTOR`) and `Region` (`IN_REGION`) capped by `mass_limits`.
+- **4 labels**: `Buyer` (`penalized = true`), `Supplier`, `Sector` (CPV code, `penalized = true`), `Region` (NUTS code, `penalized = true`).
+- **EUR-weighted procurement edges**: `AWARDED_TO` (`Buyer -> Supplier`) assigns an explicit edge weight derived from aggregated EUR volume: `w = clamp(3.5 / (1 + 0.35 * log10(1 + total_eur)), 0.25, 3.5)` (falling back to `2.0` if `total_eur <= 0`). Larger awards yield lower traversal costs.
+- **Consortia and context**: multi-winner rows (`---`-delimited) emit undirected `CO_AWARDED` edges between co-winners; buyers and suppliers link to `Sector` (`IN_SECTOR`) and `Region` (`IN_REGION`) capped by `mass_limits`.
 
-### Build Command
+### Build
 
 ```bash
 python3 scripts/datasets/build_eu_ted.py \
   --rgraph ./target/release/rgraph \
   --out-dir ./r2_ready/eu-ted-2023
 
-# Quick local smoke build (note: --max-rows is supported only by build_eu_ted.py)
+# Local smoke build (--max-rows is supported by build_eu_ted.py only)
 python3 scripts/datasets/build_eu_ted.py \
   --rgraph ./target/release/rgraph \
   --out-dir ./r2_ready/eu-ted-smoke \
@@ -70,9 +70,9 @@ python3 scripts/datasets/build_eu_ted.py \
 
 ---
 
-## 3. Cloudflare R2 Distribution (`https://data.unbatch.dev/rgraph/`) & `rgraphd` Live Sync
+## 3. Cloudflare R2 Distribution (`data.unbatch.dev`)
 
-Hosted public (read-only) bucket structure at **`https://data.unbatch.dev/rgraph/`**:
+Public read-only bucket layout at `https://data.unbatch.dev/rgraph/`:
 
 ```text
 rgraph/
@@ -85,9 +85,9 @@ rgraph/
       manifest.json
 ```
 
-### Auto-Sync Directly with `rgraphd --manifest-url`
+### Live Sync with `rgraphd`
 
-`rgraphd` natively consumes `manifest.json` for zero-downtime verified updates (SHA-256 + gzip decompression + `RGRAPH01` checksum verification + atomic hot-swap):
+`rgraphd` consumes `manifest.json` directly (verifying SHA-256, decompressing gzip under size caps, checking `RGRAPH01` checksums, and hot-swapping atomically):
 
 ```bash
 ./target/release/rgraphd \
@@ -97,9 +97,9 @@ rgraph/
   --allow-anonymous
 ```
 
-See [`docs/service.md`](../../docs/service.md#r2--s3-manifestjson-sync-puller-adminsync) for per-dataset `[graphs.*]` sync configuration and SSRF / `file://` security controls.
+See [`docs/service.md`](../../docs/service.md#r2--s3-manifestjson-sync-puller-adminsync) for per-dataset `[graphs.*]` sync configuration and SSRF/redirect controls.
 
-### Fetch & Verify Manually on Any Host
+### Manual Fetch and Verify
 
 Linux / macOS:
 
@@ -119,7 +119,7 @@ Windows (PowerShell):
   -Out .\data\cc-2026-domain.rgraph
 ```
 
-Or launch `rgraphd` in Docker directly against the hosted R2 snapshot:
+Docker Compose against the hosted R2 snapshot:
 
 ```bash
 RGRAPH_SNAPSHOT_URL="https://data.unbatch.dev/rgraph/cc-2026-domain/latest/cc-2026-domain.rgraph.gz" \
@@ -127,19 +127,19 @@ RGRAPH_SNAPSHOT_SHA256="1c75f4556fcd6e46178326be32e6ecb64ae83c321b23230050b3293d
 docker compose up --build
 ```
 
-### Upload Custom Bundles with `rclone` or AWS CLI (S3-Compatible R2 Endpoint)
+### Upload Custom Bundles to R2
 
 ```bash
-# Option A: AWS CLI pointed at Cloudflare R2 S3 endpoint
+# AWS CLI against Cloudflare R2 S3 endpoint
 aws s3 sync ./r2_ready/icij-offshore-leaks/ \
   s3://<bucket>/rgraph/icij-offshore-leaks/latest/ \
   --endpoint-url "https://<account_id>.r2.cloudflarestorage.com" \
   --exclude "*.rgraph"
 
-# Option B: rclone (configured remote `r2`)
+# rclone (configured remote `r2`)
 rclone sync ./r2_ready/icij-offshore-leaks/ \
   r2:<bucket>/rgraph/icij-offshore-leaks/latest/ \
   --exclude "*.rgraph"
 ```
 
-*(Omit `--exclude "*.rgraph"` if you also want to host the uncompressed snapshot for direct range-read / HTTP streaming clients.)*
+Omit `--exclude "*.rgraph"` if you also want to serve the uncompressed file directly.

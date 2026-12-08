@@ -1,16 +1,16 @@
-# `rgraph` Go Bindings (`github.com/unbatch/rgraph/bindings/go`)
+# `rgraph` Go SDK (`github.com/unbatch/rgraph/bindings/go`)
 
-Idiomatic Go bindings over `rgraph-ffi`'s flat, callback-free C-ABI (`ABI v1`), using Go stdlib only.
+Go bindings over `rgraph-ffi`'s flat C-ABI (`ABI v1`), using only the Go standard library (`go 1.22+`).
 
-## Features
+## Design
 
-- **Windows-native `CGO_ENABLED=0`**: loads `rgraph_ffi.dll` directly via `syscall.NewLazyDLL` with zero C compiler required.
-- **Linux & macOS support**: loads `librgraph_ffi.so` (Linux) / `librgraph_ffi.dylib` (macOS) via `dlopen` (`CGO_ENABLED=1`), and the flat C-ABI ([`crates/rgraph-ffi/include/rgraph.h`](../../crates/rgraph-ffi/include/rgraph.h)) is also compatible with [`purego`](https://github.com/ebitengine/purego) for `CGO_ENABLED=0` static binaries.
-- **Goroutine-safe arena pooling**: each `Snapshot` maintains a `sync.Pool` of reusable `RgraphSearcher` arenas, freed cleanly on `Snapshot.Close()`.
-- **Cooperative `context.Context` cancellation**: context cancellation or deadline expiry triggers `rgraph_cancel_trigger` lock-free to abort long-running searches immediately.
-- **Untrusted snapshot verification**: pass `verify = true` to `OpenSnapshot` / `OpenSnapshotBytes` to enforce parallel CRC32C / FNV-1a checksum and structural verification.
+- **Windows (`CGO_ENABLED=0`)**: loads `rgraph_ffi.dll` directly through `syscall.NewLazyDLL` on `windows/amd64` and `windows/arm64` with no C compiler.
+- **Linux and macOS**: loads `librgraph_ffi.so` or `librgraph_ffi.dylib` via `dlopen` (`CGO_ENABLED=1`). Because [`crates/rgraph-ffi/include/rgraph.h`](../../crates/rgraph-ffi/include/rgraph.h) uses only flat pointers and integers, external callers can also bind it with [`purego`](https://github.com/ebitengine/purego) for `CGO_ENABLED=0` Unix binaries.
+- **Goroutine-safe arena pooling**: each `Snapshot` pools reusable `RgraphSearcher` arenas in a `sync.Pool` and frees them on `Snapshot.Close()`.
+- **Cooperative cancellation**: `context.Context` cancellation or deadline expiry calls `rgraph_cancel_trigger` lock-free to abort running searches.
+- **Snapshot verification**: pass `verify = true` to `OpenSnapshot` or `OpenSnapshotBytes` to verify parallel CRC32C / FNV-1a checksums and structural invariants.
 
-## Quick Example
+## Example
 
 ```go
 package main
@@ -60,22 +60,23 @@ func main() {
 }
 ```
 
-## Building & Testing
+## Building and Testing
 
-1. Build the shared FFI library (and CLI for test fixture generation):
+1. Build the FFI library and CLI (the test suite uses `rgraph` to build fixtures):
 
 ```bash
 cargo build --release -p rgraph-ffi -p rgraph-cli
 ```
 
-2. Run the Go test suite:
+2. Run `go vet` and tests:
 
-**Windows (`CGO_ENABLED=0`, no C compiler needed):**
+**Windows (`CGO_ENABLED=0`):**
 
 ```powershell
 cd bindings\go
 $env:CGO_ENABLED = "0"
 $env:RGRAPH_FFI_LIB = (Resolve-Path ..\..\target\release\rgraph_ffi.dll)
+go vet ./...
 go test -v ./...
 ```
 
@@ -83,6 +84,7 @@ go test -v ./...
 
 ```bash
 cd bindings/go
+RGRAPH_FFI_LIB=../../target/release/librgraph_ffi.so go vet ./...
 RGRAPH_FFI_LIB=../../target/release/librgraph_ffi.so go test -v ./...
 ```
 
@@ -90,9 +92,12 @@ RGRAPH_FFI_LIB=../../target/release/librgraph_ffi.so go test -v ./...
 
 ```bash
 cd bindings/go
+RGRAPH_FFI_LIB=../../target/release/librgraph_ffi.dylib go vet ./...
 RGRAPH_FFI_LIB=../../target/release/librgraph_ffi.dylib go test -v ./...
 ```
 
-## Feature Parity
+## Exported Surface
 
-- **Full feature parity**: `OpenSnapshot`, `OpenSnapshotBytes` (`RGRAPH01`), `Warm`, `Close`, `Info`, `Schema`, `ResolveRef`, `Node`, `SearchNodes`, `Pair`, `Yens`, `Shortest`, `Pattern`, `Expand`, `Reach`, `Meet`, `Cycles`, `PPR`, `Components`, structured `EdgePredicate` (`MinTs`, `MaxTs`, `MinAmount`, `MaxAmount`, `AllowedNodeCodes`, `MinNodeScore`, `MaxNodeScore`, `NamedPredicates` / `NamedHotPredicate`), `TemporalBounds` (`Monotonic`, `MinTs`, `MaxTs`, `MinGap`, `MaxGap`), `HopTemplate` (`[]HopStage` or compact `HopTemplateSpec`), live CDC `DeltaOverlay` (`ApplyDelta`, `DeltaStats`, `ClearDelta`), and cooperative `context.Context` cancellation.
+- **Lifecycle and lookup**: `LoadLibrary`, `OpenSnapshot`, `OpenSnapshotBytes`, `Warm`, `Close`, `Info`, `Schema`, `ResolveRef`, `Node`, `SearchNodes`.
+- **Queries**: `Pair`, `Yens`, `Shortest`, `Pattern`, `Expand`, `Reach`, `Meet`, `Cycles`, `PPR`, `Components`.
+- **Filtering and CDC**: `QueryOptions` (with `NamedPredicates []NamedHotPredicate`, `Predicate *EdgePredicate`, `Temporal *TemporalBounds`, `HopTemplate []HopStage` or compact `HopTemplateSpec`), `EdgePredicate` (`MinTs`, `MaxTs`, `MinAmount`, `MaxAmount`, `AllowedNodeCodes`, `MinNodeScore`, `MaxNodeScore`, `Named []NamedHotPredicate`), and `DeltaOverlay` methods (`ApplyDelta`, `DeltaStats`, `ClearDelta`).

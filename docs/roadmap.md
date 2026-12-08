@@ -1,33 +1,25 @@
-# `rgraph` Architectural Roadmap
+# `rgraph` Roadmap
 
-This document outlines the architecture delivered in `v0.1.x` and the path toward `v1.0`. Every milestone preserves the core invariant: **a minimal-dependency, zero-copy memory-mapped CSR kernel capable of sub-millisecond analytical queries on 100M+ node graphs on a single host**.
+This document tracks what shipped in `v0.1.x` and what remains before `v1.0`. Every milestone keeps the same core constraint: a memory-mapped CSR kernel with minimal dependencies (`memmap2` only, zero external crates on `wasm32`) capable of interactive analytical queries on 100M+ node graphs on a single host.
 
----
+## v0.1 (Shipped)
 
-## v0.1 — Initial Open-Source Release *(Shipped)*
+- [x] **Core CSR kernel (`rgraph-core`)**: unified `QueryEngine` facade, hop-constrained Bellman-Ford with reverse A* `Potential`, Yen's *k*-shortest simple paths, bidirectional shortest and pattern enumeration, Chiba-Nishizeki `expand`, `reach`, `meet`, `cycles`, Local Push `ppr`, parallel Afforest `components`, and `EndpointPenalty` lookup tables.
+- [x] **Two-tier acceleration**: Tier 0 (`+0 GiB` extra RAM) Bellman-Ford / A* core plus opt-in budget-bounded Tier 2 `ProfileAccelerator` (`8 B/arc` weight-sorted sequential CSR projections + L3 `hub_bits`) for `pair` and parallel `cross`.
+- [x] **`RGRAPH01` snapshot format**: unconditional header and section directory checksum, adaptive `u32`/`u64` CSR offsets, sorted `(etype, target)` rows, SSE4.2 / slice-by-8 CRC32C checksums (`12.00 GiB/s`), built-in and named typed hot columns, zero-copy Roaring `LabelIndex`, and string-dictionary cold attributes.
+- [x] **Predicates, temporal paths, templates, and CDC**: `EdgePredicate`, chronological `TemporalBounds`, `HopTemplate` stage constraints, and bounded in-memory `DeltaOverlay`.
+- [x] **In-memory and disk-spilling ingest**: CSV, TSV, JSONL, streaming Apache Parquet (`--features parquet`), PyArrow / Polars, and `--external` range-partitioned external merge-sort builder.
+- [x] **HTTP service, MCP, and Web Explorer (`rgraph-service`)**: multi-dataset `rgraphd`, split sparse/dense arena pools, per-client ACLs, OpenAPI 3.1, Prometheus `/metrics`, SSRF-hardened R2/S3 `manifest.json` sync, embedded Web Graph Explorer, and MCP server (`POST /mcp` + `rgraph-mcp` stdio).
+- [x] **Language bindings**: 32-symbol C-ABI (`rgraph-ffi`), Go SDK (`bindings/go`), Python package (`rgraph-py`, PyO3 `abi3-py39` + Arrow/NumPy/NetworkX), and WebAssembly (`rgraph-wasm`).
+- [x] **Fuzzing and CI**: `libfuzzer-sys` targets in `fuzz/`, deterministic stable-Rust `fuzz_smoke` tests, and multi-OS GitHub Actions CI and release pipelines.
 
-- [x] **Minimal-Dependency Core Engine (`rgraph-core`)**: depends only on optional `memmap2` (zero external dependencies under `--no-default-features` / `wasm32`), with unified `QueryEngine` facade, hop-constrained Bellman-Ford + reverse A* `Potential`, Yen's *k*-shortest simple paths, bidirectional shortest/pattern enumeration, Chiba–Nishizeki induced `expand`, `reach`, `meet`, `cycles`, Local Push `ppr`, parallel lock-free Afforest `components`, and `EndpointPenalty` + L1 `penalty_lut`.
-- [x] **Two-Tier Progressive Acceleration**: Tier 0 (`+0 GiB RAM`) turbo core + opt-in Tier 2 `ProfileAccelerator` (`8 B/arc` weight-sorted sequential projections + L3 `hub_bits`) delivering accelerated `pair` and parallel `cross` execution with 100% exact `Path` parity.
-- [x] **Single-File Zero-Copy `RGRAPH01` Format**: unconditional header + section directory integrity checksum, adaptive `u32`/`u64` CSR offsets, `(etype, target)`-sorted CSR rows, SSE4.2 / slice-by-8 CRC32C checksums (`12.00 GiB/s`), built-in & extensible named typed hot columns (`i64`/`u32`/`f32`/`f64`), zero-copy compressed Roaring/bitpacked `LabelIndex`, and string-dictionary cold attributes.
-- [x] **Hot Predicates, Temporal Paths, Hop Templates & Hybrid CDC**: `EdgePredicate`, chronological `TemporalBounds` (Pareto-minimal `(cost, last_ts)`), `HopTemplate` stage-DAG A*, and bounded in-memory `DeltaOverlay` (edge additions, base tombstones, node attribute patches).
-- [x] **In-Memory & Disk-Spilling Ingestion**: CSV, TSV, JSONL, streaming Apache Parquet (`--features parquet`), Arrow, and `--external` range-partitioned external merge-sort CSR + chunked string-dictionary builder for 500M+ node / 5B+ edge graphs.
-- [x] **Multi-Dataset Service, Native MCP & Web Explorer (`rgraph-service`)**: `rgraphd` HTTP/1.1 daemon with split sparse/dense arena pools, `/v1/graphs/{dataset}/...`, per-client ACLs, OpenAPI 3.1, Prometheus metrics, R2/S3 `manifest.json` sync puller, embedded zero-CDN Web Graph Explorer, and native MCP server (`POST /mcp` + `rgraph-mcp` stdio).
-- [x] **Full Cross-Language Bindings**: `rgraph-ffi` (32 flat C-ABI symbols), `bindings/go` (`CGO_ENABLED=0` on Windows + Unix `dlopen`), `crates/rgraph-py` (PyO3 `abi3-py39` + Arrow/NumPy/NetworkX/Mermaid), and `crates/rgraph-wasm` (zero-server browser engine).
-- [x] **Fuzzing & Automated CI/Releases**: `fuzz/` (`libfuzzer-sys`) targets, deterministic CI `fuzz_smoke` tests, and automated multi-OS GitHub Actions build/release pipelines.
+## v0.2 to v1.0 (Planned)
 
----
+- [ ] **Distribution packages**: publish `rgraph-core` and `rgraph-cli` to crates.io, prebuilt `rgraph-py` wheels on PyPI (`manylinux`, macOS, Windows), Homebrew formula, and signed multi-arch OCI container images.
+- [ ] **v1.0 compatibility freeze**: SemVer guarantees across `rgraph-core`, `rgraph-ffi` C-ABI, `RGRAPH01`, and `rgraphd` `/v1/` HTTP and MCP contracts.
 
-## v0.2 – v1.0 — Ecosystem Packaging & Long-Term Stability
+## Out of Scope
 
-- [ ] **Prebuilt Multi-OS Packages**: publish `rgraph-core` / `rgraph-cli` to crates.io, prebuilt `rgraph-py` wheels on PyPI (`manylinux` / macOS / Windows), Homebrew formula, and signed multi-arch OCI images.
-- [ ] **v1.0 Stability Freeze**: SemVer stability guarantees across `rgraph-core`, `rgraph-ffi` C-ABI, `RGRAPH01`, and `rgraphd` `/v1/` HTTP & MCP contracts.
-
----
-
-## Explicit Non-Goals
-
-To keep `rgraph` fast, predictable, and easy to operate, the following remain intentionally **out of scope**:
-
-- **General OLTP ACID graph mutations** (`INSERT`/`UPDATE`/`DELETE` with distributed locking) — use immutable snapshots, incremental `rgraph refresh`, atomic reload/sync, and bounded in-memory CDC `DeltaOverlay`.
-- **Full Cypher / Gremlin / SPARQL query planners** — use general-purpose graph databases when arbitrary ad-hoc pattern matching is required.
-- **Distributed multi-machine graph sharding** — modern single-host RAM comfortably holds 100M–500M+ node CSR snapshots (~3.5–18 GiB) with zero network-hop latency.
+- **Multi-writer OLTP ACID transactions**: pair immutable snapshots with `rgraph refresh`, atomic `POST /admin/reload` or `/admin/sync`, and bounded `DeltaOverlay` patches.
+- **Full Cypher, Gremlin, or SPARQL planners**: use a general-purpose property graph database when ad-hoc declarative graph pattern languages are required.
+- **Multi-machine distributed sharding**: a single host holds 100M to 500M+ node CSR snapshots in local RAM (~3.2 to 18 GiB) without cross-node network hops.
