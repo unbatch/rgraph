@@ -35,7 +35,7 @@ weight(u -> v) = base + max(penalty(u), penalty(v)) + (t + 1) * tie_break_eps
 
 where:
 - `base > 0.0` is the explicit per-arc weight if present, otherwise `schema.base_weight(t, is_fwd)` (supporting asymmetric `reverse_weight`).
-- `penalty(x) = alpha * ln(1 + degree(x))` for node labels marked `penalized = true`, and `0.0` otherwise.
+- `penalty(x) = alpha * ln(1 + degree(x))` for node labels marked `penalized = true`, and `0.0` otherwise. When `Schema` uses uniform `EndpointPenalty::Max` / `EndpointPenalty::Sum` or `EndpointPenalty::None`, the kernel can precompute an L1-resident `penalty_lut` for zero-branch endpoint penalty evaluation.
 - `tie_break_eps` (default `1e-6`) deterministically orders equal-cost paths by edge type.
 
 All weights are strictly positive (`> 0.0`), so minimum-cost walks are guaranteed to be simple (loopless) and costs strictly increase along every path.
@@ -115,6 +115,10 @@ All weights are strictly positive (`> 0.0`), so minimum-cost walks are guarantee
 ### Hybrid CDC `DeltaOverlay` (`crates/rgraph-core/src/delta.rs`)
 - Bounded in-memory overlay (`max_added_edges`, `max_deleted_edges`, `max_patched_nodes`, monotonic `revision`) storing endpoint-indexed forward/reverse `DeltaArc` lists, canonical `(from, to, edge_type)` base-CSR tombstones, and per-node `AttrValue` patches.
 - Composited transparently via `View::with_delta(&delta)` across `Searcher`, `Potential`, `yen`, `enumerate`, `expand`, `analytics` (`reach`/`meet`/`cycles`/`ppr`), `temporal`, and `components`, compiling down to a single `Option::is_some()` branch (zero overhead when no topology changes are present).
+
+### Tier 2 `ProfileAccelerator` (`crates/rgraph-core/src/accel.rs`)
+- Opt-in per-profile accelerator (`--accelerate-profiles` / `accelerate_profiles = [...]`) that pre-materializes a compact `8 B/arc` (`target: u32` + `weight: f32`) weight-sorted sequential CSR projection alongside an L3-resident `hub_bits` bitset for a fixed `(profile, direction, hub_threshold)` view.
+- Executes hybrid meet-in-the-middle / A* `pair` and parallel `cross` queries directly over the projected rows using reusable `AccelScratch`, verifying `matches_profile` and reconstructing exact `Path` instances (with `f64` costs and `arc_index` metadata) against the base `Graph` so results match Tier 0 Bellman-Ford bit-for-bit. Automatically bypassed whenever dynamic overrides (`DeltaOverlay`, `EdgePredicate`, `TemporalBounds`, `HopTemplate`, or non-profile masks) are active.
 
 ### Unified `QueryEngine` Facade (`crates/rgraph-core/src/engine.rs`)
 - Single shared execution facade consolidating profile resolution, `View` construction, `EdgePredicate` / `TemporalBounds` / `HopTemplate` / `DeltaOverlay` composition, Tier 2 `ProfileAccelerator` eligibility (`ResolvedQuery::can_use_accelerator`), cooperative cancellation, and delta-aware hydration (`HydratedNode`, `HydratedPath`, `HydratedNeighbourhood`, suppressing tombstoned base-edge attributes). Used uniformly across `rgraph-cli`, `rgraph-service` (HTTP + MCP), `rgraph-ffi`, `bindings/go`, `rgraph-py`, and `rgraph-wasm`.

@@ -18,17 +18,21 @@ Contributions are welcome! Please follow these guidelines to keep the engine fas
 Run the exact workspace checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) before opening a pull request:
 
 ```bash
-# 1. Formatting
-cargo fmt --check
+# 1. Formatting (workspace + excluded Python & fuzz crates)
+cargo fmt --all -- --check
+cargo fmt --manifest-path crates/rgraph-py/Cargo.toml -- --check
+cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
-# 2. Clippy across the entire workspace + Parquet feature (warnings denied)
+# 2. Clippy across the workspace + Parquet feature + Python bindings (warnings denied)
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked -p rgraph-cli --features parquet --all-targets -- -D warnings
+PYO3_NO_PYTHON=1 cargo clippy --manifest-path crates/rgraph-py/Cargo.toml --locked --features pyo3/extension-module --all-targets -- -D warnings
 
 # 3. Dependency license & advisory audit
 cargo deny check
+cargo deny --manifest-path crates/rgraph-py/Cargo.toml check
 
-# 4. Full workspace test suite + zero-dep core + Parquet + WASM + doc tests
+# 4. Full workspace test suite + zero-dep core + Parquet + WASM + docs + packaging
 cargo test --locked --workspace
 cargo test --locked -p rgraph-core --no-default-features
 cargo test --locked -p rgraph-cli --features parquet
@@ -36,7 +40,8 @@ cargo check --locked --target wasm32-unknown-unknown -p rgraph-wasm
 cargo test --locked -p rgraph-wasm
 cargo bench --locked -p rgraph-core --bench engine_bench --no-run
 cargo run --locked -p rgraph-core --example custom_filter
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --features rgraph-cli/parquet --no-deps
+cargo package --locked --no-verify -p rgraph-core -p rgraph-cli -p rgraph-service -p rgraph-ffi -p rgraph-wasm
 ```
 
 When touching bindings, also verify:

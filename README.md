@@ -2,7 +2,8 @@
 
 **Zero-bloat memory-mapped CSR graph engine for hop-constrained weighted shortest paths, Yen's *k*-shortest simple paths, chronological & hop-typed AML analytics, and multi-dataset GraphRAG serving on 100M+ node graphs.**
 
-[![Release](https://img.shields.io/badge/release-v0.1.0-0ea5e9.svg)](CHANGELOG.md)
+[![CI](https://github.com/unbatch/rgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/unbatch/rgraph/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/release-v0.1.2-0ea5e9.svg)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Core Deps](https://img.shields.io/badge/core%20deps-memmap2%20only%20%280%20on%20wasm32%29-16a34a.svg)](crates/rgraph-core/README.md)
@@ -54,8 +55,8 @@ General-purpose graph databases (Neo4j, Memgraph, JanusGraph, TigerGraph) optimi
 | Induced `expand` / `reach` / `meet` | Yes | Yes | Yes | Yes | Yes (`expand`/`meet`) | Yes | Yes | Yes | Yes |
 | `cycles` / `ppr` / `components` | Yes | Yes | Yes | Yes | Yes (`cycles`/`ppr`) | Yes | Yes | Yes | Yes |
 | Entity search (`find` / `node`) | Yes | Yes | Yes | Yes | Yes (`find_entities`) | Yes | Yes | Yes | Yes |
-| Hot-col predicate pushdown (`ts`/`amount`/`code`/`score`) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| Chronological `TemporalBounds` & `HopTemplate` | Yes | Yes | Yes | — | Yes | Yes | Yes | Yes | Yes |
+| Hot-col predicate pushdown (`ts`/`amount`/`code`/`score`/`named`) | Yes | Yes | Yes (`ts`/`amount`/`named`) | Yes (`ts`/`amount`) | Yes (`ts`/`amount`/`named`) | Yes | Yes | Yes | Yes |
+| Chronological `TemporalBounds` & `HopTemplate` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Hybrid CDC `DeltaOverlay` | Yes | — | Yes (`/admin/delta`) | Live reads | Live reads | Yes | Yes | Yes | Yes |
 | `RGRAPH01` (header checksum, named hot cols, `LabelIndex`) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Disk-spilling external merge-sort build | Yes | Yes (`--external`) | — | — | — | — | — | — | — |
@@ -134,7 +135,7 @@ Start `rgraphd` with zero config files, or run `docker compose up --build` (auto
 ./target/release/rgraphd --graph icij=icij.rgraph --graph ted=ted.rgraph --allow-anonymous
 
 # Automatic R2 / S3 manifest.json background sync (poll every 300s)
-./target/release/rgraphd --snapshot demo.rgraph --manifest-url https://datasets.example.com/rgraph/default/manifest.json --sync-interval-secs 300 --allow-anonymous
+./target/release/rgraphd --snapshot demo.rgraph --manifest-url https://data.unbatch.dev/rgraph/cc-2026-domain/latest/manifest.json --sync-interval-secs 300 --allow-anonymous
 
 # Option B: One-command Docker Compose
 docker compose up --build
@@ -266,7 +267,7 @@ Or invoke Streamable HTTP MCP directly against a running `rgraphd`:
 ```bash
 curl -s http://127.0.0.1:8080/mcp \
   -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shortest_path","arguments":{"source":"Person:p_alice","target":"Account:acc_2002","monotonic":true}}}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shortest_path","arguments":{"source":"Person:p_alice","target":"Account:acc_2002","temporal":{"monotonic":true}}}}'
 ```
 
 | MCP Tool | Purpose |
@@ -329,7 +330,7 @@ Add `rgraph-core` to your `Cargo.toml` (only `memmap2` by default; `default-feat
 
 ```toml
 [dependencies]
-rgraph-core = "0.1.0"
+rgraph-core = "0.1.2"
 ```
 
 ```rust

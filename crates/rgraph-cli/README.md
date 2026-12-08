@@ -59,13 +59,17 @@ rgraph node demo.rgraph "#5" --attrs
 rgraph path demo.rgraph "#5" "#120" --max-hops 6 --cost-cap 18.0 --attrs
 rgraph yens demo.rgraph "#5" "#120" -k 5 --format mermaid
 
-# Chronological + amount + node-code/score + RGRAPH01 named hot-column predicates + hop-typed template
+# Live-verified chronological + amount pushdown + hop-typed template on examples/ mygraph.rgraph
 rgraph path mygraph.rgraph Person:p_alice Account:acc_2002 \
-  --min-ts 1700000000 --min-amount 1000 --allowed-node-codes 10,20 --max-node-score 0.85 \
-  --named-pred arc:fee:f64:..5.0 --named-pred node:tier:u32:in=1,2 \
-  --named-pred-json '{"name":"epoch","scope":"arc","type":"i64","min":1700000000}' \
+  --min-ts 1700000000 --min-amount 1000 \
   --monotonic --max-gap 86400 \
   --hop-template "HAS_ACCOUNT:Account,TRANSFERS_TO:Account" --attrs
+
+# Additional predicate pushdown syntax (for snapshots with node hot codes/scores or named RGRAPH01 hot columns)
+rgraph path custom.rgraph Person:p_alice Account:acc_2002 \
+  --allowed-node-codes 10,20 --max-node-score 0.85 \
+  --named-pred arc:fee:f64:..5.0 --named-pred node:tier:u32:in=1,2 \
+  --named-pred-json '{"name":"epoch","scope":"arc","type":"i64","min":1700000000}'
 
 # Enumerate all minimum-hop paths or [min-hops..=max-hops] patterns
 rgraph shortest demo.rgraph "#5" "#120" --max-hops 6 --limit 10

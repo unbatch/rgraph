@@ -1,6 +1,6 @@
 [package]
 name = "rgraph-py"
-version = "0.1.1"
+version = "0.1.2"
 publish = false
 edition = "2024"
 rust-version = "1.100"
@@ -14,10 +14,11 @@ name = "_rgraph"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rgraph-core = { version = "0.1.1", path = "../rgraph-core" }
+rgraph-core = { version = "0.1.2", path = "../rgraph-core" }
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
+strip = "symbols"

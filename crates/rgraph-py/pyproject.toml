@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rgraph-py"
-version = "0.1.1"
+version = "0.1.2"
 description = "Minimal-dependency mmap CSR graph engine for shortest & k-shortest paths, reachability, bridges, cycles, and PPR"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -15,13 +15,22 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: Implementation :: CPython",
     "Topic :: Scientific/Engineering",
+    "Typing :: Typed",
 ]
 
 [project.urls]
 Homepage = "https://github.com/unbatch/rgraph"
 Repository = "https://github.com/unbatch/rgraph"
+Documentation = "https://github.com/unbatch/rgraph/blob/main/crates/rgraph-py/README.md"
+Issues = "https://github.com/unbatch/rgraph/issues"
+Changelog = "https://github.com/unbatch/rgraph/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 arrow = ["pyarrow>=14.0"]
@@ -34,3 +43,4 @@ dev = ["pytest>=8.0", "pyarrow>=14.0", "numpy>=1.24", "networkx>=3.0"]
 python-source = "python"
 module-name = "rgraph._rgraph"
 features = ["pyo3/extension-module"]
+include = ["LICENSE"]

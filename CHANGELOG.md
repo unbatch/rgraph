@@ -3,6 +3,31 @@
 All notable changes to `rgraph` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-08
+
+### Security
+- **SSRF & DNS-rebinding hardening (`rgraph-service`)**: added `SsrfSafeDnsResolver` pinning validated IPs directly inside `reqwest` connections, blocked NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), IPv4-translated (`::ffff:0:0:0/96`), and discard (`100::/64`) IPv6 ranges, matched URL schemes case-insensitively, and redacted URLs from `reqwest::Error` logs/responses via `without_url()`.
+- **HTTP & MCP auth/ACL hardening (`rgraph-service`)**: fixed non-UTF-8 `Authorization` header bypass of anonymous-mode fallback, added `WWW-Authenticate: Bearer` on `401` and audit logging on `/metrics` `401`, stripped snapshot metadata from unauthenticated `/readyz` responses, hid `default_graph` names on root-route `403` errors, validated all `Origin` headers on `POST /mcp`, and added `Vary: Origin` + MCP headers to CORS responses.
+- **Snapshot validation (`rgraph-core`)**: validated label bounds (`label <= max_lbl`) and finite non-negative penalties unconditionally on snapshot open, verified `HotColData` `elem_size == 1`, replaced unverified `inspect_snapshot` mmap reads with bounded header + `Seek`/`read_exact` I/O, and enforced strict RFC 8259 JSON control-character and number grammar in `QueryEngine`.
+
+### Fixed
+- **Core engine (`rgraph-core`)**: auto-grew reused `Searcher` buffers when queried against larger graphs, validated `ProfileAccelerator::matches_profile` and `node_count` before accelerated `pair`/reconstruction, checked `cost_cap` and `CancelToken` before `source == target` short-circuits, enforced symmetric node hot-column predicates and direction-agnostic traversal in `components`, cleaned up `.tmp` files on rename failures, guarded `u32`/`usize` conversions for 32-bit/WASM targets, added `ExternalCsrBuilder` overflow bounds checks, and rejected `min_hops > max_hops` in `enumerate`/`cycles`.
+- **CLI (`rgraph-cli`)**: added `rgraph help <subcommand>` dispatch, `--` end-of-options parsing in `inspect`/`find`, Windows in-place mmap overwrite guard in `refresh`, consistent `--limit 0` and exit code `2` handling in `find`, and Parquet `Decimal128`, `Date32`, `Date64`, `Float16`, and `Null` type support.
+- **Service & MCP (`rgraph-service`)**: fixed `POST /paths/yens` `k=51..=100` candidate clamping, fixed `Arenas::total()` accounting across split sparse/dense pools, stopped acquiring `ClientSlot` before JSON-RPC notifications/control methods in `POST /mcp`, persisted cancelled queued jobs and joined the jobs I/O thread on shutdown, checked shutdown state in admin endpoints, moved `snap.warm()` after accelerator `MemoryPlan` checks, handled `\r\n` framing in `rgraph-mcp`, and updated OpenAPI 3.1 / TOML validation.
+- **Language bindings (`rgraph-ffi`, `bindings/go`, `rgraph-py`, `rgraph-wasm`)**:
+  - Wrapped FFI constructors/destructors in `catch_unwind` and fixed Windows GNU clippy lints.
+  - Preserved non-nil empty slice allowlists (`[]uint32{}`, `[]string{}`) in Go JSON encoding, rejected simultaneous `HopTemplate` + `HopTemplateSpec`, mapped cancelled `Components` errors to `ctx.Err()`, and added `loader_unsupported.go`.
+  - Eliminated 32× memory blowup in Python `Snapshot.to_bytes()`, avoided extra copies in `from_bytes()` via `open_snapshot_from_vec`, rejected duplicate node keys / invalid weights in `from_arrow`, added `datetime`/`date`/`NaN` coercion, released the GIL in `clear_delta`/`node`, added `Snapshot.schema()`, `temporal=` on analytics, `to_networkx(..., multi=True)`, and PEP 561 `py.typed` + `_rgraph.pyi` stubs.
+  - Changed WASM `resolveRef` from `BigInt` (`i64`) to `Option<u32>` (`number | undefined`), raised structured `JsError` exceptions, avoided double allocation in `fromBytes`, and exported `version()`.
+- **Web Explorer & WASM demo**: aligned `#fHopTemplate` parser with canonical `TYPE:Label` syntax, fixed URL hash state sync and cancellable `fitView`, improved WCAG 2.2 focus/contrast/responsive layout, and fixed R2 CORS double-gunzip detection via gzip magic bytes in the WASM demo.
+
+### Changed
+- **Packaging & CI**: upgraded GitHub Actions CI with multi-OS (`ubuntu`/`macos`/`windows`) core/service/Go matrices, Python `maturin` + `pytest` job, `cargo-deny` for `rgraph-py`, `shellcheck`, `cargo doc -D warnings`, `cargo package --no-verify`, Docker smoke builds, and `linux-arm64` release artifacts. Added OCI labels, `LICENSE` copies in every crate/module, `strip = "symbols"`, docs.rs metadata, issue/PR templates, and Dependabot config.
+- **Scripts & Docker**: hardened `Dockerfile`, `docker-compose.yml` (localhost bind + named data volume for non-root UID `10001`), `docker-entrypoint.sh`, `fetch-dataset.sh`/`.ps1` (HTTPS downgrade & flag-injection guards), and dataset ETL cleanup; added GitHub-native `scripts/release_meta.py`.
+
+### Removed
+- Removed legacy `.gitlab-ci.yml` and `scripts/gitlab_release.py` in favor of GitHub Actions workflows and `scripts/release_meta.py`.
+
 ## [0.1.1] - 2026-12-08
 
 ### Added

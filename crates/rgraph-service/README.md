@@ -31,7 +31,7 @@ cargo build --release -p rgraph-service
 
 ## Full Documentation
 
-See [`docs/service.md`](../../docs/service.md) for the complete reference covering:
+See [`docs/service.md`](https://github.com/unbatch/rgraph/blob/main/docs/service.md) for the complete reference covering:
 - All `rgraphd` CLI flags, environment variables, and `rgraphd.toml` schema
 - Multi-dataset `/v1/graphs/{dataset}/...` routing and per-client `allowed_graphs` ACLs
 - `/admin/delta` CDC mutations and `/admin/sync` SSRF / `file://` / SHA-256 security controls

@@ -7,8 +7,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-keywords.workspace = true
-categories.workspace = true
+documentation = "https://docs.rs/rgraph-ffi"
+keywords = ["graph", "ffi", "c-abi", "shortest-path", "csr"]
+categories = ["api-bindings", "algorithms", "data-structures"]
 
 [lib]
 name = "rgraph_ffi"

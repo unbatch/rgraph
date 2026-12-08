@@ -20,7 +20,7 @@ rgraphd --graph icij=icij.rgraph --graph ted=ted.rgraph --allow-anonymous
 
 # Automatic R2 / S3 manifest.json sync (poll every 300s)
 rgraphd --snapshot demo.rgraph \
-  --manifest-url https://datasets.example.com/rgraph/default/manifest.json \
+  --manifest-url https://data.unbatch.dev/rgraph/cc-2026-domain/latest/manifest.json \
   --sync-interval-secs 300 \
   --allow-anonymous
 ```
@@ -49,6 +49,7 @@ All flags work both in zero-config mode and as overrides on top of a positional 
 | `--bind <addr:port>` | `RGRAPHD_BIND` | TCP bind address (default `127.0.0.1:8080`) |
 | `--profile <name>` | — | Default query profile (default `default`) |
 | `--accelerate-profiles <p1,p2>` | `RGRAPHD_ACCELERATE_PROFILES` | Opt-in Tier 2 `ProfileAccelerator` profiles to pre-materialize in RAM (`accelerate_profiles = [...]` in TOML, global or per-dataset) |
+| `--accelerate-max-mb <mb>` | `RGRAPHD_ACCELERATE_MAX_MB` | Optional RAM ceiling in MiB across Tier 2 profile accelerators (`0` disables accelerators; falls back cleanly to Tier 0/1) |
 | `--permits <n>` | `RGRAPHD_PERMITS` | Dense search arena permits (`>= 1`; overrides TOML `dense_permits`) |
 | `--sparse-permits <n>` | `RGRAPHD_SPARSE_PERMITS` | High-concurrency L2-resident sparse arena permits (`>= 1`) |
 | `--dense-permits <n>` | `RGRAPHD_DENSE_PERMITS` | Bounded dense spill arena permits (`>= 1`) |
@@ -56,6 +57,8 @@ All flags work both in zero-config mode and as overrides on top of a positional 
 | `--memory-limit-mb <mb>` | `RGRAPHD_MEMORY_LIMIT_MB` | Explicit process memory limit ceiling in MiB (`>= 1`) |
 | `--manifest-url <url>` | `RGRAPHD_MANIFEST_URL` | `https://`, `http://`, or opt-in `file://` URL to `manifest.json` |
 | `--sync-interval-secs <s>` | `RGRAPHD_SYNC_INTERVAL_SECS` | Background manifest sync polling interval in seconds (`0` disables polling) |
+| `--allow-file-sync` | `RGRAPHD_ALLOW_FILE_SYNC` | Opt-in to permit `file://` manifest/artifact sync URLs (`true`/`1`) |
+| `--allow-private-sync-urls` | `RGRAPHD_ALLOW_PRIVATE_SYNC_URLS` | Opt-in to permit loopback/private/link-local HTTP sync targets (`true`/`1`) |
 | `--allow-anonymous` | `RGRAPHD_ALLOW_ANONYMOUS` | Allow unauthenticated non-admin requests (`true`/`1`; local dev only) |
 | `--cors <origin>` | `RGRAPHD_CORS` | Set `Access-Control-Allow-Origin` header |
 
@@ -64,7 +67,7 @@ All flags work both in zero-config mode and as overrides on top of a positional 
 Both the `Dockerfile` entrypoint and `docker-compose.yml` support bootstrapping directly from a hosted `.rgraph` or `.rgraph.gz` snapshot:
 
 ```bash
-RGRAPH_SNAPSHOT_URL="https://<r2-domain>/rgraph/icij-offshore-leaks/latest/icij-offshore-leaks.rgraph.gz" \
+RGRAPH_SNAPSHOT_URL="https://data.unbatch.dev/rgraph/cc-2026-domain/latest/cc-2026-domain.rgraph.gz" \
 RGRAPH_SNAPSHOT_SHA256="<expected-sha256>" \
 docker compose up --build
 ```
@@ -105,7 +108,7 @@ See [`examples/rgraphd.toml`](../examples/rgraphd.toml) for a complete template.
 | `allow_file_sync` | `false` | Opt-in to allow `file://` URLs in `manifest_url` and `POST /admin/sync` |
 | `allow_private_sync_urls` | `false` | Opt-in to allow loopback/RFC-1918/link-local targets during HTTP/HTTPS sync |
 | `max_sync_download_mb` | `32768` (32 GiB) | Maximum compressed download and decompressed `.rgraph` size accepted by manifest sync |
-| `[graphs.<name>]` | *(none)* | Named dataset entry (`snapshot`, `snapshot_dir`, `profile`, `max_hot_mb`, `manifest_url`, `sync_interval_secs`) served at `/v1/graphs/{dataset}/...` |
+| `[graphs.<name>]` | *(none)* | Named dataset entry (`snapshot`, `snapshot_dir`, `profile`, `accelerate_profiles`, `max_hot_mb`, `manifest_url`, `sync_interval_secs`) served at `/v1/graphs/{dataset}/...` |
 | `snapshot_dir` | parent of `snapshot` (or `"."`) | Allowed root directory for `POST /admin/reload` and synced snapshot files |
 | `bind` | `"127.0.0.1:8080"` | TCP bind address |
 | `search_permits` | `clamp(cores/2, 1, 8)` | Default dense spill arena pool size (backward-compatible alias for `dense_permits`) |
@@ -126,6 +129,8 @@ See [`examples/rgraphd.toml`](../examples/rgraphd.toml) for a complete template.
 | `max_body_mb` | `16` | Maximum JSON request body size in MiB (`413` above) |
 | `cors_allow_origin` | *(none)* | Optional CORS origin (enables `OPTIONS` preflight + headers on all responses including `401`) |
 | `profile` | `"default"` | Default query profile name |
+| `accelerate_profiles` | `[]` | Opt-in Tier 2 `ProfileAccelerator` profile names to pre-materialize in RAM for the default dataset |
+| `accelerate_max_mb` | *(none)* | Optional total RAM ceiling in MiB across all Tier 2 profile accelerators (`0` disables accelerators) |
 | `allow_anonymous` | `false` | Allow unauthenticated non-admin requests (local dev only) |
 | `[clients.<name>]` | *(required unless anonymous)* | Bearer client (`token`: **>= 16 non-whitespace ASCII characters**, unique, constant-time verified; `admin`, `interactive`, `max_searches`, optional `allowed_graphs`) |
 
@@ -137,15 +142,14 @@ See [`examples/rgraphd.toml`](../examples/rgraphd.toml) for a complete template.
 - `GET /` — embedded single-file interactive **Web Graph Explorer** (zero CDN, live entity search, all 10 query modes, dataset switcher, edge-type & label filter chips, curved parallel/bidirectional edges, edge & node attribute inspectors, URL hash sharing, WCAG 2.2 AA dark & light themes, 1-click DOT/Mermaid copy).
 - `GET /healthz` — unauthenticated liveness check (`status`, `version`, `gitSha`) for container healthchecks.
 - `GET /openapi.json` — OpenAPI 3.1 JSON specification.
-- `GET /readyz` — readiness check + loaded snapshot metadata (`503` during graceful shutdown).
-- `GET /metrics` — Prometheus exposition format (request counters/histograms, snapshot gauges, split arena pool gauges `rgraph_sparse_arenas_*` / `rgraph_dense_arenas_*`, and `rgraph_dense_spills_total`).
-  - **Authentication note on `/readyz` and `/metrics`**: When `[clients.*]` authentication is enabled (`allow_anonymous = false`), authenticate scrape/readiness requests with a Bearer token (or restrict network access behind an internal probe/Prometheus listener) so snapshot metadata and operational metrics are not exposed publicly.
+- `GET /readyz` — readiness check (`503` during graceful shutdown); includes loaded snapshot metadata when authenticated (or when `allow_anonymous = true`), and returns only `{"status":"ready"}` to unauthenticated probes when authentication is enabled.
+- `GET /metrics` — Prometheus exposition format (request counters/histograms, snapshot gauges, split arena pool gauges `rgraph_sparse_arenas_*` / `rgraph_dense_arenas_*`, and `rgraph_dense_spills_total`). Requires a Bearer token (`401` with `WWW-Authenticate: Bearer`) when `allow_anonymous = false`.
 
 ### Graph Queries (RFC 6750 `Authorization: Bearer <token>` Required Unless `allow_anonymous = true`)
-Node references accept `"Label:key"`, raw `"key"`, or dense `"#id"`. Direction overrides accept `"undirected"`, `"outgoing"`, `"incoming"`, `"schema"`, or `"schema_reverse"`. Both `hubDegree` and `hubThreshold` are accepted. All path, expand, analytics, and cross payloads also accept **`allowedLabels`** and **`excludeLabels`** arrays (`[u64; 4]` bitmask filtering) plus hot-column predicate pushdown bounds (**`minTs`**, **`maxTs`**, **`minAmount`**, **`maxAmount`**).
+Node references accept `"Label:key"`, raw `"key"`, or dense `"#id"`. Direction overrides accept `"undirected"`, `"outgoing"`, `"incoming"`, `"schema"`, or `"schema_reverse"`. Both `hubDegree` and `hubThreshold` are accepted. All path, expand, analytics, and cross payloads also accept **`allowedLabels`** and **`excludeLabels`** arrays (`[u64; 4]` bitmask filtering) plus hot-column predicate pushdown bounds (**`minTs`**, **`maxTs`**, **`minAmount`**, **`maxAmount`**, and extensible **`namedPredicates`**).
 
 - `GET /schema` — inspect embedded labels, edge types, weights, and profiles
-- `GET /nodes/search?q=...&label=...&sort=relevance|degree&limit=20` — search nodes by key/name substring (empty `q` returns top-degree hub nodes)
+- `GET /nodes/search?q=...&label=...&sort=relevance|degree&limit=20&includeAttrs=true` — search nodes by key/name substring (empty `q` returns top-degree hub nodes)
 - `GET /nodes?ref=...&includeAttrs=true` — resolve any node reference via query parameter (safe for keys containing `/`, `?`, or `#`)
 - `GET /nodes/{ref}?includeAttrs=true` — resolve a URL-path node reference (overlaying active `DeltaOverlay` node patches)
 - `GET /components?profile=...&edgeTypes=...&top=10` — parallel Afforest weakly connected components summary (4-entry generation-keyed LRU cache + single-flight lock; reflects `DeltaOverlay` immediately)
@@ -165,7 +169,7 @@ Pass `"includeAttrs": true` on any path, node, expand, or analytics request to h
 - `POST /jobs/cross` (and `POST /v1/graphs/{dataset}/jobs/cross`) — submit `left × right` weighted search (`202 Accepted`); chunks execute in parallel across up to `batch_workers` arenas.
 - `GET /jobs` — list jobs owned by the authenticated client (filtered by `allowed_graphs` ACL; `admin = true` sees all).
 - `GET /jobs/{id}` — poll status (`queued | running | completed | failed | cancelled`) and fetch `matches` (`403` if owned by another client or on a dataset disallowed by `allowed_graphs`).
-- `DELETE /jobs/{id}` — cooperatively cancels a running/queued job (`202 Accepted`), or deletes a finished job (`200 OK`, including its persisted file in `jobs_dir`), enforcing client ownership and dataset ACLs.
+- `DELETE /jobs/{id}` — cooperatively cancels a running job (`202 Accepted`), or cancels a queued job / deletes a finished job (`200 OK`, including its persisted file in `jobs_dir`), enforcing client ownership and dataset ACLs.
 
 **Expiration & Budget Eviction:** A background sweeper expires finished jobs older than `job_ttl_secs` (and removes on-disk files). Aggregate `max_results_mb` eviction runs on job start and completion, evicting oldest finished jobs first. Disk writes serialize through an ordered writer thread so out-of-order writes cannot resurrect deleted jobs.
 
@@ -180,12 +184,12 @@ Pass `"includeAttrs": true` on any path, node, expand, or analytics request to h
 
 `rgraph-service` implements Model Context Protocol (MCP) JSON-RPC 2.0 (`2025-03-26`, backward-compatible with `2024-11-05`) supporting `initialize`, `notifications/initialized` (`202`), `ping`, `tools/list`, and `tools/call`.
 
-- **Streamable HTTP (`POST /mcp`)**: enforces Bearer auth (unless `allow_anonymous = true`), per-client `allowed_graphs` ACLs (`-32003` on forbidden dataset), `Origin` / CORS checks, request body size caps (`max_body_mb`), QoS concurrency permits, and `McpLimits::default()` (`max_nodes = 50`, `max_paths = 10`).
-- **Standalone stdio (`rgraph-mcp`)**: newline-delimited JSON-RPC over stdin/stdout (logs strictly to stderr):
+- **Streamable HTTP (`POST /mcp`)**: enforces Bearer auth (unless `allow_anonymous = true`), per-client `allowed_graphs` ACLs (`-32003` on forbidden dataset), multi-header `Origin` / CORS checks, request body size caps (`min(1 MiB, max_body_mb)`), QoS concurrency permits, and `McpLimits::default()` (`max_nodes = 50`, `max_paths = 10`).
+- **Standalone stdio (`rgraph-mcp`)**: newline-delimited JSON-RPC over stdin/stdout (logs strictly to stderr; supports `--profile` and `--accelerate-profiles`):
   ```bash
-  rgraph-mcp --snapshot mygraph.rgraph --max-nodes 50 --max-paths 10
-  # Multi-dataset stdio MCP:
-  rgraph-mcp --graph icij=icij.rgraph --graph ted=ted.rgraph --max-nodes 50 --max-paths 10
+  rgraph-mcp --snapshot mygraph.rgraph --profile default --max-nodes 50 --max-paths 10
+  # Multi-dataset stdio MCP with Tier 2 profile acceleration:
+  rgraph-mcp --graph icij=icij.rgraph --graph ted=ted.rgraph --accelerate-profiles default --max-nodes 50 --max-paths 10
   ```
 
 Example MCP client config (`claude_desktop_config.json` / `.mcp.json`):
@@ -232,7 +236,7 @@ Atomically maps, optionally verifies parallel CRC32C / FNV-1a checksums, enforce
 
 **Sync SSRF & `file://` Security Controls:**
 - **`file://` opt-in**: disabled by default (`allow_file_sync = false`) so remote admin callers cannot probe arbitrary local files unless explicitly enabled.
-- **SSRF IP & redirect protection**: private, loopback, link-local, and cloud-metadata IP ranges (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `::1`, `fc00::/7`, `fe80::/10`) are blocked by default (`allow_private_sync_urls = false`), and HTTP redirects are blocked so a public manifest cannot bounce to internal metadata endpoints.
+- **SSRF IP, DNS-rebinding & redirect protection**: private, loopback, link-local, cloud-metadata, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), IPv4-translated (`::ffff:0:0:0/96`), and discard (`100::/64`) IP ranges are blocked by default (`allow_private_sync_urls = false`) via a pinned DNS resolver (`SsrfSafeDnsResolver`, preventing DNS-rebinding TOCTOU), HTTP redirects are rejected, and request URLs are redacted from `reqwest` errors.
 - **Resource caps**: manifest JSON bodies are capped (`4 MiB`), and compressed download / decompressed gzip streams enforce hard size limits to prevent zip-bomb / disk-fill DoS.
 
 #### Expected `manifest.json` Schema (`schemaVersion = 1`)

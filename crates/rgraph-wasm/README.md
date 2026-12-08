@@ -54,7 +54,6 @@ python -m http.server 8088 --directory crates/rgraph-wasm/demo
 
 ## Full Query & CDC API (`QueryEngine`)
 
-In addition to the positional query methods (`pairJson`, `yensJson`, `shortestJson`, `patternJson`, `expandJson`, `reachJson`, `meetJson`, `cyclesJson`, `pprJson`, `componentsJson`), `WasmSnapshot` exposes:
-
-- **Options-object query methods**: `pairWithOptsJson`, `yensWithOptsJson`, `shortestWithOptsJson`, `patternWithOptsJson`, `expandWithOptsJson`, `reachWithOptsJson`, `meetWithOptsJson`, `cyclesWithOptsJson`, `pprWithOptsJson`, `componentsWithOptsJson` — accepting full JSON `QuerySpec` options (`predicate`, `temporal`, `hopTemplate`, `direction`, `edgeTypes`, `allowedLabels`, `excludeLabels`, `hubThreshold`, `includeAttrs`).
+- **Snapshot metadata & lookup**: `version()`, `nodeCount()`, `edgeCount()`, `infoJson()`, `schemaJson()`, `resolveRef(spec) -> number | undefined`, `nodeJson(nodeId, includeAttrs)`, and `searchNodesJson(query, label, limit, sortByDegree, includeAttrs)`. Errors throw standard JavaScript `Error` objects (`JsError`).
+- **Positional & options-object query methods**: `pairJson`, `yensJson`, `shortestJson`, `patternJson`, `expandJson`, `reachJson`, `meetJson`, `cyclesJson`, `pprJson`, `componentsJson`, plus `*WithOptsJson` variants accepting full JSON `QuerySpec` options (`predicate`, `namedPredicates`, `temporal`, `hopTemplate`, `direction`, `edgeTypes`, `allowedLabels`, `excludeLabels`, `hubThreshold`, `includeAttrs`).
 - **Live in-browser CDC `DeltaOverlay`**: `applyDeltaJson(mutationJson)`, `deltaStatsJson()`, and `clearDelta()`.

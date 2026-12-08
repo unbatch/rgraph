@@ -9,10 +9,10 @@ Zero-bloat, memory-mapped CSR graph engine for exact hop-constrained weighted sh
 
 ```toml
 [dependencies]
-rgraph-core = "0.1.0"
+rgraph-core = "0.1.2"
 
 # Zero-dependency buffer-backed mode (no memmap2, ideal for wasm32):
-# rgraph-core = { version = "0.1.0", default-features = false }
+# rgraph-core = { version = "0.1.2", default-features = false }
 ```
 
 ## Quick Example
@@ -75,7 +75,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Key Modules
 
 - `engine` — shared `QueryEngine` / `QuerySpec` / `ResolvedQuery` / `DeltaMutation` facade and delta-aware structured hydration
-- `pack` — `open_snapshot_verified`, `open_snapshot_from_bytes`, `write_snapshot_with_options`, `write_streaming_snapshot`, `refresh_snapshot_edges`, `inspect_snapshot`
+- `accel` — opt-in Tier 2 `ProfileAccelerator` (`8 B/arc` weight-sorted sequential CSR projections + `AccelScratch`) with exact `Path` parity
+- `pack` — `open_snapshot_verified`, `open_snapshot_from_bytes`, `open_snapshot_from_vec`, `write_snapshot_with_options`, `refresh_snapshot_edges`, `inspect_snapshot`
 - `external_build` — disk-spilling `ExternalCsrBuilder`, `ChunkedStringDictBuilder`, `StagedNodeAttrs`, `external_import_csv`, `external_import_jsonl`
 - `label_index` — zero-copy compressed Roaring/bitpacked `LabelIndex` (Array/Bitset/Run 16-bit containers)
 - `query` — ergonomic builders: `PairQuery`, `YenQuery`, `EnumerateQuery`, `ExpandQuery`, `ReachQuery`, `MeetQuery`, `CyclesQuery`, `PprQuery`
@@ -98,4 +99,4 @@ cargo bench -p rgraph-core --bench engine_bench
 cargo test -p rgraph-core --no-default-features
 ```
 
-See [Architecture & `RGRAPH01` Format](../../docs/architecture.md) and [Benchmarks](../../docs/benchmarks.md) for deep dives.
+See [Architecture & `RGRAPH01` Format](https://github.com/unbatch/rgraph/blob/main/docs/architecture.md) and [Benchmarks](https://github.com/unbatch/rgraph/blob/main/docs/benchmarks.md) for deep dives.

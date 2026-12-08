@@ -28,10 +28,10 @@ We aim to acknowledge reports within 72 hours and coordinate a fix before public
   - Requires `admin = true` and canonicalizes target paths strictly inside `snapshot_dir` to prevent directory traversal.
 - **Manifest Sync Puller (`/admin/sync`)**:
   - Requires `admin = true`.
-  - **SSRF protection**: loopback, RFC-1918 private, link-local, and cloud-metadata IP ranges are blocked by default (`allow_private_sync_urls = false`), and HTTP redirects are rejected.
+  - **SSRF protection**: loopback, RFC-1918 private, link-local, cloud-metadata, NAT64, IPv4-translated, and discard IP ranges are blocked by default (`allow_private_sync_urls = false`) via a pinned DNS resolver (`SsrfSafeDnsResolver`, eliminating DNS-rebinding TOCTOU), HTTP redirects are rejected, and request URLs are redacted from `reqwest` errors.
   - **`file://` opt-in**: disabled by default (`allow_file_sync = false`) so remote admin calls cannot read arbitrary local paths unless explicitly configured.
   - **Integrity & DoS caps**: manifest JSON bodies (`4 MiB`), compressed downloads, and gzip decompression streams enforce hard byte limits; SHA-256 verification runs before swap and never echoes expected hashes in error responses (preventing hash-oracle leaks).
 - **CDC Delta Overlay (`/admin/delta`)**:
   - Requires `admin = true`, enforces bounded `DeltaLimits` (`max_added_edges`, `max_deleted_edges`, `max_patched_nodes`), validates finite weights/amounts and endpoint existence transactionally, and resets cleanly on snapshot reload/sync.
 - **MCP Server (`POST /mcp` & `rgraph-mcp`)**:
-  - Streamable HTTP `POST /mcp` enforces Bearer auth (unless `allow_anonymous = true`), per-client `allowed_graphs` ACLs, Origin/CORS checks, `max_body_mb` request size caps, QoS concurrency permits, and hard `McpLimits` output budgets (`max_nodes = 50`, `max_paths = 10` by default).
+  - Streamable HTTP `POST /mcp` enforces Bearer auth (unless `allow_anonymous = true`), per-client `allowed_graphs` ACLs, multi-header `Origin`/CORS checks, `min(1 MiB, max_body_mb)` request size caps, QoS concurrency permits, and hard `McpLimits` output budgets (`max_nodes = 50`, `max_paths = 10` by default).

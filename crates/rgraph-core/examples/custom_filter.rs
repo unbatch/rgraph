@@ -2,7 +2,7 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run --example custom_filter
+//! cargo run -p rgraph-core --example custom_filter
 //! ```
 
 use std::time::{Duration, Instant};

@@ -112,14 +112,14 @@ dependencies = [
 
 [[package]]
 name = "rgraph-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "memmap2",
 ]
 
 [[package]]
 name = "rgraph-py"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "pyo3",
  "rgraph-core",

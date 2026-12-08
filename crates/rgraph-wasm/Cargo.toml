@@ -7,8 +7,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-keywords.workspace = true
-categories.workspace = true
+documentation = "https://docs.rs/rgraph-wasm"
+keywords = ["graph", "wasm", "shortest-path", "csr", "yen"]
+categories = ["wasm", "algorithms", "data-structures"]
+exclude = ["demo/"]
 
 [lib]
 name = "rgraph_wasm"

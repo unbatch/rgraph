@@ -1,6 +1,6 @@
 # `rgraph` Architectural Roadmap
 
-This document outlines the architecture delivered in `v0.1.0` and the path toward `v1.0`. Every milestone preserves the core invariant: **a minimal-dependency, zero-copy memory-mapped CSR kernel capable of sub-millisecond analytical queries on 100M+ node graphs on a single host**.
+This document outlines the architecture delivered in `v0.1.x` and the path toward `v1.0`. Every milestone preserves the core invariant: **a minimal-dependency, zero-copy memory-mapped CSR kernel capable of sub-millisecond analytical queries on 100M+ node graphs on a single host**.
 
 ---
 
@@ -13,7 +13,7 @@ This document outlines the architecture delivered in `v0.1.0` and the path towar
 - [x] **In-Memory & Disk-Spilling Ingestion**: CSV, TSV, JSONL, streaming Apache Parquet (`--features parquet`), Arrow, and `--external` range-partitioned external merge-sort CSR + chunked string-dictionary builder for 500M+ node / 5B+ edge graphs.
 - [x] **Multi-Dataset Service, Native MCP & Web Explorer (`rgraph-service`)**: `rgraphd` HTTP/1.1 daemon with split sparse/dense arena pools, `/v1/graphs/{dataset}/...`, per-client ACLs, OpenAPI 3.1, Prometheus metrics, R2/S3 `manifest.json` sync puller, embedded zero-CDN Web Graph Explorer, and native MCP server (`POST /mcp` + `rgraph-mcp` stdio).
 - [x] **Full Cross-Language Bindings**: `rgraph-ffi` (32 flat C-ABI symbols), `bindings/go` (`CGO_ENABLED=0` on Windows + Unix `dlopen`), `crates/rgraph-py` (PyO3 `abi3-py39` + Arrow/NumPy/NetworkX/Mermaid), and `crates/rgraph-wasm` (zero-server browser engine).
-- [x] **Fuzzing & Automated CI/Releases**: `fuzz/` (`libfuzzer-sys`) targets, deterministic CI `fuzz_smoke` tests, and automated GitHub Actions & GitLab CI build/release pipelines.
+- [x] **Fuzzing & Automated CI/Releases**: `fuzz/` (`libfuzzer-sys`) targets, deterministic CI `fuzz_smoke` tests, and automated multi-OS GitHub Actions build/release pipelines.
 
 ---
 

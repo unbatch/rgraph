@@ -56,6 +56,7 @@ All query functions (`rgraph_pair_json`, `rgraph_yens_json`, `rgraph_shortest_js
 | `minAmount` / `maxAmount` | `f64` | Hot CSR edge amount predicate bounds |
 | `allowedNodeCodes` | `u32[]` | Hot node category/jurisdiction code allowlist |
 | `minNodeScore` / `maxNodeScore` | `f32` | Hot node risk/relevance score bounds |
+| `namedPredicates` | `object[]` | Extensible `RGRAPH01` named hot-column filters (`{ "name", "scope", "type", "min", "max", "in" }`) |
 | `predicate` | `object` | Optional nested predicate object containing any hot-column bounds above |
 | `temporal` | `object` | `{ "monotonic": bool, "minTs": i64, "maxTs": i64, "minGap": i64, "maxGap": i64 }` |
 | `hopTemplate` | `string \| object[]` | Compact stage spec (`"OWNS:Account,WIRE:*"`) or array of `{ "edgeTypes": [...], "targetLabels": [...] }` |
@@ -99,4 +100,4 @@ int main(void) {
 }
 ```
 
-For an idiomatic Go wrapper over this C-ABI, see [`bindings/go/README.md`](../../bindings/go/README.md).
+For an idiomatic Go wrapper over this C-ABI, see [`bindings/go/README.md`](https://github.com/unbatch/rgraph/blob/main/bindings/go/README.md).

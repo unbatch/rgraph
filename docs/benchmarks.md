@@ -26,10 +26,10 @@ For example, on the public **145.6M-node, 1.66B-edge** Common Crawl web hostgrap
 
 ### Split Sparse / Dense Arena Pool RAM Budgeting
 
-Each reusable `Searcher` arena allocates **`0` dense bytes** on creation (`Searcher::new(n)`), running small queries (`<= 32,768` settled nodes) entirely inside a ~512 KiB L1/L2-resident open-addressing sparse table (`allow_dense_spill = false` in `rgraphd`'s sparse pool). Dense `9 * N`-byte arrays (`dist: f64` + `level: u8`) are allocated only inside `rgraphd`'s bounded dense spill pool when a query spills past `32,768` settled nodes:
+Each reusable `Searcher` arena allocates **`0` dense bytes** on creation (`Searcher::new(n)`), running small queries (`<= 32,768` settled nodes) entirely inside a bounded L2-resident open-addressing sparse table (up to `~2 MiB` worst-case across both round buffers at `SPARSE_MAX_CAP = 65,536` × `16 B/slot`, with `allow_dense_spill = false` in `rgraphd`'s sparse pool). Dense `9 * N`-byte arrays (`dist: f64` + `level: u8`) are allocated only inside `rgraphd`'s bounded dense spill pool when a query spills past `32,768` settled nodes:
 
 ```text
-Service Peak Arena RAM ≈ sparse_permits * 0.5 MiB + dense_permits * (9 * N bytes)
+Service Peak Arena RAM ≈ sparse_permits * 2 MiB + dense_permits * (9 * N bytes)
 ```
 
 For example, on the **145.6M-node** Common Crawl hostgraph (`9 * N ≈ 1.22 GiB`), serving **32 concurrent interactive sparse queries + 4 dense spill permits** budgets only **~4.9 GiB** of arena RAM instead of ~39 GiB for a uniform dense pool.

@@ -38,9 +38,12 @@ max_body_mb = 16
 # Tip: On Windows, use versioned filenames (e.g. graph-v2.rgraph) when calling POST /admin/reload
 # so the newly mapped file does not overwrite an actively memory-mapped file in place.
 profile = "default"
+# Opt-in Tier 2 ProfileAccelerator profiles pre-materialized in RAM (and optional RAM cap):
+# accelerate_profiles = ["default"]
+# accelerate_max_mb = 512
 
 # Optional R2 / S3 / HTTP manifest.json sync puller for the default dataset:
-# manifest_url = "https://r2.example.com/rgraph/default/manifest.json"
+# manifest_url = "https://data.unbatch.dev/rgraph/cc-2026-domain/latest/manifest.json"
 # sync_interval_secs = 300
 # max_hot_mb = 2048
 # Sync security policy (secure defaults: file:// disabled, private/loopback/redirect SSRF blocked):
@@ -56,7 +59,7 @@ profile = "default"
 # snapshot_dir = "./data/icij"
 # profile = "ownership"
 # max_hot_mb = 1024
-# manifest_url = "https://r2.example.com/rgraph/icij/manifest.json"
+# manifest_url = "https://data.unbatch.dev/rgraph/icij-offshore-leaks/latest/manifest.json"
 # sync_interval_secs = 300
 #
 # [graphs.ted]

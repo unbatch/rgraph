@@ -7,8 +7,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-keywords.workspace = true
-categories.workspace = true
+documentation = "https://docs.rs/rgraph-service"
+keywords = ["graph", "http", "mcp", "shortest-path", "csr"]
+categories = ["web-programming::http-server", "algorithms", "database-implementations"]
 
 [lib]
 name = "rgraph_service"

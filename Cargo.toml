@@ -10,7 +10,7 @@ members = [
 exclude = ["crates/rgraph-py", "fuzz"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -19,7 +19,7 @@ keywords = ["graph", "shortest-path", "csr", "mmap", "yen"]
 categories = ["algorithms", "data-structures", "database-implementations"]
 
 [workspace.dependencies]
-rgraph-core = { version = "0.1.1", path = "crates/rgraph-core", default-features = false }
+rgraph-core = { version = "0.1.2", path = "crates/rgraph-core", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
 serde_json = "1.0.157"
 
@@ -27,6 +27,7 @@ serde_json = "1.0.157"
 opt-level = 3
 lto = true
 codegen-units = 1
+strip = "symbols"
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"

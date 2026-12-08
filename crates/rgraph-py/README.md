@@ -8,11 +8,11 @@ PyO3 (`abi3-py39`) + Maturin bindings over `rgraph-core`, releasing the Python G
 ## Features
 
 - Zero-copy `RGRAPH01` file mapping (`Snapshot.open(path, verify=True)`) and in-memory buffer loading (`Snapshot.from_bytes(data, verify=True)`). Always pass `verify=True` for untrusted snapshots.
-- Full query surface backed by `rgraph_core::QueryEngine`: `resolve_ref`, `node`, `search_nodes`, `pair`, `yens`, `shortest`, `pattern`, `expand`, `reach`, `meet`, `cycles`, `ppr`, `components` — with full `EdgePredicate`, `TemporalBounds`, `HopTemplate` (`HopStage` list or compact spec), and `DeltaOverlay` (both persistent `snap.apply_delta(...)` / `snap.delta_stats()` / `snap.clear_delta()` and non-mutating per-query `delta=...`).
+- Full query surface backed by `rgraph_core::QueryEngine`: `info`, `schema`, `resolve_ref`, `node`, `search_nodes`, `pair`, `yens`, `shortest`, `pattern`, `expand`, `reach`, `meet`, `cycles`, `ppr`, `components` — with full `EdgePredicate` (including `named_predicates`), `TemporalBounds` (including on `expand`/`meet`/`ppr`/`components`), `HopTemplate` (`HopStage` list or compact spec), and `DeltaOverlay` (both persistent `snap.apply_delta(...)` / `snap.delta_stats()` / `snap.clear_delta()` and non-mutating per-query `delta=...`). Ships PEP 561 `py.typed` and `_rgraph.pyi` type stubs.
 - DataFrame & notebook interop:
-  - `rgraph.from_arrow(nodes, edges)` — accepts PyArrow `Table`/`RecordBatch`, Polars or Pandas `DataFrame`, Arrow C Stream (`__arrow_c_stream__`) producers, or column dicts, automatically ingesting optional hot columns (`timestamp`, `amount`, `code`, `score`).
+  - `rgraph.from_arrow(nodes, edges)` — accepts PyArrow `Table`/`RecordBatch`, Polars or Pandas `DataFrame`, Arrow C Stream (`__arrow_c_stream__`) producers, or column dicts, automatically ingesting optional hot columns (`timestamp`, `amount`, `code`, `score`) and coercing `datetime`/`date`/`NaN` values.
   - `rgraph.to_numpy(res)` — converts `reach`, `ppr`, and `components` outputs into typed NumPy arrays.
-  - `rgraph.to_networkx(res)` — converts path / cycle / expand results into a `networkx.DiGraph`.
+  - `rgraph.to_networkx(res, multi=False)` — converts path / cycle / expand results into a `networkx.DiGraph` (or `networkx.MultiDiGraph` when `multi=True` to preserve parallel multi-edges).
   - `rgraph.to_mermaid(res)` — renders Mermaid `graph LR` diagrams for Markdown & Jupyter notebooks.
 
 ## Quick Example
@@ -69,7 +69,7 @@ python -m pytest
 **Windows (PowerShell):**
 
 ```powershell
-cargo build --release --manifest-path crates/rgraph-py/Cargo.toml
+cargo build --release --manifest-path crates/rgraph-py/Cargo.toml --features pyo3/extension-module
 Copy-Item crates/rgraph-py/target/release/_rgraph.dll crates/rgraph-py/python/rgraph/_rgraph.pyd -Force
 $env:PYTHONPATH = "crates/rgraph-py/python"
 python -m pytest crates/rgraph-py/tests/test_rgraph.py
@@ -78,7 +78,7 @@ python -m pytest crates/rgraph-py/tests/test_rgraph.py
 **Linux / macOS:**
 
 ```bash
-cargo build --release --manifest-path crates/rgraph-py/Cargo.toml
+cargo build --release --manifest-path crates/rgraph-py/Cargo.toml --features pyo3/extension-module
 # Linux (.so) / macOS (.dylib -> .so extension suffix):
 cp crates/rgraph-py/target/release/lib_rgraph.so crates/rgraph-py/python/rgraph/_rgraph.so 2>/dev/null \
   || cp crates/rgraph-py/target/release/lib_rgraph.dylib crates/rgraph-py/python/rgraph/_rgraph.so
