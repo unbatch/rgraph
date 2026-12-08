@@ -188,10 +188,10 @@ impl Arenas {
         self.sparse.set_sparse_max_cap(cap);
     }
 
-    /// Total capacity of the dense spill pool (kept as `total()` for backward compatibility).
+    /// Total capacity across both sparse and dense pools (matches `in_use()`).
     #[must_use]
     pub fn total(&self) -> usize {
-        self.dense.total()
+        self.sparse.total() + self.dense.total()
     }
 
     /// Total arenas currently leased across both sparse and dense pools.

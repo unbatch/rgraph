@@ -64,7 +64,16 @@ fn schemas() -> Value {
             "SnapshotOut",
             json!({
                 "type": "object",
-                "required": ["dataset", "nodeCount", "edgeCount", "createdAt", "mappedBytes", "hotBytes"],
+                "required": [
+                    "dataset",
+                    "nodeCount",
+                    "edgeCount",
+                    "createdAt",
+                    "mappedBytes",
+                    "hotBytes",
+                    "acceleratedProfiles",
+                    "acceleratorBytes"
+                ],
                 "properties": {
                     "dataset": { "type": "string" },
                     "nodeCount": { "type": "integer" },
@@ -599,7 +608,7 @@ fn schemas() -> Value {
             "required": ["seeds"],
             "properties": {
                 "seeds": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 64 },
-                "minSeeds": { "type": "integer", "minimum": 2 },
+                "minSeeds": { "type": "integer", "minimum": 2, "maximum": 64 },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 10000 },
                 "profile": { "type": "string" },
                 "maxHops": { "type": "integer", "minimum": 1, "maximum": 16 },
@@ -970,6 +979,7 @@ fn paths() -> Value {
         json!({
             "get": {
                 "summary": "Readiness probe with loaded snapshot metadata",
+                "security": [{}, { "bearerAuth": [] }],
                 "responses": {
                     "200": { "description": "Ready", "content": json_content("#/components/schemas/ReadyResponse") },
                     "503": { "description": "Shutting down", "content": err_content }
@@ -1446,6 +1456,7 @@ fn paths() -> Value {
                 "responses": {
                     "200": { "description": "JSON-RPC 2.0 response", "content": { "application/json": { "schema": { "type": "object" } } } },
                     "202": { "description": "JSON-RPC 2.0 notification accepted" },
+                    "400": { "description": "Malformed HTTP request body", "content": err_content },
                     "401": { "description": "Unauthorized", "content": err_content },
                     "403": { "description": "Origin forbidden", "content": err_content },
                     "413": { "description": "Payload too large (exceeds 1 MiB MCP limit)", "content": err_content },

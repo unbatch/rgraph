@@ -179,13 +179,17 @@ enum LineRead {
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<LineRead> {
     let mut buf = Vec::new();
-    let cap = (max_bytes as u64).saturating_add(1);
+    // Allow up to `max_bytes` payload + `\r\n` (2 bytes on Windows CRLF) before flagging overflow.
+    let cap = (max_bytes as u64).saturating_add(2);
     let n = reader.take(cap).read_until(b'\n', &mut buf)?;
     if n == 0 {
         return Ok(LineRead::Eof);
     }
     let ended_with_nl = buf.ends_with(b"\n");
-    let line_len = if ended_with_nl { buf.len().saturating_sub(1) } else { buf.len() };
+    let mut line_len = if ended_with_nl { buf.len().saturating_sub(1) } else { buf.len() };
+    if ended_with_nl && line_len > 0 && buf[line_len - 1] == b'\r' {
+        line_len -= 1;
+    }
     if line_len > max_bytes || (!ended_with_nl && buf.len() > max_bytes) {
         // Drain the rest of the oversized line without buffering it in memory.
         if !ended_with_nl {

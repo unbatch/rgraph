@@ -9,7 +9,7 @@
     --bg: #0d1117;
     --bg-panel: #161b22;
     --bg-elev: #1f2630;
-    --border: #30363d;
+    --border: #3b434b;
     --text: #e6edf3;
     --muted: #9aa4b0;
     --accent: #388bfd;
@@ -42,7 +42,7 @@
     --accent-text: #0550ae;
     --accent-hover: #0550ae;
     --ok: #1a7f37;
-    --warn: #9a6700;
+    --warn: #7c4d00;
     --err: #cf222e;
     --canvas-bg: #fafbfc;
     --grid: rgba(31, 35, 40, 0.06);
@@ -271,6 +271,13 @@
     aside.right { grid-column: 1 / -1; border-left: none; border-top: 1px solid var(--border); }
     .kbd-hint { display: none; }
   }
+  @media (max-width: 720px) {
+    html, body { height: auto; overflow: auto; }
+    .app { grid-template-columns: 1fr; grid-template-rows: auto auto 55vh auto; height: auto; width: 100%; }
+    header { flex-wrap: wrap; padding: 8px 12px; }
+    aside.left { border-right: none; border-bottom: 1px solid var(--border); }
+    .stage { min-height: 360px; }
+  }
 </style>
 </head>
 <body>
@@ -278,7 +285,7 @@
   <header>
     <div class="brand">
       <span class="brand-badge">rgraph</span>
-      <span>Graph Explorer</span>
+      <h1 style="margin:0; font-size:14px; font-weight:600;">Graph Explorer</h1>
     </div>
     <div class="snap-meta" id="snapMeta" aria-live="polite">
       <span><span class="dot" aria-hidden="true"></span>Connecting...</span>
@@ -380,18 +387,18 @@
           </div>
           <div class="field" style="margin-bottom:2px;">
             <label for="fHopTemplate">Hop Template</label>
-            <input id="fHopTemplate" type="text" placeholder="e.g. OWNS->Account; WIRE->Account">
+            <input id="fHopTemplate" type="text" placeholder="e.g. OWNS:Account,WIRE:Account">
           </div>
         </div>
       </details>
 
       <div class="field" id="edgeTypesChipsWrap" style="display:none;">
-        <div class="section-title" style="margin-bottom:4px;"><span>Edge Types</span><button type="button" class="btn btn-sm" id="resetEtBtn" style="padding:1px 6px; min-height:20px; font-size:10px;">All</button></div>
+        <div class="section-title" style="margin-bottom:4px;"><span>Edge Types</span><button type="button" class="btn btn-sm" id="resetEtBtn" style="padding:2px 8px; min-height:24px; font-size:10.5px;">All</button></div>
         <div class="chips" id="edgeTypeChips" role="group" aria-label="Edge type filters"></div>
       </div>
 
       <div class="field" id="labelsChipsWrap" style="display:none;">
-        <div class="section-title" style="margin-bottom:4px;"><span>Allowed Labels</span><button type="button" class="btn btn-sm" id="resetLblBtn" style="padding:1px 6px; min-height:20px; font-size:10px;">All</button></div>
+        <div class="section-title" style="margin-bottom:4px;"><span>Allowed Labels</span><button type="button" class="btn btn-sm" id="resetLblBtn" style="padding:2px 8px; min-height:24px; font-size:10.5px;">All</button></div>
         <div class="chips" id="labelFilterChips" role="group" aria-label="Allowed node label filters"></div>
       </div>
 
@@ -415,7 +422,7 @@
   </aside>
 
   <main class="stage" aria-label="Graph Canvas">
-    <canvas id="canvas" aria-label="Interactive graph visualization"></canvas>
+    <canvas id="canvas" tabindex="0" aria-label="Interactive graph visualization"></canvas>
     <div class="legend" id="legend" aria-hidden="true"></div>
     <div class="tooltip" id="tooltip" aria-hidden="true"></div>
     <div class="canvas-toolbar" role="toolbar" aria-label="Canvas controls">
@@ -437,7 +444,7 @@
     <div id="paneResults" class="list" role="tabpanel" aria-labelledby="rtab-results">
       <div class="card" style="color:var(--muted);">Run any query or use Entity Search to visualize nodes, paths, bridges, cycles, PPR scores, or connected components. Double-click a node to expand +1 hop, or click an edge to inspect attributes.</div>
     </div>
-    <div id="paneInspector" role="tabpanel" aria-labelledby="rtab-inspector" style="display:none;">
+    <div id="paneInspector" role="tabpanel" aria-labelledby="rtab-inspector" tabindex="-1" style="display:none;">
       <div class="card" style="color:var(--muted);">Click any node or edge on the canvas to inspect metadata and attributes.</div>
     </div>
     <div id="paneRaw" role="tabpanel" aria-labelledby="rtab-raw" style="display:none;">
@@ -556,9 +563,9 @@
   function showBanner(msg, isInfo = false) {
     const el = $('banner');
     if (!msg) { el.className = 'banner'; el.textContent = ''; return; }
+    el.setAttribute('role', isInfo ? 'status' : 'alert');
     el.className = isInfo ? 'banner show info' : 'banner show';
     el.textContent = msg;
-    if (isInfo) $('statusLive').textContent = msg;
   }
 
   function announce(msg) {
@@ -958,7 +965,7 @@
   };
 
   function captureEndpointInputs() {
-    const s = $('fSrc');
+    const s = $('fSrc') || $('fNode') || $('fSeed');
     const d = $('fDst');
     if (s && s.value.trim()) state.lastSrc = s.value.trim();
     if (d && d.value.trim()) state.lastDst = d.value.trim();
@@ -1053,14 +1060,21 @@
     addIf('eps', 'fEps');
     addIf('top', 'fTop');
     if ($('profileSel').value) p.set('profile', $('profileSel').value);
-    if ($('dirSel').value) p.set('dir', $('dirSel').value);
-    addIf('minTs', 'fMinTs');
-    addIf('maxTs', 'fMaxTs');
-    addIf('minAmt', 'fMinAmt');
-    addIf('maxAmt', 'fMaxAmt');
-    if ($('fMonotonic').checked) p.set('mono', '1');
-    addIf('maxGap', 'fMaxGap');
-    addIf('hopTpl', 'fHopTemplate');
+    const isComp = state.mode === 'components';
+    const hasTemporal = state.mode === 'pair' || state.mode === 'yens';
+    if (!isComp) {
+      if ($('dirSel').value) p.set('dir', $('dirSel').value);
+      addIf('minTs', 'fMinTs');
+      addIf('maxTs', 'fMaxTs');
+      addIf('minAmt', 'fMinAmt');
+      addIf('maxAmt', 'fMaxAmt');
+      if (!$('attrsChk').checked) p.set('attrs', '0');
+    }
+    if (hasTemporal) {
+      if ($('fMonotonic').checked) p.set('mono', '1');
+      addIf('maxGap', 'fMaxGap');
+      addIf('hopTpl', 'fHopTemplate');
+    }
     const totalEt = state.schema?.edgeTypes?.length || 0;
     if (totalEt && state.activeEdgeTypes.size < totalEt) {
       p.set('et', Array.from(state.activeEdgeTypes).join(','));
@@ -1103,6 +1117,12 @@
     $('fMonotonic').checked = p.get('mono') === '1' || p.get('mono') === 'true';
     $('fMaxGap').value = p.get('maxGap') || '';
     $('fHopTemplate').value = p.get('hopTpl') || '';
+    if (p.has('attrs')) $('attrsChk').checked = p.get('attrs') !== '0' && p.get('attrs') !== 'false';
+    const hasAdv = Boolean(
+      $('fMinTs').value || $('fMaxTs').value || $('fMinAmt').value || $('fMaxAmt').value ||
+      $('fMonotonic').checked || $('fMaxGap').value || $('fHopTemplate').value
+    );
+    if (hasAdv) $('advFilters').open = true;
     refreshProfilePlaceholders();
     if (state.schema?.edgeTypes?.length) {
       const wanted = p.has('et') ? new Set(p.get('et').split(',').filter(Boolean)) : null;
@@ -1279,15 +1299,23 @@
       if (!Array.isArray(parsed)) throw new Error('hopTemplate JSON must be an array');
       return parsed;
     }
+    // Support both canonical `TYPEA|TYPEB:LabelA|LabelB,Stage2` syntax (matching CLI/core
+    // `HopTemplate::parse`) and legacy `OWNS->Account; WIRE->Account` separator syntax.
+    const legacy = s.includes(';') || s.includes('->');
+    const stageSep = legacy ? ';' : ',';
+    const partSep = legacy ? '->' : ':';
+    const itemSep = legacy ? /[|,]/ : /\|/;
     const stages = [];
-    for (const part of s.split(';').map(x => x.trim()).filter(Boolean)) {
-      const [etPart, lblPart] = part.split('->').map(x => x.trim());
+    for (const part of s.split(stageSep).map(x => x.trim()).filter(Boolean)) {
+      const idx = part.indexOf(partSep);
+      const etPart = (idx >= 0 ? part.slice(0, idx) : part).trim();
+      const lblPart = idx >= 0 ? part.slice(idx + partSep.length).trim() : '';
       const stage = {};
       if (etPart && etPart !== '*') {
-        stage.edgeTypes = etPart.split(',').map(x => x.trim()).filter(Boolean);
+        stage.edgeTypes = etPart.split(itemSep).map(x => x.trim()).filter(Boolean);
       }
       if (lblPart && lblPart !== '*') {
-        stage.targetLabels = lblPart.split(',').map(x => x.trim()).filter(Boolean);
+        stage.targetLabels = lblPart.split(itemSep).map(x => x.trim()).filter(Boolean);
       }
       stages.push(stage);
     }
@@ -1677,7 +1705,8 @@
       updateStats(`${elapsed.toFixed(2)} ms`);
       writeHashFromForm();
       startLayout(140);
-      setTimeout(fitView, state.nodes.size > FORCE_LIMIT || prefersReducedMotion() ? 20 : 160);
+      if (state.fitTimer) clearTimeout(state.fitTimer);
+      state.fitTimer = setTimeout(() => { state.fitTimer = null; fitView(); }, state.nodes.size > FORCE_LIMIT || prefersReducedMotion() ? 20 : 160);
     } catch (e) {
       if (!isAbortError(e)) showBanner(e.message);
     } finally {
@@ -1720,7 +1749,9 @@
     state.selectedId = id;
     state.selectedEdgeKey = null;
     draw();
+    const fromResults = $('paneResults').contains(document.activeElement);
     switchRightPane('inspector');
+    if (fromResults) $('paneInspector').focus({ preventScroll: true });
     const signal = nextSignal('node');
     let n = state.nodes.get(id);
     try {
@@ -1768,7 +1799,9 @@
     state.selectedEdgeKey = edge.key;
     state.selectedId = null;
     draw();
+    const fromResults = $('paneResults').contains(document.activeElement);
     switchRightPane('inspector');
+    if (fromResults) $('paneInspector').focus({ preventScroll: true });
     const a = state.nodes.get(edge.from);
     const b = state.nodes.get(edge.to);
     const dirLabel = edge.synthetic ? 'computed leg' : (isEdgeDirected(edge.type) ? 'directed' : 'undirected');
@@ -2210,6 +2243,7 @@
 
   // Pointer interactions with 4px drag threshold + double-click expand
   canvas.addEventListener('mousedown', e => {
+    if (state.fitTimer) { clearTimeout(state.fitTimer); state.fitTimer = null; }
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
     state.downPos = { x: e.clientX, y: e.clientY };
@@ -2269,6 +2303,7 @@
 
   // Cursor-anchored wheel zoom
   canvas.addEventListener('wheel', e => {
+    if (state.fitTimer) { clearTimeout(state.fitTimer); state.fitTimer = null; }
     e.preventDefault();
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
@@ -2343,6 +2378,7 @@
       state.starters = [];
       renderStarterChips();
       updateStats('Empty graph');
+      writeHashFromForm();
       showBanner('Snapshot contains 0 nodes.', true);
       return;
     }

@@ -781,6 +781,12 @@ impl GraphSlot {
             *delta_guard = (Arc::new(fresh), next_base);
         }
         self.components_cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        // Clear cached sync digests so a manual `/admin/reload` cannot leave stale SHA-256 values
+        // that cause subsequent `/admin/sync` calls to falsely skip. (Sync swaps immediately call
+        // `record_sync_success` afterward to record the new digests.)
+        let mut sync_st = self.sync_status.write().unwrap_or_else(PoisonError::into_inner);
+        sync_st.current_sha256 = None;
+        sync_st.current_artifact_sha256 = None;
     }
 
     /// Atomically apply a transactional delta mutation against this dataset's current snapshot.
@@ -939,13 +945,15 @@ impl State {
             config.max_results_bytes,
         );
         plan.check(memory_limit)?;
-        for (_, snap) in &opened {
-            snap.warm();
-        }
         for (gc, _) in &opened {
             sync::sweep_stale_temps(&gc.snapshot_dir);
         }
-        Self::from_snapshots(config, opened, memory_limit)
+        let state = Self::from_snapshots(config, opened, memory_limit)?;
+        // Warm snapshots only after full MemoryPlan (including accelerators) succeeds.
+        for slot in state.graphs().values() {
+            slot.loaded().snapshot.warm();
+        }
+        Ok(state)
     }
 
     /// Build service state around a single already-loaded in-memory [`Snapshot`] (ideal for tests).
@@ -1229,6 +1237,7 @@ pub async fn serve(state: Arc<State>, listener: TcpListener) -> io::Result<()> {
     for h in sync_handles {
         h.abort();
     }
+    state.jobs.shutdown_persist();
     res
 }
 

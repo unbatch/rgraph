@@ -341,6 +341,9 @@ impl Config {
             cfg.job_ttl = Duration::from_secs(secs.max(10));
         }
         if let Some(mb) = raw.memory_limit_mb {
+            if mb == 0 {
+                return Err("memory_limit_mb must be >= 1".to_string());
+            }
             cfg.memory_limit = Some(mb.saturating_mul(1 << 20));
         }
         if let Some(ms) = raw.queue_timeout_ms {
@@ -358,6 +361,9 @@ impl Config {
         if let Some(origin) = raw.cors_allow_origin {
             let trimmed = origin.trim().to_string();
             if !trimmed.is_empty() {
+                if axum::http::HeaderValue::from_str(&trimmed).is_err() {
+                    return Err("cors_allow_origin contains invalid HTTP header characters".to_string());
+                }
                 cfg.cors_allow_origin = Some(trimmed);
             }
         }

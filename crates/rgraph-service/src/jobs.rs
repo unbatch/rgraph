@@ -150,7 +150,8 @@ pub struct Jobs {
     max_job_result_bytes: u64,
     max_results_bytes: u64,
     ttl: Duration,
-    persist_tx: Option<mpsc::Sender<PersistOp>>,
+    persist_tx: Mutex<Option<mpsc::Sender<PersistOp>>>,
+    persist_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for Jobs {
@@ -158,7 +159,7 @@ impl std::fmt::Debug for Jobs {
         f.debug_struct("Jobs")
             .field("max_running", &self.max_running)
             .field("max_queued", &self.max_queued)
-            .field("persistent", &self.persist_tx.is_some())
+            .field("persistent", &self.persist_tx.lock().unwrap_or_else(PoisonError::into_inner).is_some())
             .finish_non_exhaustive()
     }
 }
@@ -240,24 +241,30 @@ impl Jobs {
             }
         }
 
-        let persist_tx = jobs_dir.map(|dir| {
-            let (tx, rx) = mpsc::channel::<PersistOp>();
-            let _ = std::thread::Builder::new().name("rgraphd-jobs-io".into()).spawn(move || {
-                while let Ok(op) = rx.recv() {
-                    match op {
-                        PersistOp::Write(rec) => write_record_sync(&dir, &rec),
-                        PersistOp::Remove(ids) => {
-                            for id in ids {
-                                if is_safe_job_id(&id) {
-                                    let _ = fs::remove_file(dir.join(format!("{id}.json")));
+        let (persist_tx, persist_handle) = match jobs_dir {
+            Some(dir) => {
+                let (tx, rx) = mpsc::channel::<PersistOp>();
+                let handle = std::thread::Builder::new().name("rgraphd-jobs-io".into()).spawn(move || {
+                    while let Ok(op) = rx.recv() {
+                        match op {
+                            PersistOp::Write(rec) => write_record_sync(&dir, &rec),
+                            PersistOp::Remove(ids) => {
+                                for id in ids {
+                                    if is_safe_job_id(&id) {
+                                        let _ = fs::remove_file(dir.join(format!("{id}.json")));
+                                    }
                                 }
                             }
                         }
                     }
+                });
+                match handle {
+                    Ok(h) => (Some(tx), Some(h)),
+                    Err(_) => (None, None),
                 }
-            });
-            tx
-        });
+            }
+            None => (None, None),
+        };
 
         Ok(Self {
             inner: Mutex::new(JobsInner { entries, queue: VecDeque::new(), running: 0, stored_bytes }),
@@ -267,7 +274,8 @@ impl Jobs {
             max_job_result_bytes,
             max_results_bytes,
             ttl,
-            persist_tx,
+            persist_tx: Mutex::new(persist_tx),
+            persist_handle: Mutex::new(persist_handle),
         })
     }
 
@@ -276,19 +284,35 @@ impl Jobs {
         (g.running, g.queue.len(), g.entries.len(), g.stored_bytes)
     }
 
-    /// Cancel all running/queued jobs during graceful shutdown.
+    /// Cancel all running/queued jobs during graceful shutdown and persist cancelled queued jobs.
     pub fn cancel_all(&self) {
-        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = now_unix();
-        for entry in g.entries.values_mut() {
-            entry.cancel.store(true, Ordering::Relaxed);
-            if entry.record.status == JobStatus::Queued {
-                entry.record.status = JobStatus::Cancelled;
-                entry.record.finished_at = Some(now);
-                entry.finished_instant = Some(Instant::now());
+        let to_persist: Vec<JobRecord> = {
+            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = now_unix();
+            let mut cancelled_queued = Vec::new();
+            for entry in g.entries.values_mut() {
+                entry.cancel.store(true, Ordering::Relaxed);
+                if entry.record.status == JobStatus::Queued {
+                    entry.record.status = JobStatus::Cancelled;
+                    entry.record.finished_at = Some(now);
+                    entry.finished_instant = Some(Instant::now());
+                    cancelled_queued.push(entry.record.clone());
+                }
             }
+            g.queue.clear();
+            cancelled_queued
+        };
+        for rec in to_persist {
+            self.spawn_persist(rec);
         }
-        g.queue.clear();
+    }
+
+    /// Close the persistence channel and wait for all queued disk writes to flush on shutdown.
+    pub fn shutdown_persist(&self) {
+        let _ = self.persist_tx.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(h) = self.persist_handle.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = h.join();
+        }
     }
 
     /// Evict expired finished jobs from memory and return their IDs so disk cleanup happens
@@ -338,7 +362,7 @@ impl Jobs {
     }
 
     fn spawn_persist(&self, record: JobRecord) {
-        if let Some(ref tx) = self.persist_tx {
+        if let Some(ref tx) = *self.persist_tx.lock().unwrap_or_else(PoisonError::into_inner) {
             let _ = tx.send(PersistOp::Write(record));
         }
     }
@@ -347,7 +371,7 @@ impl Jobs {
         if ids.is_empty() {
             return;
         }
-        if let Some(ref tx) = self.persist_tx {
+        if let Some(ref tx) = *self.persist_tx.lock().unwrap_or_else(PoisonError::into_inner) {
             let _ = tx.send(PersistOp::Remove(ids));
         }
     }

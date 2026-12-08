@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::body::Bytes;
 use flate2::read::GzDecoder;
 use reqwest::Url;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -263,15 +264,23 @@ fn has_forbidden_percent_encoding(input: &str) -> bool {
     false
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
 fn parse_file_url(url: &str) -> Result<PathBuf, String> {
-    let rest = url.strip_prefix("file://").ok_or_else(|| "invalid file URL".to_string())?;
+    let rest = strip_prefix_ignore_ascii_case(url, "file://").ok_or_else(|| "invalid file URL".to_string())?;
     let without_qf = rest.split(['?', '#']).next().unwrap_or(rest);
     if has_forbidden_percent_encoding(without_qf) {
         return Err("file:// URL contains forbidden percent-encoded path character".to_string());
     }
     // Only allow empty authority (`file:///...`) or `localhost` (`file://localhost/...`).
     // Reject any remote authority (`file://server/share`) and UNC forms (`file:////...`, `file://\\...`).
-    let path_part = if let Some(after_local) = without_qf.strip_prefix("localhost/") {
+    let path_part = if let Some(after_local) = strip_prefix_ignore_ascii_case(without_qf, "localhost/") {
         format!("/{after_local}")
     } else if without_qf.starts_with('/') {
         without_qf.to_string()
@@ -339,11 +348,12 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn is_http_scheme(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+    strip_prefix_ignore_ascii_case(url, "http://").is_some()
+        || strip_prefix_ignore_ascii_case(url, "https://").is_some()
 }
 
 fn is_file_scheme(url: &str) -> bool {
-    url.starts_with("file://")
+    strip_prefix_ignore_ascii_case(url, "file://").is_some()
 }
 
 fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
@@ -366,13 +376,52 @@ fn is_forbidden_v6(v6: Ipv6Addr) -> bool {
     if let Some(compat) = v6.to_ipv4() {
         return is_forbidden_v4(compat);
     }
-    let seg0 = v6.segments()[0];
+    let segs = v6.segments();
+    let first = segs[0];
+    // NAT64 well-known prefix (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && (segs[2] == 0x0001 || segs[2..6] == [0; 4]);
+    // IPv4-translated (::ffff:0:0:0/96)
+    let is_v4_translated = segs[0..4] == [0; 4] && segs[4] == 0xffff && segs[5] == 0;
+    // Discard-only prefix (100::/64, RFC 6666)
+    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
     v6.is_loopback()
         || v6.is_unspecified()
         || v6.is_multicast()
-        || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
-        || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        || (seg0 & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+        || is_nat64
+        || is_v4_translated
+        || is_discard
+        || (first & 0xfe00) == 0xfc00 // fc00::/7 unique local
+        || (first & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (first & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+}
+
+/// Custom `reqwest` DNS resolver that enforces [`is_forbidden_sync_ip`] on the exact resolved
+/// socket addresses used for connecting, eliminating DNS-rebinding TOCTOU windows.
+struct SsrfSafeDnsResolver;
+
+impl Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if addrs.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> =
+                    Box::new(io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS resolution returned no addresses"));
+                return Err(err);
+            }
+            for sa in &addrs {
+                if is_forbidden_sync_ip(sa.ip()) {
+                    let err: Box<dyn std::error::Error + Send + Sync> = Box::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "sync URL resolved to forbidden private/loopback/link-local address",
+                    ));
+                    return Err(err);
+                }
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
 }
 
 pub(crate) fn is_forbidden_sync_ip(ip: IpAddr) -> bool {
@@ -579,13 +628,15 @@ pub(crate) fn build_http_client(allow_private_sync_urls: bool) -> Result<reqwest
     let _ = rustls::crypto::ring::default_provider().install_default();
     let policy =
         if allow_private_sync_urls { reqwest::redirect::Policy::limited(5) } else { reqwest::redirect::Policy::none() };
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .user_agent(format!("rgraphd/{}", rgraph_core::VERSION))
         .redirect(policy)
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(600))
-        .build()
-        .map_err(|e| format!("failed to build HTTP client: {e}"))
+        .timeout(Duration::from_secs(600));
+    if !allow_private_sync_urls {
+        builder = builder.dns_resolver(Arc::new(SsrfSafeDnsResolver));
+    }
+    builder.build().map_err(|e| format!("failed to build HTTP client: {}", e.without_url()))
 }
 
 /// Best-effort cleanup of stale `.sync-*.part` / `.sync-*.tmp` files left in `snap_dir` after a
@@ -650,7 +701,8 @@ async fn fetch_manifest_bytes(
 
     validate_http_url_ssrf(url, allow_private_sync_urls).await?;
 
-    let mut resp = client.get(url).send().await.map_err(|e| format!("HTTP GET '{safe_url}' failed: {e}"))?;
+    let mut resp =
+        client.get(url).send().await.map_err(|e| format!("HTTP GET '{safe_url}' failed: {}", e.without_url()))?;
     let status = resp.status();
     if status.is_redirection() {
         return Err(format!("HTTP redirect ({status}) rejected for '{safe_url}'"));
@@ -664,8 +716,10 @@ async fn fetch_manifest_bytes(
         return Err(format!("manifest.json from '{safe_url}' exceeds 4 MiB limit"));
     }
     let mut buf = Vec::new();
-    while let Some(chunk) =
-        resp.chunk().await.map_err(|e| format!("failed to read manifest body from '{safe_url}': {e}"))?
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed to read manifest body from '{safe_url}': {}", e.without_url()))?
     {
         if buf.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
             return Err(format!("manifest.json from '{safe_url}' exceeds 4 MiB limit"));
@@ -753,7 +807,8 @@ async fn download_to_file_with_sha256(
 
     validate_http_url_ssrf(url, allow_private_sync_urls).await?;
 
-    let mut resp = client.get(url).send().await.map_err(|e| format!("HTTP GET '{safe_url}' failed: {e}"))?;
+    let mut resp =
+        client.get(url).send().await.map_err(|e| format!("HTTP GET '{safe_url}' failed: {}", e.without_url()))?;
     let status = resp.status();
     if status.is_redirection() {
         return Err(format!("HTTP redirect ({status}) rejected for '{safe_url}'"));
@@ -792,8 +847,11 @@ async fn download_to_file_with_sha256(
 
     let mut stream_err: Option<String> = None;
     let mut received = 0u64;
-    while let Some(chunk_res) =
-        resp.chunk().await.map_err(|e| format!("stream error downloading '{safe_url}': {e}")).transpose()
+    while let Some(chunk_res) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("stream error downloading '{safe_url}': {}", e.without_url()))
+        .transpose()
     {
         match chunk_res {
             Ok(chunk) => {

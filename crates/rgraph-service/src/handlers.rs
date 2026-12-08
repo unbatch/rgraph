@@ -133,9 +133,15 @@ async fn cors_middleware(req: Request<Body>, next: Next, origin: &str) -> Respon
     let h = resp.headers_mut();
     if let Ok(val) = HeaderValue::from_str(origin) {
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        if origin != "*" {
+            h.append(header::VARY, HeaderValue::from_static("Origin"));
+        }
     }
     h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, DELETE, OPTIONS"));
-    h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Authorization, Content-Type"));
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version"),
+    );
     h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
     resp
 }
@@ -303,11 +309,12 @@ fn authorize(
     headers: &HeaderMap,
     endpoint: Endpoint,
 ) -> Result<(String, bool, Option<Vec<String>>), Response> {
+    let has_auth = headers.contains_key(header::AUTHORIZATION);
     let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
     if let Some(client) = state.config.client(auth_header) {
         return Ok((client.name.clone(), client.admin, client.allowed_graphs.clone()));
     }
-    if auth_header.is_none() && state.config.allow_anonymous {
+    if !has_auth && state.config.allow_anonymous {
         return Ok(("anonymous".to_string(), false, None));
     }
 
@@ -321,6 +328,7 @@ fn authorize(
     state.config.audit.write(&audit.to_string());
     Err((
         StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
         Json(ErrorResponse {
             error: "unauthorized".to_string(),
             detail: "valid Authorization: Bearer <token> header required".to_string(),
@@ -336,12 +344,12 @@ pub(super) fn resolve_graph_slot(
 ) -> Result<Arc<GraphSlot>, Failure> {
     let name = dataset.unwrap_or(&state.default_graph);
     if !audit.can_access_graph(name) {
-        return Err(Failure::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            Reject::Forbidden,
-            format!("client '{}' is not permitted to access dataset '{name}'", audit.client_name()),
-        ));
+        let detail = if dataset.is_some() {
+            format!("client '{}' is not permitted to access dataset '{name}'", audit.client_name())
+        } else {
+            format!("client '{}' is not permitted to access the default dataset", audit.client_name())
+        };
+        return Err(Failure::new(StatusCode::FORBIDDEN, "forbidden", Reject::Forbidden, detail));
     }
     state
         .graph(name)
@@ -544,19 +552,32 @@ async fn readyz(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> 
         )
             .into_response();
     }
+    let has_auth = headers.contains_key(header::AUTHORIZATION);
     let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    let include_snapshot =
-        state.config.client(auth_header).is_some() || (auth_header.is_none() && state.config.allow_anonymous);
+    let include_snapshot = if let Some(client) = state.config.client(auth_header) {
+        client.allowed_graphs.as_deref().is_none_or(|list| list.iter().any(|g| g == &state.default_graph))
+    } else {
+        !has_auth && state.config.allow_anonymous
+    };
     let snapshot = include_snapshot.then(|| SnapshotOut::from_loaded(&state.loaded()));
     Json(ReadyResponse { ready: true, version: rgraph_core::VERSION, snapshot }).into_response()
 }
 
 async fn metrics_handler(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> Response {
+    let has_auth = headers.contains_key(header::AUTHORIZATION);
     let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    let allowed = state.config.client(auth_header).is_some() || (auth_header.is_none() && state.config.allow_anonymous);
+    let allowed = state.config.client(auth_header).is_some() || (!has_auth && state.config.allow_anonymous);
     if !allowed {
+        let audit = json!({
+            "kind": "auth",
+            "endpoint": "metrics",
+            "status": 401,
+            "reason": "unauthorized",
+        });
+        state.config.audit.write(&audit.to_string());
         return (
             StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
             Json(ErrorResponse {
                 error: "unauthorized".to_string(),
                 detail: "valid Authorization: Bearer <token> header required".to_string(),
@@ -605,17 +626,24 @@ async fn openapi_handler() -> impl IntoResponse {
 }
 
 fn is_mcp_origin_allowed(state: &State, headers: &HeaderMap) -> bool {
-    let Some(origin) = headers.get(header::ORIGIN) else {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = origins.next() else {
         return true;
     };
-    let Ok(origin_str) = origin.to_str() else {
-        return false;
-    };
-    match state.config.cors_allow_origin.as_deref() {
-        Some("*") => true,
-        Some(allowed) => origin_str == allowed,
-        None => false,
+    for origin in std::iter::once(first).chain(origins) {
+        let Ok(origin_str) = origin.to_str() else {
+            return false;
+        };
+        let ok = match state.config.cors_allow_origin.as_deref() {
+            Some("*") => true,
+            Some(allowed) => origin_str == allowed,
+            None => false,
+        };
+        if !ok {
+            return false;
+        }
     }
+    true
 }
 
 fn map_mcp_rpc_error(code: i64) -> (Reject, &'static str) {
@@ -663,26 +691,16 @@ async fn mcp_handler(
             format!("MCP request body exceeds {MAX_MCP_BODY_BYTES} byte limit"),
         )));
     }
-    let client_slot = match state.client_limits.try_acquire(audit.client_name()) {
-        Ok(s) => s,
-        Err(refusal) => {
-            let msg = match refusal {
-                SlotRefusal::ClientLimit => "client concurrency limit reached",
-                SlotRefusal::BatchLimit => "shared batch concurrency limit reached",
-            };
-            audit.set("mcpError", json!(-32029));
-            let payload = mcp::rpc_busy_for_raw(&body, msg);
-            return audit.finish_with_outcome(Json(payload).into_response(), Some((Reject::ClientLimit, "mcp_busy")));
-        }
-    };
+    // Do not acquire ClientSlot before JSON-RPC parsing so notifications return 202 Accepted and
+    // lightweight control methods (`initialize`, `ping`, `tools/list`, `graph_schema`) remain
+    // responsive; search tool handlers inside `mcp.rs` acquire `ClientSlot` when `slot_held == false`.
     let ctx = McpContext {
         client_name: audit.client_name().to_string(),
         allowed_graphs: audit.allowed_graphs().map(<[String]>::to_vec),
         limits: McpLimits::default(),
-        slot_held: true,
+        slot_held: false,
     };
     let (maybe_payload, meta) = mcp::handle_jsonrpc_bytes_with_meta(&state, &ctx, &body).await;
-    drop(client_slot);
     if let Some(m) = meta.method {
         audit.set("mcpMethod", Value::String(m));
     }
@@ -1481,7 +1499,7 @@ async fn yens_impl(
         if k == 0 || k > MAX_YENS_K {
             return Err(Failure::bad_request(format!("k must be in 1..={MAX_YENS_K}, got {k}")));
         }
-        let max_candidates = req.max_candidates.unwrap_or((k * 10).max(30));
+        let max_candidates = req.max_candidates.unwrap_or((k * 10).clamp(30, MAX_YENS_CANDIDATES));
         if max_candidates == 0 || max_candidates > MAX_YENS_CANDIDATES {
             return Err(Failure::bad_request(format!(
                 "maxCandidates must be in 1..={MAX_YENS_CANDIDATES}, got {max_candidates}"
@@ -2612,6 +2630,7 @@ async fn reload_graph(
     reload_impl(state, headers, Some(dataset), body).await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn reload_impl(
     state: Arc<State>,
     headers: HeaderMap,
@@ -2623,6 +2642,9 @@ async fn reload_impl(
         Err(resp) => return resp,
     };
     let res = async {
+        if state.is_shutting_down() {
+            return Err(Failure::shutting_down());
+        }
         if !audit.is_admin() {
             return Err(Failure::new(
                 StatusCode::FORBIDDEN,
@@ -2812,6 +2834,9 @@ async fn delta_apply_impl(
         Err(resp) => return resp,
     };
     let res = async {
+        if state.is_shutting_down() {
+            return Err(Failure::shutting_down());
+        }
         require_admin_delta(&audit)?;
         let graph_slot = resolve_graph_slot(&state, &audit, dataset.as_deref())?;
         audit.set("dataset", Value::String(graph_slot.name.clone()));
@@ -2971,6 +2996,9 @@ async fn sync_trigger_impl(
         Err(resp) => return resp,
     };
     let res = async {
+        if state.is_shutting_down() {
+            return Err(Failure::shutting_down());
+        }
         require_admin_sync(&audit)?;
         let graph_slot = resolve_graph_slot(&state, &audit, dataset.as_deref())?;
         audit.set("dataset", Value::String(graph_slot.name.clone()));

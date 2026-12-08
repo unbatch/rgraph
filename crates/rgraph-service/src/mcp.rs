@@ -156,17 +156,6 @@ pub(crate) struct McpAuditMeta {
     pub tool_error: bool,
 }
 
-/// Build a JSON-RPC `-32029` busy error response preserving the caller's valid `id` if present.
-#[must_use]
-pub(crate) fn rpc_busy_for_raw(raw: &[u8], message: &str) -> Value {
-    let id = serde_json::from_slice::<Value>(raw)
-        .ok()
-        .and_then(|v| v.as_object().and_then(|o| o.get("id")).cloned())
-        .filter(|id| id.is_number() || id.is_null() || id.as_str().is_some_and(|s| s.len() <= MAX_JSONRPC_ID_LEN))
-        .unwrap_or(Value::Null);
-    rpc_err(&id, ERR_BUSY, message)
-}
-
 /// Process a single raw JSON-RPC 2.0 payload and return both response and audit metadata.
 pub(crate) async fn handle_jsonrpc_bytes_with_meta(
     state: &Arc<State>,
@@ -394,6 +383,7 @@ pub fn tool_definitions(limits: McpLimits) -> Vec<Value> {
                     },
                     "hopTemplate": {
                         "type": "array",
+                        "maxItems": MAX_HOPS_LIMIT,
                         "items": {
                             "type": "object",
                             "additionalProperties": false,
@@ -432,6 +422,7 @@ pub fn tool_definitions(limits: McpLimits) -> Vec<Value> {
                     },
                     "hopTemplate": {
                         "type": "array",
+                        "maxItems": MAX_HOPS_LIMIT,
                         "items": {
                             "type": "object",
                             "additionalProperties": false,
@@ -470,7 +461,7 @@ pub fn tool_definitions(limits: McpLimits) -> Vec<Value> {
                 "properties": merge_props(json!({
                     "seed": { "type": "string", "description": "Seed node reference." },
                     "minHops": { "type": "integer", "minimum": 2, "maximum": MAX_HOPS_LIMIT, "default": 2 },
-                    "maxHops": { "type": "integer", "minimum": 2, "maximum": MAX_HOPS_LIMIT, "default": 5 },
+                    "maxHops": { "type": "integer", "minimum": 2, "maximum": MAX_HOPS_LIMIT, "description": "Maximum cycle length (defaults to min(profile.max_hops, 6))." },
                     "costCap": { "type": "number", "exclusiveMinimum": 0 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": max_paths, "default": 5.min(max_paths) }
                 }))
@@ -660,7 +651,7 @@ fn remaining_budget(deadline: Instant) -> Result<Duration, DispatchErr> {
     }
 }
 
-async fn run_blocking<T, F>(timeout: Duration, f: F) -> Result<T, DispatchErr>
+async fn run_blocking<T, F>(state: &State, timeout: Duration, f: F) -> Result<T, DispatchErr>
 where
     T: Send + 'static,
     F: FnOnce(Arc<AtomicBool>, Instant) -> Result<(T, bool), DispatchErr> + Send + 'static,
@@ -672,6 +663,7 @@ where
     match tokio::time::timeout(timeout, handle).await {
         Ok(Ok(Ok((val, cancelled)))) => {
             if cancelled || cancel.load(Ordering::Relaxed) {
+                state.metrics.record_cancelled();
                 Err(DispatchErr::Tool("query exceeded request_timeout and was cancelled".to_string()))
             } else {
                 Ok(val)
@@ -681,6 +673,7 @@ where
         Ok(Err(e)) => Err(DispatchErr::internal(format!("worker failed: {e}"))),
         Err(_) => {
             cancel.store(true, Ordering::Relaxed);
+            state.metrics.record_cancelled();
             Err(DispatchErr::Tool("query exceeded request_timeout and was cancelled".to_string()))
         }
     }
@@ -782,7 +775,7 @@ async fn tool_find_entities(state: &Arc<State>, ctx: &McpContext, args: Value) -
     let client_slot = acquire_client_slot(state, ctx)?;
     let t0 = Instant::now();
 
-    let payload = run_blocking(state.config.request_timeout, move |cancel, deadline| {
+    let payload = run_blocking(state, state.config.request_timeout, move |cancel, deadline| {
         let _ = &client_slot;
         let token = CancelToken::from_flag(&cancel).with_deadline(deadline);
         let ids = if q.trim().is_empty() {
@@ -890,7 +883,7 @@ async fn tool_shortest_path(state: &Arc<State>, ctx: &McpContext, args: Value) -
 
     let (payload, mermaid) = if let Some(accel) = accel {
         let mut scratch = state.lease_accel_scratch();
-        run_blocking(remaining_budget(overall_deadline)?, move |cancel, deadline| {
+        run_blocking(state, remaining_budget(overall_deadline)?, move |cancel, deadline| {
             let _ = &client_slot;
             let token = CancelToken::from_flag(&cancel).with_deadline(deadline);
             let src = snap
@@ -953,7 +946,7 @@ async fn tool_shortest_path(state: &Arc<State>, ctx: &McpContext, args: Value) -
             max_template_stages: Some(MAX_HOPS_LIMIT as usize),
             ..QuerySpec::default()
         };
-        run_blocking(remaining_budget(overall_deadline)?, move |cancel, deadline| {
+        run_blocking(state, remaining_budget(overall_deadline)?, move |cancel, deadline| {
             let _ = &client_slot;
             let token = CancelToken::from_flag(&cancel).with_deadline(deadline);
             let src = snap
@@ -994,7 +987,7 @@ async fn tool_shortest_path(state: &Arc<State>, ctx: &McpContext, args: Value) -
         let pred1 = pred.clone();
         let dataset_phase1 = ds_name.clone();
         let slot_p1 = client_slot.clone();
-        let p1 = run_blocking(rem1, move |cancel, deadline| {
+        let p1 = run_blocking(state, rem1, move |cancel, deadline| {
             let _ = &slot_p1;
             let token = CancelToken::from_flag(&cancel).with_deadline(deadline);
             let src = snap1
@@ -1105,7 +1098,7 @@ async fn tool_shortest_path(state: &Arc<State>, ctx: &McpContext, args: Value) -
                 let mut dlease = acquire_dense(state, state.config.queue_timeout.min(rem2), node_count).await?;
                 let rem3 = remaining_budget(overall_deadline)?;
                 let slot_p2 = client_slot.clone();
-                run_blocking(rem3, move |cancel, deadline| {
+                run_blocking(state, rem3, move |cancel, deadline| {
                     let _ = &slot_p2;
                     let token = CancelToken::from_flag(&cancel).with_deadline(deadline);
                     let rules = snap.profile_rules(&profile);
@@ -1271,7 +1264,7 @@ async fn tool_k_shortest_paths(state: &Arc<State>, ctx: &McpContext, args: Value
     };
 
     let (payload, mermaid) = if temporal_bounds.is_active() || hop_template.is_some() {
-        run_blocking(remaining_budget(overall_deadline)?, move |cancel, deadline| {
+        run_blocking(state, remaining_budget(overall_deadline)?, move |cancel, deadline| {
             let _ = &client_slot;
             let token = CancelToken::from_flag(&cancel).with_deadline(deadline);
             let src = snap
@@ -1322,7 +1315,7 @@ async fn tool_k_shortest_paths(state: &Arc<State>, ctx: &McpContext, args: Value
         let yens_spec1 = yens_spec.clone();
         let dataset_phase1 = ds_name.clone();
         let slot_p1 = client_slot.clone();
-        let p1 = run_blocking(rem1, move |cancel, deadline| {
+        let p1 = run_blocking(state, rem1, move |cancel, deadline| {
             let _ = &slot_p1;
             let token = CancelToken::from_flag(&cancel).with_deadline(deadline);
             let src = snap1
@@ -1371,7 +1364,7 @@ async fn tool_k_shortest_paths(state: &Arc<State>, ctx: &McpContext, args: Value
                 let mut dlease = acquire_dense(state, state.config.queue_timeout.min(rem2), node_count).await?;
                 let rem3 = remaining_budget(overall_deadline)?;
                 let slot_p2 = client_slot.clone();
-                run_blocking(rem3, move |cancel, deadline| {
+                run_blocking(state, rem3, move |cancel, deadline| {
                     let _ = &slot_p2;
                     let token = CancelToken::from_flag(&cancel).with_deadline(deadline);
                     let engine = QueryEngine::new(&snap).with_delta(&delta);
@@ -1492,7 +1485,7 @@ async fn tool_common_bridges(state: &Arc<State>, ctx: &McpContext, args: Value) 
     let pred1 = pred.clone();
     let dataset_phase1 = ds_name.clone();
     let slot_p1 = client_slot.clone();
-    let p1 = run_blocking(rem1, move |cancel, deadline| {
+    let p1 = run_blocking(state, rem1, move |cancel, deadline| {
         let _ = &slot_p1;
         let token = CancelToken::from_flag(&cancel).with_deadline(deadline);
         let mut seeds = Vec::with_capacity(seed_refs.len());
@@ -1569,7 +1562,7 @@ async fn tool_common_bridges(state: &Arc<State>, ctx: &McpContext, args: Value) 
             let mut dlease = acquire_dense(state, state.config.queue_timeout.min(rem2), node_count).await?;
             let rem3 = remaining_budget(overall_deadline)?;
             let slot_p2 = client_slot.clone();
-            run_blocking(rem3, move |cancel, deadline| {
+            run_blocking(state, rem3, move |cancel, deadline| {
                 let _ = &slot_p2;
                 let token = CancelToken::from_flag(&cancel).with_deadline(deadline);
                 let rules = snap.profile_rules(&profile);
@@ -1727,7 +1720,7 @@ async fn tool_find_cycles(state: &Arc<State>, ctx: &McpContext, args: Value) -> 
         ..QuerySpec::default()
     };
 
-    let (payload, mermaid) = run_blocking(state.config.request_timeout, move |cancel, deadline| {
+    let (payload, mermaid) = run_blocking(state, state.config.request_timeout, move |cancel, deadline| {
         let _ = &client_slot;
         let token = CancelToken::from_flag(&cancel).with_deadline(deadline);
         let seed = snap
@@ -1823,7 +1816,7 @@ async fn tool_expand_neighbourhood(state: &Arc<State>, ctx: &McpContext, args: V
         ..QuerySpec::default()
     };
 
-    let (payload, mermaid) = run_blocking(state.config.request_timeout, move |cancel, deadline| {
+    let (payload, mermaid) = run_blocking(state, state.config.request_timeout, move |cancel, deadline| {
         let _ = &client_slot;
         let token = CancelToken::from_flag(&cancel).with_deadline(deadline);
         let node =
@@ -1946,7 +1939,7 @@ async fn tool_ppr_neighborhood(state: &Arc<State>, ctx: &McpContext, args: Value
         ..QuerySpec::default()
     };
 
-    let payload = run_blocking(state.config.request_timeout, move |cancel, deadline| {
+    let payload = run_blocking(state, state.config.request_timeout, move |cancel, deadline| {
         let _ = &client_slot;
         let token = CancelToken::from_flag(&cancel).with_deadline(deadline);
         let mut seeds = Vec::with_capacity(seed_refs.len());

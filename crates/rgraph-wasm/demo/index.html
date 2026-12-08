@@ -9,11 +9,12 @@
       color-scheme: dark;
       --bg: #0d1117;
       --panel: #161b22;
-      --border: #30363d;
+      --border: #3b434b;
       --text: #e6edf3;
-      --muted: #8b949e;
+      --muted: #9aa4b0;
       --accent: #58a6ff;
       --ok: #3fb950;
+      --err: #ff7b72;
     }
     * { box-sizing: border-box; }
     body {
@@ -22,6 +23,14 @@
       background: var(--bg);
       color: var(--text);
       line-height: 1.5;
+    }
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .sr-only {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
     }
     header {
       padding: 16px 24px;
@@ -60,6 +69,7 @@
       border-radius: 6px;
       padding: 8px 10px;
       font-size: 14px;
+      min-height: 36px;
     }
     input[type="url"], input[type="text"] { flex: 1; min-width: 200px; }
     button {
@@ -81,6 +91,7 @@
     }
     .status { font-size: 13px; color: var(--muted); margin-top: 8px; }
     .status.ok { color: var(--ok); }
+    .status.err { color: var(--err); }
   </style>
 </head>
 <body>
@@ -89,22 +100,25 @@
       <h1>rgraph-wasm</h1>
       <span>Zero-server browser graph engine — fetches .rgraph / .rgraph.gz directly from Cloudflare R2 or local disk</span>
     </div>
-    <span id="metrics">No snapshot loaded</span>
+    <span id="metrics" role="status" aria-live="polite">No snapshot loaded</span>
   </header>
 
   <main>
-    <section class="card">
+    <section class="card" aria-label="Snapshot Loader">
       <div class="row">
-        <input id="r2Url" type="url" placeholder="https://pub-example.r2.dev/snapshots/demo.rgraph.gz" />
-        <button id="loadUrlBtn">Load from URL (R2)</button>
-        <input id="fileInput" type="file" accept=".rgraph,.gz" />
+        <label for="r2Url" class="sr-only">Snapshot URL</label>
+        <input id="r2Url" type="url" placeholder="https://data.unbatch.dev/rgraph/<dataset>/latest/<dataset>.rgraph.gz" />
+        <button id="loadUrlBtn" type="button">Load from URL (R2)</button>
+        <label for="fileInput" class="sr-only">Load local snapshot file</label>
+        <input id="fileInput" type="file" accept=".rgraph,.gz" aria-label="Choose local .rgraph or .rgraph.gz file" />
       </div>
-      <div id="status" class="status">Build the WASM pkg with <code>wasm-pack build crates/rgraph-wasm --release --target web --out-dir demo/pkg</code>.</div>
+      <div id="status" class="status" role="status" aria-live="polite">Build the WASM pkg with <code>wasm-pack build crates/rgraph-wasm --release --target web --out-dir demo/pkg</code>.</div>
     </section>
 
-    <section class="card">
-      <div class="row">
-        <select id="op">
+    <section class="card" aria-label="Graph Query">
+      <form id="queryForm" class="row">
+        <label for="op" class="sr-only">Query operation</label>
+        <select id="op" aria-label="Query operation">
           <option value="search">Search Nodes</option>
           <option value="pair">Shortest Path (Pair)</option>
           <option value="yens">k-Shortest Paths (Yen)</option>
@@ -114,114 +128,154 @@
           <option value="cycles">Cycles</option>
           <option value="ppr">Personalized PageRank (PPR)</option>
           <option value="components">Connected Components</option>
-          <option value="info">Snapshot Info & Schema</option>
+          <option value="info">Snapshot Info &amp; Schema</option>
         </select>
-        <input id="argA" type="text" placeholder="Query / source ref (e.g. Person:p_alice or #0)" />
-        <input id="argB" type="text" placeholder="Target ref / comma-separated seeds (optional)" />
-        <button id="runBtn" disabled>Run Query</button>
-      </div>
-      <pre id="output">{}</pre>
+        <label for="argA" class="sr-only">Primary argument</label>
+        <input id="argA" type="text" placeholder="Search substring (empty = top degree)" />
+        <label for="argB" class="sr-only">Secondary argument</label>
+        <input id="argB" type="text" placeholder="Optional label filter" />
+        <button id="runBtn" type="submit" disabled>Run Query</button>
+      </form>
+      <pre id="output" aria-label="Query JSON output">{}</pre>
     </section>
   </main>
 
   <script type="module">
-    import init, { WasmSnapshot } from "./pkg/rgraph_wasm.js";
-
-    let snapshot = null;
     const statusEl = document.getElementById("status");
     const metricsEl = document.getElementById("metrics");
     const outputEl = document.getElementById("output");
     const runBtn = document.getElementById("runBtn");
+    const loadUrlBtn = document.getElementById("loadUrlBtn");
+    const opSel = document.getElementById("op");
+    const argAInput = document.getElementById("argA");
+    const argBInput = document.getElementById("argB");
 
-    function setStatus(msg, ok = false) {
+    let WasmSnapshot = null;
+    let snapshot = null;
+    let fetchCtrl = null;
+
+    function setStatus(msg, kind = "") {
       statusEl.textContent = msg;
-      statusEl.className = ok ? "status ok" : "status";
+      statusEl.className = kind ? `status ${kind}` : "status";
+      statusEl.setAttribute("role", kind === "err" ? "alert" : "status");
     }
+
+    const OP_PLACEHOLDERS = {
+      search: ["Search substring (empty = top degree)", "Optional label filter"],
+      pair: ["Source ref (e.g. Person:p_alice or #0)", "Target ref (e.g. Account:acc_2002 or #1)"],
+      yens: ["Source ref (e.g. Person:p_alice or #0)", "Target ref (e.g. Account:acc_2002 or #1)"],
+      expand: ["Center node ref (e.g. Person:p_alice or #0)", "(unused)"],
+      reach: ["Source node ref (e.g. Person:p_alice or #0)", "(unused)"],
+      meet: ["Seed refs (comma-separated, e.g. #0,#1)", "Additional seed refs (optional)"],
+      cycles: ["Seed node ref (e.g. Person:p_alice or #0)", "(unused)"],
+      ppr: ["Seed refs (comma-separated, e.g. #0,#1)", "(unused)"],
+      components: ["(unused)", "(unused)"],
+      info: ["(unused)", "(unused)"],
+    };
+
+    function syncPlaceholders() {
+      const [pa, pb] = OP_PLACEHOLDERS[opSel.value] || ["Argument A", "Argument B"];
+      argAInput.placeholder = pa;
+      argBInput.placeholder = pb;
+    }
+    opSel.addEventListener("change", syncPlaceholders);
+    syncPlaceholders();
 
     function isGzipMagic(bytes) {
       return bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
     }
 
-    async function maybeGunzip(responseOrBlob, hintName) {
-      const cleanName = hintName.split("?")[0].split("#")[0].toLowerCase();
-      const contentEnc = responseOrBlob.headers?.get?.("content-encoding")?.toLowerCase() || "";
-      const alreadyDecoded = contentEnc.includes("gzip");
-      const streamGzip = !alreadyDecoded && cleanName.endsWith(".gz");
-
-      if (streamGzip) {
-        if (typeof DecompressionStream === "undefined") {
-          throw new Error("Browser does not support DecompressionStream('gzip')");
-        }
-        const stream = responseOrBlob.body
-          ? responseOrBlob.body.pipeThrough(new DecompressionStream("gzip"))
-          : responseOrBlob.stream().pipeThrough(new DecompressionStream("gzip"));
-        return new Uint8Array(await new Response(stream).arrayBuffer());
-      }
-
+    // Detect gzip strictly from the 2-byte magic header (0x1f 0x8b) so cross-origin R2/S3
+    // objects served with `Content-Encoding: gzip` (auto-decompressed by the browser even when
+    // `Content-Encoding` is hidden by CORS) are never double-gunzipped.
+    async function maybeGunzip(responseOrBlob) {
       const raw = new Uint8Array(await responseOrBlob.arrayBuffer());
-      if (isGzipMagic(raw)) {
-        if (typeof DecompressionStream === "undefined") {
-          throw new Error("Browser does not support DecompressionStream('gzip')");
-        }
-        const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream("gzip"));
-        return new Uint8Array(await new Response(stream).arrayBuffer());
+      if (!isGzipMagic(raw)) {
+        return raw;
       }
-      return raw;
+      if (typeof DecompressionStream === "undefined") {
+        throw new Error("Browser does not support DecompressionStream('gzip')");
+      }
+      const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream("gzip"));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
     }
 
     async function loadBytes(bytes, label) {
+      if (!WasmSnapshot) {
+        throw new Error("WASM module is not initialized");
+      }
       const t0 = performance.now();
+      const next = WasmSnapshot.fromBytes(bytes, true);
       if (snapshot) {
         snapshot.free();
-        snapshot = null;
       }
-      snapshot = WasmSnapshot.fromBytes(bytes, true);
+      snapshot = next;
       const dt = (performance.now() - t0).toFixed(1);
       metricsEl.textContent = `${snapshot.nodeCount().toLocaleString()} nodes · ${Number(snapshot.edgeCount()).toLocaleString()} edges (${(bytes.byteLength / 1048576).toFixed(2)} MiB)`;
-      setStatus(`Loaded & verified ${label} in ${dt} ms (zero backend)`, true);
+      setStatus(`Loaded & verified ${label} in ${dt} ms (zero backend)`, "ok");
       runBtn.disabled = false;
       outputEl.textContent = JSON.stringify(JSON.parse(snapshot.infoJson()), null, 2);
     }
 
-    await init();
+    function resolveNode(spec) {
+      const trimmed = spec.trim();
+      if (!trimmed) throw new Error("Node reference is required");
+      const id = snapshot.resolveRef(trimmed);
+      if (id === undefined || id === null) throw new Error(`Node not found: '${trimmed}'`);
+      return id;
+    }
 
-    document.getElementById("loadUrlBtn").addEventListener("click", async () => {
+    function parseSeeds(...parts) {
+      const refs = parts
+        .flatMap((s) => s.split(","))
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (refs.length === 0) throw new Error("At least one seed node reference is required");
+      return new Uint32Array(refs.map(resolveNode));
+    }
+
+    loadUrlBtn.addEventListener("click", async () => {
       const url = document.getElementById("r2Url").value.trim();
       if (!url) return;
+      if (fetchCtrl) fetchCtrl.abort();
+      fetchCtrl = new AbortController();
+      loadUrlBtn.disabled = true;
       try {
         setStatus(`Fetching ${url} ...`);
-        const resp = await fetch(url);
+        const resp = await fetch(url, { signal: fetchCtrl.signal });
         if (!resp.ok) throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
-        const bytes = await maybeGunzip(resp, url.toLowerCase());
+        const bytes = await maybeGunzip(resp);
         await loadBytes(bytes, url);
       } catch (err) {
-        setStatus(`Error: ${err.message || err}`);
+        if (err?.name !== "AbortError") {
+          setStatus(`Error: ${err?.message || err}`, "err");
+        }
+      } finally {
+        loadUrlBtn.disabled = false;
       }
     });
 
     document.getElementById("fileInput").addEventListener("change", async (ev) => {
-      const file = ev.target.files?.[0];
+      const input = ev.target;
+      const file = input.files?.[0];
       if (!file) return;
       try {
         setStatus(`Reading ${file.name} ...`);
-        const bytes = await maybeGunzip(file, file.name.toLowerCase());
+        const bytes = await maybeGunzip(file);
         await loadBytes(bytes, file.name);
       } catch (err) {
-        setStatus(`Error: ${err.message || err}`);
+        setStatus(`Error: ${err?.message || err}`, "err");
+      } finally {
+        input.value = "";
       }
     });
 
-    function resolveNode(spec) {
-      const id = Number(snapshot.resolveRef(spec.trim()));
-      if (id < 0) throw new Error(`Node not found: '${spec}'`);
-      return id;
-    }
-
-    runBtn.addEventListener("click", () => {
+    document.getElementById("queryForm").addEventListener("submit", (ev) => {
+      ev.preventDefault();
       if (!snapshot) return;
-      const op = document.getElementById("op").value;
-      const a = document.getElementById("argA").value.trim();
-      const b = document.getElementById("argB").value.trim();
+      const op = opSel.value;
+      const a = argAInput.value.trim();
+      const b = argBInput.value.trim();
       const t0 = performance.now();
       try {
         let raw = "{}";
@@ -238,23 +292,37 @@
         } else if (op === "reach") {
           raw = snapshot.reachJson(resolveNode(a), null, 4, 15.0, 100, true);
         } else if (op === "meet") {
-          const seeds = new Uint32Array([a, ...b.split(",")].filter(Boolean).map(resolveNode));
+          const seeds = parseSeeds(a, b);
           raw = snapshot.meetJson(seeds, null, 5, 18.0, 2, 50, true);
         } else if (op === "cycles") {
           raw = snapshot.cyclesJson(resolveNode(a), null, 3, 5, 18.0, 25, true);
         } else if (op === "ppr") {
-          const seeds = new Uint32Array(a.split(",").filter(Boolean).map(resolveNode));
+          const seeds = parseSeeds(a, b);
           raw = snapshot.pprJson(seeds, null, 0.15, 1e-4, 25, true);
         } else if (op === "components") {
           raw = snapshot.componentsJson(10, null);
         }
         const dt = (performance.now() - t0).toFixed(2);
         outputEl.textContent = JSON.stringify(JSON.parse(raw), null, 2);
-        setStatus(`Executed ${op} in ${dt} ms in WebAssembly`, true);
+        setStatus(`Executed ${op} in ${dt} ms in WebAssembly`, "ok");
       } catch (err) {
-        setStatus(`Query error: ${err.message || err}`);
+        setStatus(`Query error: ${err?.message || err}`, "err");
       }
     });
+
+    try {
+      const mod = await import("./pkg/rgraph_wasm.js");
+      await mod.default();
+      WasmSnapshot = mod.WasmSnapshot;
+      const ver = typeof mod.version === "function" ? ` v${mod.version()}` : "";
+      setStatus(`rgraph-wasm${ver} ready — load a snapshot from URL or local file.`, "ok");
+    } catch (err) {
+      loadUrlBtn.disabled = true;
+      setStatus(
+        `WASM package not found (${err?.message || err}). Run: wasm-pack build crates/rgraph-wasm --release --target web --out-dir demo/pkg`,
+        "err"
+      );
+    }
   </script>
 </body>
 </html>
