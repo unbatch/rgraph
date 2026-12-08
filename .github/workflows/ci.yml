@@ -164,9 +164,16 @@ jobs:
           workspaces: |
             . -> target
             crates/rgraph-py -> crates/rgraph-py/target
-      - run: python -m pip install --upgrade pip maturin pytest pyarrow numpy networkx
-      - run: maturin develop --manifest-path crates/rgraph-py/Cargo.toml --locked
-      - run: pytest crates/rgraph-py/tests -v
+      - name: Create virtualenv & install Python test dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip maturin pytest pyarrow numpy networkx
+      - name: Build Python extension & run pytest
+        env:
+          VIRTUAL_ENV: ${{ github.workspace }}/.venv
+        run: |
+          .venv/bin/maturin develop --manifest-path crates/rgraph-py/Cargo.toml --locked
+          .venv/bin/pytest crates/rgraph-py/tests -v
 
   docker-smoke:
     name: Docker Build Smoke
