@@ -10,7 +10,7 @@ This document tracks what shipped in `v0.1.x` and what remains before `v1.0`. Ev
 - [x] **Predicates, temporal paths, templates, and CDC**: `EdgePredicate`, chronological `TemporalBounds`, `HopTemplate` stage constraints, and bounded in-memory `DeltaOverlay`.
 - [x] **In-memory and disk-spilling ingest**: CSV, TSV, JSONL, streaming Apache Parquet (`--features parquet`), PyArrow / Polars, and `--external` range-partitioned external merge-sort builder.
 - [x] **HTTP service, MCP, and Web Explorer (`rgraph-service`)**: multi-dataset `rgraphd`, split sparse/dense arena pools, per-client ACLs, OpenAPI 3.1, Prometheus `/metrics`, SSRF-hardened R2/S3 `manifest.json` sync, embedded Web Graph Explorer, and MCP server (`POST /mcp` + `rgraph-mcp` stdio).
-- [x] **Language bindings**: 32-symbol C-ABI (`rgraph-ffi`), Go SDK (`bindings/go`), Python package (`rgraph-py`, PyO3 `abi3-py39` + Arrow/NumPy/NetworkX), and WebAssembly (`rgraph-wasm`).
+- [x] **Language bindings**: 39-symbol C-ABI (`rgraph-ffi`), Go SDK (`bindings/go`), Python package (`rgraph-py`, PyO3 `abi3-py39` + Arrow/NumPy/NetworkX), and WebAssembly (`rgraph-wasm`).
 - [x] **Fuzzing and CI**: `libfuzzer-sys` targets in `fuzz/`, deterministic stable-Rust `fuzz_smoke` tests, and multi-OS GitHub Actions CI and release pipelines.
 
 ## v0.2 to v1.0 (Planned)

@@ -5,6 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.1.2] - 2026-12-08
 
+### Added
+- **Billion-arc compressed CSR & fast open (`rgraph-core`, `rgraph-cli`)**:
+  - `INCOMPAT_FLAG_COMPRESSED_CSR` (`CsrCompOff = 36`, `CsrCompData = 37`) with RLE `(etype, dir)` runs, StreamVByte-4 + LEB128 delta coding, 256-arc hub skip tables, and `O(1)` disallowed-run skipping (`for_each_arc_matching_codes`), reducing hot CSR RAM by ~36% (`16.72 -> 10.62 GiB` on 3.33B arcs; `23.48 -> 15.14 GiB` on 4.39B arcs) with bit-identical query parity.
+  - `VerifyMode::{Full, Structural, HeaderOnly}`, `OpenOptions`, `SectionKind::GraphStats` (`41`), `SectionKind::KeyRadixIndex` (`38`, 4 KiB page-fence cold lookup index), optional empty `node.penalty` (`alpha == 0`), `Snapshot::warm_hybrid()`, and `region::evict_file_cache()` (Linux `posix_fadvise`).
+  - 2-level paged dense `Searcher` arenas (`PAGE_SHIFT = 8`, `2.25 KiB`/page, `set_max_dense_bytes`, `resident_bytes`) and exact `4 * N` in-place `components::compute_summary`.
+  - Bounded-RAM parallel external ingestion: `ExternalNodeBuilder` + 2-pass partitioned hash-join + `keep_bitmap` dedup, adaptive `9 B` `SpillArc`, append-only partition containers (up to `4096`), parallel MSB radix sort + pipelined ordered-drain merge with single-pass `seek(0)` header backfill, `--compress-csr`, `rgraph compress` / `decompress`, `--trusted-open`, `--id-mode dense-u32`, `--no-header`, and multi-member `.gz` shard streaming (`MultiGzDecoder` in `rgraph-cli`). Built Common Crawl 2026 Hostgraph (`250.6M` nodes / `4.39B` CSR arcs) inside an `8 GiB` OS RAM cap at `1.51 GiB` peak RSS.
+- **Hybrid NVMe serving, `evict_then_warm` reload & binding pool controls (`rgraph-service`, `rgraph-ffi`, `bindings/go`, `rgraph-py`)**:
+  - `storage_mode = "ram" | "hybrid"`, `reload_strategy = "double_buffer" | "evict_then_warm"`, `trusted_open`, `sparse_max_cap`, `dense_arena_max_mb`, `dense_permits = 0`, global `/components` `4 * N` memory guard, `O(1)` pre-open `inspect_snapshot` checks, cross-platform `detect_limit()`, and `MultiGzDecoder` in R2 sync.
+  - 7 additive ABI-v1 FFI exports (39 total), bounded channel searcher pool + `defer release()` in Go, and `release()` + `verify_mode` / `max_dense_bytes` in Python.
+
 ### Security
 - **SSRF & DNS-rebinding hardening (`rgraph-service`)**: added `SsrfSafeDnsResolver` pinning validated IPs directly inside `reqwest` connections, blocked NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), IPv4-translated (`::ffff:0:0:0/96`), and discard (`100::/64`) IPv6 ranges, matched URL schemes case-insensitively, and redacted URLs from `reqwest::Error` logs/responses via `without_url()`.
 - **HTTP & MCP auth/ACL hardening (`rgraph-service`)**: fixed non-UTF-8 `Authorization` header bypass of anonymous-mode fallback, added `WWW-Authenticate: Bearer` on `401` and audit logging on `/metrics` `401`, stripped snapshot metadata from unauthenticated `/readyz` responses, hid `default_graph` names on root-route `403` errors, validated all `Origin` headers on `POST /mcp`, and added `Vary: Origin` + MCP headers to CORS responses.

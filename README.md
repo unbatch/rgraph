@@ -13,10 +13,10 @@ It compiles a graph into a single read-only `RGRAPH01` file mapped directly via 
 
 ## Key Capabilities
 
-- **Compact `RGRAPH01` snapshots**: dual-arc `(etype, target)`-sorted CSR with adaptive `u32`/`u64` offsets, header and parallel CRC32C (`12.00 GiB/s`) integrity checks, typed hot columns (`timestamp`, `amount`, `code`, `score`, and named columns), and a zero-copy Roaring `LabelIndex`.
-- **Exact pathfinding and analytics**: hop-constrained Bellman-Ford with reverse A* pruning, Yen's *k*-shortest simple paths, bidirectional enumeration, induced `expand`, `reach`, `meet`, `cycles`, Local Push `ppr`, parallel Afforest `components`, chronological `TemporalBounds`, and `HopTemplate` filters.
-- **Bounded-RAM ingest and live CDC**: import CSV, TSV, JSONL, Parquet, or Arrow in memory or via `--external` disk-spilling merge-sort for 500M+ node graphs; apply real-time edge additions, tombstones, and node patches through an in-memory `DeltaOverlay`.
-- **Service, Explorer, MCP, and bindings**: multi-dataset `rgraphd` HTTP/1.1 daemon with split sparse/dense arena pools, per-client ACLs, R2/S3 `manifest.json` sync, embedded Web Graph Explorer, native MCP (`POST /mcp` and `rgraph-mcp`), plus C-ABI, Go, Python, and WebAssembly bindings.
+- **Compact `RGRAPH01` snapshots**: dual-arc `(etype, target)`-sorted CSR with adaptive `u32`/`u64` offsets, optional StreamVByte-4 compressed CSR (`--compress-csr` / `rgraph compress`, `-36%` hot RAM on billion-arc web graphs), header and parallel CRC32C (`12.00 GiB/s`) integrity checks, `< 1 ms` `--trusted-open`, 1-I/O `KeyRadixIndex`, typed hot columns (`timestamp`, `amount`, `code`, `score`, and named columns), and a zero-copy Roaring `LabelIndex`.
+- **Exact pathfinding and analytics**: hop-constrained Bellman-Ford with reverse A* pruning, 2-level paged dense `Searcher` arenas (`PAGE_SHIFT = 8`, `2.25 KiB`/page), Yen's *k*-shortest simple paths, bidirectional enumeration, induced `expand`, `reach`, `meet`, `cycles`, Local Push `ppr`, parallel `4 * N` in-place Afforest `components`, chronological `TemporalBounds`, and `HopTemplate` filters.
+- **Bounded-RAM ingest and live CDC**: import CSV, TSV, JSONL, Parquet, Arrow, or sharded multi-member `.gz` files in memory or via parallel `--external` disk-spilling merge-sort (`ExternalNodeBuilder` + 2-pass hash-join: builds `250.6M` nodes / `4.39B` CSR arcs in **`1.51 GiB` peak RSS**); apply real-time edge additions, tombstones, and node patches through an in-memory `DeltaOverlay`.
+- **Service, Explorer, MCP, and bindings**: multi-dataset `rgraphd` HTTP/1.1 daemon with split sparse/dense arena pools (`dense_permits = 0` for 8 GiB hosts), `hybrid` NVMe mode, `evict_then_warm` 1×-RAM hot reload, per-client ACLs, R2/S3 `manifest.json` sync, embedded Web Graph Explorer, native MCP (`POST /mcp` and `rgraph-mcp`), plus C-ABI (39 symbols), Go, Python, and WebAssembly bindings.
 
 ---
 
@@ -102,7 +102,18 @@ All measurements run on a single host (`Intel Core i9-14900KF`, 256 GiB DDR5, NV
 
 ![Query Latency vs. Graph Size (10k to 5M Nodes)](docs/assets/chart-bench-scaling.png)
 
-### Common Crawl 2026 Web Hostgraph (145.6M Nodes / 3.33B CSR Arcs)
+### Common Crawl 2026 Hostgraph (250.6M Nodes / 4.39B CSR Arcs, Compressed `RGRAPH01`)
+
+Verified inside OS-enforced **8 GiB**, **16 GiB**, and **64 GiB** RAM caps (`cc-2026-host`: **250,557,393 nodes, 2,195,482,268 directed edges, 4,390,964,536 CSR arcs** — crossing `u32::MAX`, `15.14 GiB` hot CSR vs `23.48 GiB` flat):
+
+| Workload / RAM Cap | Configuration | Result | Notes |
+|---|---|---:|---|
+| External build (`8 GiB` cap) | `--external --compress-csr --id-mode dense-u32 --memory-budget-mb 2048` | **`1.51 GiB` peak RSS** | Built directly from 240 `.gz` shards (`24.49 GiB` `.rgraph`, `CRC32C --verify` in `20.7 s`) |
+| `rgraphd` @ **8 GiB** RAM | `hybrid` NVMe, `dense_permits=0`, `--trusted-open` | **`63.4 ms` boot** / **`4.22 ms` `pair` p50** | `51 MiB` private heap, `ppr` `1.02 ms`, `4 * N` `/components` `4.10 s` |
+| `rgraphd` @ **16 GiB** RAM | `hybrid` NVMe, `dense=1` (`256 MiB`), `--trusted-open` | **`59.0 ms` boot** / **`1.17 ms` `pair` p50** | `52 MiB` private heap, `ppr` `0.50 ms` |
+| `rgraphd` @ **64 GiB** RAM | `ram` resident (`16.09 GiB` WS), `dense=4`, `evict_then_warm` | **`1.60 s` ready** / **`2.57 ms` `pair` p50** | `ppr` `0.66 ms`, `4 * N` `/components` `4.13 s` (`5,415,456` components) |
+
+### Common Crawl 2026 Domain Hostgraph (145.6M Nodes / 3.33B CSR Arcs)
 
 | Workload | Parameters | Result | Notes |
 |---|---|---:|---|
@@ -132,12 +143,12 @@ All measurements run on a single host (`Intel Core i9-14900KF`, 256 GiB DDR5, NV
 | Package | Role | Key Dependencies |
 |---|---|---|
 | [`crates/rgraph-core`](crates/rgraph-core/README.md) | CSR kernel, `RGRAPH01` codec, `QueryEngine`, search, analytics, temporal, delta, ingest | Optional `memmap2` (`0` deps with `--no-default-features`) |
-| [`crates/rgraph-cli`](crates/rgraph-cli/README.md) | Standalone `rgraph` CLI (18 subcommands, optional `--features parquet`) | `rgraph-core` (optional `parquet`, `arrow-array`, `arrow-schema`) |
-| [`crates/rgraph-service`](crates/rgraph-service/README.md) | `rgraphd` HTTP/1.1 daemon, Web Explorer, R2/S3 sync, MCP (`POST /mcp` + `rgraph-mcp`) | `rgraph-core`, `axum`, `tokio`, `serde`, `serde_json`, `toml`, `reqwest`, `rustls`, `flate2`, `sha2` |
-| [`crates/rgraph-ffi`](crates/rgraph-ffi/README.md) | 32-symbol flat C-ABI (`cdylib` + [`include/rgraph.h`](crates/rgraph-ffi/include/rgraph.h)) | `rgraph-core` |
+| [`crates/rgraph-cli`](crates/rgraph-cli/README.md) | Standalone `rgraph` CLI (20 subcommands incl. `compress`/`decompress`, optional `--features parquet`) | `rgraph-core`, `flate2` (optional `parquet`, `arrow-array`, `arrow-schema`) |
+| [`crates/rgraph-service`](crates/rgraph-service/README.md) | `rgraphd` HTTP/1.1 daemon (`ram`/`hybrid` NVMe, `evict_then_warm`), Web Explorer, R2/S3 sync, MCP (`POST /mcp` + `rgraph-mcp`) | `rgraph-core`, `axum`, `tokio`, `serde`, `serde_json`, `toml`, `reqwest`, `rustls`, `flate2`, `sha2` |
+| [`crates/rgraph-ffi`](crates/rgraph-ffi/README.md) | 39-symbol flat C-ABI (`cdylib` + [`include/rgraph.h`](crates/rgraph-ffi/include/rgraph.h)) | `rgraph-core` |
 | [`crates/rgraph-wasm`](crates/rgraph-wasm/README.md) | `wasm-bindgen` browser engine and static R2 demo | `rgraph-core` (`default-features = false`), `wasm-bindgen` |
 | [`crates/rgraph-py`](crates/rgraph-py/README.md) | PyO3 (`abi3-py39`) Python bindings (`from_arrow`, `to_numpy`, `to_networkx`, `to_mermaid`) | `rgraph-core`, `pyo3` |
-| [`bindings/go`](bindings/go/README.md) | Go SDK (`sync.Pool` arenas, `context.Context` cancel; `CGO_ENABLED=0` on Windows, `cgo` on Unix) | Go stdlib |
+| [`bindings/go`](bindings/go/README.md) | Go SDK (bounded channel arena pool + `release()`, `context.Context` cancel; `CGO_ENABLED=0` on Windows, `cgo` on Unix) | Go stdlib |
 | [`examples/`](examples/README.md) & [`fuzz/`](fuzz/README.md) | Sample entity/transaction CSVs, `schema.toml`, `rgraphd.toml`, and `cargo-fuzz` targets | None |
 
 ---

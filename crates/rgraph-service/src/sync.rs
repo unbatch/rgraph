@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use reqwest::Url;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
@@ -887,7 +887,7 @@ async fn download_to_file_with_sha256(
 
 fn decompress_gzip_with_sha256(src: &Path, dst: &Path, max_uncompressed_bytes: u64) -> Result<String, String> {
     let fin = File::open(src).map_err(|e| format!("open gzip '{}': {e}", src.display()))?;
-    let mut decoder = GzDecoder::new(fin).take(max_uncompressed_bytes.saturating_add(1));
+    let mut decoder = MultiGzDecoder::new(fin).take(max_uncompressed_bytes.saturating_add(1));
     let file = File::create(dst).map_err(|e| format!("create decompressed '{}': {e}", dst.display()))?;
     let mut fout = BufWriter::with_capacity(256 * 1024, file);
     let mut hasher = Sha256::new();

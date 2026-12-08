@@ -1,11 +1,11 @@
 # `rgraph-cli` (`rgraph`)
 
-Standalone CLI binary with 18 subcommands for building, refreshing, inspecting, querying, analyzing, and benchmarking `RGRAPH01` snapshots.
+Standalone CLI binary with 20 subcommands for building, compressing (`compress`/`decompress`), refreshing, inspecting, querying, analyzing, and benchmarking `RGRAPH01` snapshots (including `--trusted-open`, `--compress-csr`, `--id-mode dense-u32`, `--no-header`, and multi-member `.gz` shard streaming).
 
 ## Build
 
 ```bash
-# Default build (rgraph-core + memmap2 only)
+# Default build (rgraph-core + memmap2 + flate2)
 cargo build --release -p rgraph-cli
 
 # With optional streaming Apache Parquet importer
@@ -16,7 +16,7 @@ cargo build --release -p rgraph-cli --features parquet
 
 | Group | Commands |
 |---|---|
-| Build & maintenance | `generate`, `import`, `refresh`, `inspect` |
+| Build & maintenance | `generate`, `import`, `compress`, `decompress`, `refresh`, `inspect` |
 | Entity lookup | `find`, `node` |
 | Pathfinding & enumeration | `path`, `yens`, `shortest`, `pattern`, `expand`, `cross` |
 | Analytics & WCC | `reach`, `meet`, `cycles`, `ppr`, `components` |

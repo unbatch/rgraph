@@ -6,17 +6,38 @@ Public verified `RGRAPH01` snapshots hosted on Cloudflare R2 (`https://data.unba
 
 ## Hosted R2 Catalog
 
-| Dataset | Nodes | Edges | `.rgraph.gz` | `.rgraph` | License | Manifest |
-|---|---:|---:|---:|---:|---|---|
-| `cc-2026-domain` | 145,593,231 | 1,664,605,536 | 10.95 GiB | 21.60 GiB | Common Crawl Terms | [`manifest.json`](https://data.unbatch.dev/rgraph/cc-2026-domain/latest/manifest.json) |
-| `icij-offshore-leaks` | 2,016,523 | 2,900,530 | 88.72 MiB | 412.29 MiB | ODbL v1.0 / CC BY-SA 3.0 | [`manifest.json`](https://data.unbatch.dev/rgraph/icij-offshore-leaks/latest/manifest.json) |
-| `eu-ted-2023` | 307,542 | 1,524,563 | 32.56 MiB | 140.17 MiB | EC Decision 2011/833/EU | [`manifest.json`](https://data.unbatch.dev/rgraph/eu-ted-2023/latest/manifest.json) |
+| Dataset | Nodes | Edges | `.rgraph.gz` | `.rgraph` | Format / Hot CSR | License | Manifest |
+|---|---:|---:|---:|---:|---|---|---|
+| `cc-2026-host` | 250,557,393 | 2,195,482,268 | 13.20 GiB | 24.49 GiB | Compressed CSR (`15.14 GiB` hot) | Common Crawl Terms | [`manifest.json`](https://data.unbatch.dev/rgraph/cc-2026-host/latest/manifest.json) |
+| `cc-2026-domain` | 145,593,231 | 1,664,605,536 | 10.95 GiB | 21.60 GiB | Flat CSR (`16.72 GiB` hot) | Common Crawl Terms | [`manifest.json`](https://data.unbatch.dev/rgraph/cc-2026-domain/latest/manifest.json) |
+| `icij-offshore-leaks` | 2,016,523 | 2,900,530 | 88.72 MiB | 412.29 MiB | Flat CSR | ODbL v1.0 / CC BY-SA 3.0 | [`manifest.json`](https://data.unbatch.dev/rgraph/icij-offshore-leaks/latest/manifest.json) |
+| `eu-ted-2023` | 307,542 | 1,524,563 | 32.56 MiB | 140.17 MiB | Flat CSR | EC Decision 2011/833/EU | [`manifest.json`](https://data.unbatch.dev/rgraph/eu-ted-2023/latest/manifest.json) |
 
 ---
 
 ## Hosted Snapshots
 
-### Common Crawl 2026 (`cc-2026-domain`)
+### Common Crawl 2026 Hostgraph (`cc-2026-host`, Compressed `RGRAPH01`)
+
+- **Scale**: 250,557,393 host nodes, 2,195,482,268 directed `LINK` edges, 4,390,964,536 CSR arcs (`24.49 GiB` `.rgraph`, `13.20 GiB` `.rgraph.gz`, `15.14 GiB` compressed hot CSR vs `23.48 GiB` flat).
+- **Bucket layout (`https://data.unbatch.dev/rgraph/cc-2026-host/latest/`)**: `cc-2026-host.rgraph.gz`, `.sha256` checksums, `NOTICE.txt`, and `manifest.json`.
+- **SHA-256 (`.rgraph.gz`)**: `e08c23df031d82b3e9c02a5cc0a766bcc7b2400a25895d302120abd2f72d3a36`
+
+```bash
+./scripts/fetch-dataset.sh \
+  --url "https://data.unbatch.dev/rgraph/cc-2026-host/latest/cc-2026-host.rgraph.gz" \
+  --sha256 "e08c23df031d82b3e9c02a5cc0a766bcc7b2400a25895d302120abd2f72d3a36" \
+  --out ./data/cc-2026-host.rgraph
+
+# 8 GiB host (hybrid NVMe) or 64 GiB host (--storage-mode ram --reload-strategy evict_then_warm)
+./target/release/rgraphd \
+  --snapshot ./data/cc-2026-host.rgraph \
+  --manifest-url "https://data.unbatch.dev/rgraph/cc-2026-host/latest/manifest.json" \
+  --storage-mode hybrid --dense-permits 0 --trusted-open \
+  --allow-anonymous
+```
+
+### Common Crawl 2026 Domain (`cc-2026-domain`)
 
 - **Scale**: 145,593,231 domain nodes, 1,664,605,536 directed edges, 3,329,211,072 CSR arcs (`21.60 GiB` `.rgraph`, `10.95 GiB` `.rgraph.gz`, `16.72 GiB` hot CSR).
 - **Bucket layout (`https://data.unbatch.dev/rgraph/cc-2026-domain/latest/`)**: `cc-2026-domain.rgraph.gz`, `.sha256` checksums, `NOTICE.txt`, and `manifest.json`.

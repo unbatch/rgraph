@@ -54,7 +54,12 @@ All flags work in zero-config mode and as overrides on top of a positional `<rgr
 | `--accelerate-max-mb <mb>` | `RGRAPHD_ACCELERATE_MAX_MB` | RAM ceiling in MiB across Tier 2 accelerators (`0` disables accelerators, falling back to Tier 0) |
 | `--permits <n>` | `RGRAPHD_PERMITS` | Dense spill arena permits (`>= 1`; overrides TOML `dense_permits`) |
 | `--sparse-permits <n>` | `RGRAPHD_SPARSE_PERMITS` | L2-resident sparse arena permits (`>= 1`) |
-| `--dense-permits <n>` | `RGRAPHD_DENSE_PERMITS` | Bounded dense spill arena permits (`>= 1`) |
+| `--dense-permits <n>` | `RGRAPHD_DENSE_PERMITS` | Bounded paged dense spill arena permits (`0` disables dense spill for tight 8 GiB hosts) |
+| `--sparse-max-cap <n>` | `RGRAPHD_SPARSE_MAX_CAP` | Override per-arena sparse table capacity (power of two, `>= 16`) |
+| `--dense-arena-max-mb <mb>` | `RGRAPHD_DENSE_ARENA_MAX_MB` | Per-arena paged dense memory cap in MiB (`>= 1`) |
+| `--storage-mode <ram\|hybrid>` | `RGRAPHD_STORAGE_MODE` | `ram` (resident hot CSR) or `hybrid` (NVMe demand-paged CSR with `MADV_RANDOM`) |
+| `--reload-strategy <mode>` | `RGRAPHD_RELOAD_STRATEGY` | `double_buffer` (default, 2× peak hot RAM) or `evict_then_warm` (1× hot RAM reload) |
+| `--trusted-open` | `RGRAPHD_TRUSTED_OPEN` | Open pre-verified snapshots with `VerifyMode::HeaderOnly` (`< 1 ms`, `true`/`1`) |
 | `--max-results-mb <mb>` | `RGRAPHD_MAX_RESULTS_MB` | Aggregate cross-job result budget in MiB (`>= 1`) |
 | `--memory-limit-mb <mb>` | `RGRAPHD_MEMORY_LIMIT_MB` | Explicit process memory ceiling in MiB (`>= 1`) |
 | `--manifest-url <url>` | `RGRAPHD_MANIFEST_URL` | `https://`, `http://`, or opt-in `file://` URL to `manifest.json` |
@@ -113,12 +118,17 @@ See [`examples/rgraphd.toml`](../examples/rgraphd.toml) for a commented template
 | `allow_file_sync` | `false` | Permit `file://` URLs in `manifest_url` and `POST /admin/sync` |
 | `allow_private_sync_urls` | `false` | Permit loopback/RFC-1918/link-local targets and up to 5 HTTP redirects during sync |
 | `max_sync_download_mb` | `32768` (32 GiB) | Max compressed download and decompressed `.rgraph` size during sync |
-| `[graphs.<name>]` | None | Named dataset (`snapshot`, `snapshot_dir`, `profile`, `accelerate_profiles`, `max_hot_mb`, `manifest_url`, `sync_interval_secs`) mounted at `/v1/graphs/{dataset}/...` |
+| `[graphs.<name>]` | None | Named dataset (`snapshot`, `snapshot_dir`, `profile`, `accelerate_profiles`, `max_hot_mb`, `manifest_url`, `sync_interval_secs`, `storage_mode`, `trusted_open`) mounted at `/v1/graphs/{dataset}/...` |
 | `snapshot_dir` | Parent of `snapshot` (or `"."`) | Allowed root directory for `POST /admin/reload` and synced files |
 | `bind` | `"127.0.0.1:8080"` | TCP bind address |
 | `search_permits` | `clamp(cores / 2, 1, 8)` | Alias for `dense_permits` |
 | `sparse_permits` | `max(dense_permits * 4, 16)` | L2-resident sparse-only arenas (`allow_dense_spill = false`) |
-| `dense_permits` | `search_permits` | Bounded `9 * N`-byte dense spill arenas acquired on >= 32,768 settled nodes |
+| `dense_permits` | `search_permits` | Bounded paged dense spill arenas acquired on sparse overflow (`0` disables dense spill -> HTTP `422 dense_disabled`) |
+| `sparse_max_cap` | `65536` | Per-arena sparse table capacity override (`>= 16`) |
+| `dense_arena_max_mb` | None (uncapped) | Per-arena paged dense memory cap in MiB (`MemoryPlan` charges `min(9 * N, cap)`) |
+| `storage_mode` | `"ram"` | `"ram"` (prefault hot CSR) or `"hybrid"` (NVMe out-of-core CSR with `warm_hybrid()`; also overridable per `[graphs.<name>]`) |
+| `reload_strategy` | `"double_buffer"` | `"double_buffer"` (warm before swap) or `"evict_then_warm"` (swap, `posix_fadvise` evict old file, warm new — eliminates 2× reload RAM peak) |
+| `trusted_open` | `false` | Open pre-verified snapshots with `VerifyMode::HeaderOnly` (`< 1 ms`, also overridable per `[graphs.<name>]`) |
 | `batch_permits` | `max(permits - 2, 1)` | Arenas shared by non-interactive clients and cross jobs |
 | `batch_workers` | `<= batch_permits` | Max concurrent arenas for cross-product jobs |
 | `max_cross_jobs` | `4` | Max concurrent running `/jobs/cross` jobs |
@@ -163,7 +173,7 @@ Node references accept `"Label:key"`, `"key"`, or dense `"#id"`. Direction overr
 | `GET /nodes/search?q=...&label=...&sort=relevance\|degree&limit=20&includeAttrs=true` | Search nodes by key/name substring (empty `q` returns top-degree hubs) |
 | `GET /nodes?ref=...&includeAttrs=true` | Resolve any node reference via query parameter (safe for keys containing `/`, `?`, `#`) |
 | `GET /nodes/{ref}?includeAttrs=true` | Resolve a path-encoded node reference (with `DeltaOverlay` patches applied) |
-| `GET /components?profile=...&edgeTypes=...&top=10` | Parallel Afforest WCC summary (4-entry generation-keyed LRU cache + single-flight lock; reflects `DeltaOverlay`) |
+| `GET /components?profile=...&edgeTypes=...&top=10` | Parallel Afforest `4 * N` in-place WCC summary (4-entry generation-keyed LRU cache + global memory reservation returning `507 out_of_memory` if `4 * N` exceeds headroom; reflects `DeltaOverlay`) |
 | `POST /paths/pair` | Cheapest hop-constrained weighted path (`source == target` short-circuits in `O(1)`); accepts `temporal` (`monotonic`, `minTs`, `maxTs`, `minGap`, `maxGap`) and `hopTemplate` (`[{edgeTypes, targetLabels}]`) |
 | `POST /paths/yens` | Yen's *k*-shortest simple paths (`k <= 100`, `maxCandidates <= 500`); accepts `temporal` and `hopTemplate` |
 | `POST /paths/shortest` | Enumerate minimum-hop paths ordered by cost (max 200 paths) |
@@ -229,7 +239,7 @@ Tools exposed (returning JSON `structuredContent`, plus Mermaid diagrams on path
 
 ### Atomic Snapshot Reload (`POST /admin/reload`)
 
-Maps a new snapshot strictly inside `snapshot_dir`, optionally verifies parallel CRC32C / FNV-1a checksums, checks `max_hot_mb` and dual-snapshot peak RAM against `memory_limit_mb` (`507` if exceeded), serializes concurrent reloads (`409`), warms hot CSR pages after memory-plan checks pass, resizes idle search arenas off-thread, clears stale `DeltaOverlay` and `/components` caches, and hot-swaps atomically.
+Validates the candidate snapshot path strictly inside `snapshot_dir`, runs an `O(1)` pre-open `inspect_snapshot` check against `max_hot_mb` and `memory_limit_mb` (including active `/components` reservations, returning `507` before mapping or faulting pages), optionally verifies parallel CRC32C / FNV-1a checksums, serializes concurrent reloads (`409`), resizes idle search arenas off-thread, clears stale `DeltaOverlay` and `/components` caches, and hot-swaps atomically. Under `reload_strategy = "double_buffer"` (default), the new snapshot is warmed before swapping (`2×` hot RAM); under `reload_strategy = "evict_then_warm"`, the swap happens first, old file pages are evicted (`posix_fadvise(POSIX_FADV_DONTNEED)` on Linux), and the new snapshot warms within a `1×` hot RAM budget.
 
 ### Live CDC Delta Overlay (`/admin/delta`)
 

@@ -44,7 +44,7 @@ print(rgraph.to_mermaid(res))
 
 | Surface | Methods / Types |
 |---|---|
-| Loading & lookup | `Snapshot.open(path, verify=True)`, `Snapshot.from_bytes(data, verify=True)`, `warm`, `save`, `to_bytes`, `info`, `schema`, `resolve_ref`, `node`, `search_nodes` |
+| Loading & lookup | `Snapshot.open(path, verify=True, verify_mode="structural", max_dense_bytes=None)`, `Snapshot.from_bytes(...)`, `warm`, `warm_hybrid`, `clear_searchers`, `save`, `to_bytes`, `info`, `schema`, `resolve_ref`, `node`, `search_nodes` |
 | Queries | `pair`, `yens`, `shortest`, `pattern`, `expand`, `reach`, `meet`, `cycles`, `ppr`, `components` |
 | Predicates & temporal | `EdgePredicate` (`min_ts`, `max_ts`, `min_amount`, `max_amount`, `allowed_node_codes`, `min_node_score`, `max_node_score`, `named=[NamedHotPredicate(...)]`), `TemporalBounds`, `HopTemplate` (`list[HopStage]` or string spec) |
 | Live CDC `DeltaOverlay` | Persistent `apply_delta` / `delta_stats` / `clear_delta` and per-query `delta=...` (raw dicts use `addEdges`, `deleteEdges`, `patchNodes`) |

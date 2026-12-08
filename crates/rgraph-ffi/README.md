@@ -1,6 +1,6 @@
 # `rgraph-ffi` (Flat C-ABI v1)
 
-Flat, callback-free C-ABI (`cdylib` + `rlib`, 32 exported symbols, `RGRAPH_ABI_VERSION == 1`) over `rgraph-core` for C/C++, Go (`syscall.NewLazyDLL` / `cgo` / `purego`), and other dynamic FFI loaders.
+Flat, callback-free C-ABI (`cdylib` + `rlib`, 39 exported symbols, `RGRAPH_ABI_VERSION == 1`) over `rgraph-core` for C/C++, Go (`syscall.NewLazyDLL` / `cgo` / `purego`), and other dynamic FFI loaders.
 
 Depends only on `rgraph-core` (`memmap2`). Header: [`include/rgraph.h`](include/rgraph.h).
 
@@ -53,7 +53,7 @@ Only opaque pointers (`RgraphSnapshot*`, `RgraphSearcher*`, `RgraphCancelToken*`
 - **Handles**: close with `rgraph_snapshot_close`, `rgraph_searcher_free`, and `rgraph_cancel_free`. Always pass `verify = 1` to `rgraph_snapshot_open` / `rgraph_snapshot_open_bytes` for untrusted snapshots.
 - **Errors**: on `NULL` or `-1` returns (including `rgraph_snapshot_resolve_ref` and `rgraph_snapshot_delta_clear`), call `rgraph_last_error()` on the same thread. Do not free the returned borrowed pointer.
 - **`RgraphSnapshot`**: safe for concurrent read and delta calls across threads (`RwLock<Arc<DeltaOverlay>>`); do not close while calls are active.
-- **`RgraphSearcher`**: mutable arena, not thread-safe for concurrent sharing (keep one per worker thread or pool via `sync.Pool`).
+- **`RgraphSearcher`**: mutable arena, not thread-safe for concurrent sharing (keep one per worker thread or in a bounded pool, and call `rgraph_searcher_release()` / `rgraph_searcher_set_max_dense_bytes()` to cap and reclaim paged dense memory).
 - **`RgraphCancelToken`**: `rgraph_cancel_trigger` is atomic, lock-free, and safe from any thread.
 
 ## Live CDC `DeltaOverlay`

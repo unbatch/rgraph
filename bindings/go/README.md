@@ -73,7 +73,7 @@ func main() {
 | Queries | `Pair`, `Yens`, `Shortest`, `Pattern`, `Expand`, `Reach`, `Meet`, `Cycles`, `PPR`, `Components` |
 | Filtering & CDC | `QueryOptions` (`NamedPredicates []NamedHotPredicate`, `Predicate *EdgePredicate`, `Temporal *TemporalBounds`, `HopTemplate []HopStage` or `HopTemplateSpec`), `EdgePredicate` (`MinTs`, `MaxTs`, `MinAmount`, `MaxAmount`, `AllowedNodeCodes`, `MinNodeScore`, `MaxNodeScore`, `Named []NamedHotPredicate`), and `ApplyDelta` / `DeltaStats` / `ClearDelta` |
 
-Each `Snapshot` pools reusable `RgraphSearcher` handles in `sync.Pool` (freed on `Close()`) and binds `context.Context` cancellation lock-free to `rgraph_cancel_trigger`. Always pass `verify = true` for untrusted snapshots.
+Each `Snapshot` pools reusable `RgraphSearcher` handles in a bounded channel pool (calling `rgraph_searcher_release` in `defer` after every query and freeing all handles on `Close()`, configurable via `OpenSnapshotWithOptions` with `VerifyMode`, `MaxDenseBytes`, and `MaxSearchers`) and binds `context.Context` cancellation lock-free to `rgraph_cancel_trigger`. Always pass `verify = true` for untrusted snapshots.
 
 ## Running Tests
 
