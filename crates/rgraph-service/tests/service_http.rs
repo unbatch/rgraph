@@ -3381,3 +3381,389 @@ async fn named_predicates_dense_spill_and_cross_default_profile() {
     drop(state);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn milestone_1c_trusted_open_hybrid_evict_then_warm_dense_zero_and_components_507() {
+    use rgraph_core::ingest::{SynthConfig, generate_synthetic};
+    use rgraph_service::{MemoryPlan, ReloadStrategy, StorageMode};
+
+    let dir = std::env::temp_dir().join(format!("rgraph_m1c_http_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    // 1. Write two synthetic snapshots with non-trivial hot_bytes (~1-2 MiB) so 1x fits a tight
+    //    memory_limit while 2x double_buffer exceeds it!
+    let snap1 = generate_synthetic(&SynthConfig {
+        node_count: 40_000,
+        avg_degree: 8.0,
+        hub_count: 0,
+        seed: 101,
+        include_attrs: false,
+        dataset: "m1c-v1".into(),
+        schema: None,
+    });
+    let snap2 = generate_synthetic(&SynthConfig {
+        node_count: 40_000,
+        avg_degree: 8.0,
+        hub_count: 0,
+        seed: 202,
+        include_attrs: false,
+        dataset: "m1c-v2".into(),
+        schema: None,
+    });
+    let hot1 = snap1.hot_bytes() as u64;
+    assert!(hot1 >= (1 << 20), "expected >= 1 MiB hot CSR, got {hot1}");
+
+    let v1_path = dir.join("v1.rgraph");
+    let v2_path = dir.join("v2.rgraph");
+    write_snapshot(&snap1, &v1_path).expect("write v1");
+    write_snapshot(&snap2, &v2_path).expect("write v2");
+
+    // 2. O(1) pre-open check rejects oversized memory_limit before opening pages.
+    let mut oom_cfg = Config::new("127.0.0.1:0".parse().unwrap(), v1_path.clone(), Vec::new());
+    oom_cfg.allow_anonymous = true;
+    oom_cfg.trusted_open = true;
+    oom_cfg.memory_limit = Some(64 << 20);
+    let err = State::load(oom_cfg).expect_err("64 MiB limit must fail O(1) pre-open check");
+    assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory, "{err}");
+
+    // 3. Trusted open + tight memory_limit where 1x fits, 2x double_buffer fails with 507,
+    //    and evict_then_warm succeeds with 200!
+    let base_plan = MemoryPlan::estimate_configured(hot1, 40_000, 4, 0, Some(1024), None, 16 << 20, false);
+    let tight_limit = base_plan.total_bytes() + (hot1 / 2);
+    assert!(base_plan.total_bytes() <= tight_limit);
+    assert!(base_plan.total_bytes() + hot1 > tight_limit);
+
+    let admin_tok = "m1c_admin_token_0123456789";
+    let make_reload_cfg = |strategy: ReloadStrategy, mode: StorageMode, limit: u64| {
+        let mut cfg = Config::new(
+            "127.0.0.1:0".parse().unwrap(),
+            v1_path.clone(),
+            vec![Client {
+                name: "ops".into(),
+                token: admin_tok.into(),
+                admin: true,
+                max_searches: Some(4),
+                interactive: true,
+                allowed_graphs: None,
+            }],
+        );
+        cfg.allow_anonymous = true;
+        cfg.audit = AuditSink::Discard;
+        cfg.snapshot_dir = dir.clone();
+        cfg.trusted_open = true;
+        cfg.storage_mode = mode;
+        cfg.reload_strategy = strategy;
+        cfg.sparse_permits = Some(4);
+        cfg.dense_permits = Some(0);
+        cfg.sparse_max_cap = Some(1024);
+        cfg.set_max_results_bytes(16 << 20);
+        cfg.memory_limit = Some(limit);
+        cfg
+    };
+
+    // 3a. DoubleBuffer rejects reload with 507 out_of_memory on tight_limit.
+    {
+        let st = State::load(make_reload_cfg(ReloadStrategy::DoubleBuffer, StorageMode::Ram, tight_limit))
+            .expect("load double_buffer");
+        let listener = bind(&st).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn({
+            let s = Arc::clone(&st);
+            async move {
+                let _ = serve(s, listener).await;
+            }
+        });
+        let r = send_http(addr, "POST", "/admin/reload", Some(admin_tok), Some(r#"{"path":"v2.rgraph"}"#)).await;
+        assert_eq!(r.status, 507, "double_buffer should fail with 507 on tight limit: {}", r.body);
+        assert!(r.body.contains("out_of_memory"), "{}", r.body);
+        srv.abort();
+        drop(st);
+    }
+
+    // 3b. EvictThenWarm succeeds with 200 OK on the exact same tight_limit and serves v2!
+    {
+        let st = State::load(make_reload_cfg(ReloadStrategy::EvictThenWarm, StorageMode::Ram, tight_limit))
+            .expect("load evict_then_warm");
+        let listener = bind(&st).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn({
+            let s = Arc::clone(&st);
+            async move {
+                let _ = serve(s, listener).await;
+            }
+        });
+        let r = send_http(addr, "POST", "/admin/reload", Some(admin_tok), Some(r#"{"path":"v2.rgraph"}"#)).await;
+        assert_eq!(r.status, 200, "evict_then_warm must succeed on tight limit: {}", r.body);
+        let j: Value = serde_json::from_str(&r.body).unwrap();
+        assert_eq!(j["dataset"], "m1c-v2", "{j}");
+        srv.abort();
+        drop(st);
+    }
+
+    // 4. Hybrid NVMe mode: ignores CSR hot_bytes in MemoryPlan, enforces >=25% page-cache headroom,
+    //    and warms via warm_hybrid() on load and reload!
+    {
+        let hyb_plan = MemoryPlan::estimate_configured(
+            MemoryPlan::hybrid_index_bytes_for_snapshot(&snap1),
+            40_000,
+            4,
+            0,
+            Some(1024),
+            None,
+            16 << 20,
+            true,
+        );
+        // Limit barely above total_bytes() fails hybrid 25% headroom check, while 2x succeeds.
+        let no_headroom_limit = hyb_plan.total_bytes() + (4 << 20);
+        let err = State::load(make_reload_cfg(ReloadStrategy::EvictThenWarm, StorageMode::Hybrid, no_headroom_limit))
+            .expect_err("hybrid mode without 25% page-cache headroom must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory, "{err}");
+
+        let ok_hybrid_limit = (hyb_plan.total_bytes() * 2).max(256 << 20);
+        let st = State::load(make_reload_cfg(ReloadStrategy::EvictThenWarm, StorageMode::Hybrid, ok_hybrid_limit))
+            .expect("load hybrid");
+        let listener = bind(&st).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn({
+            let s = Arc::clone(&st);
+            async move {
+                let _ = serve(s, listener).await;
+            }
+        });
+        let r = send_http(addr, "POST", "/admin/reload", Some(admin_tok), Some(r#"{"path":"v2.rgraph"}"#)).await;
+        assert_eq!(r.status, 200, "hybrid reload failed: {}", r.body);
+        let comp = send_http(addr, "GET", "/components?top=5", None, None).await;
+        assert_eq!(comp.status, 200, "hybrid components failed: {}", comp.body);
+        let cj: Value = serde_json::from_str(&comp.body).unwrap();
+        assert!(cj["componentCount"].as_u64().unwrap() >= 1, "{cj}");
+        assert_eq!(st.components_reserved_bytes(), 0);
+        srv.abort();
+        drop(st);
+    }
+
+    // 5. Global `/components` 507 memory guard (when planned_bytes + 4 * N > memory_limit):
+    {
+        // Set memory_limit = base_plan.total_bytes() + 1024 (fits startup, < 4 * 40_000 = 160_000 bytes!).
+        let comp_tight_limit = base_plan.total_bytes() + 1024;
+        let st = State::load(make_reload_cfg(ReloadStrategy::EvictThenWarm, StorageMode::Ram, comp_tight_limit))
+            .expect("load for components 507 test");
+        let listener = bind(&st).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn({
+            let s = Arc::clone(&st);
+            async move {
+                let _ = serve(s, listener).await;
+            }
+        });
+        let comp = send_http(addr, "GET", "/components?top=5", None, None).await;
+        assert_eq!(comp.status, 507, "expected 507 out_of_memory for /components: {}", comp.body);
+        assert!(comp.body.contains("out_of_memory"), "{}", comp.body);
+        assert_eq!(st.components_reserved_bytes(), 0, "components reservation must stay 0 on rejection");
+        srv.abort();
+        drop(st);
+    }
+
+    // 6. `dense_permits = 0` graceful handling across ALL THREE callers: HTTP, MCP, AND cross jobs!
+    {
+        let small = generate_synthetic(&SynthConfig {
+            node_count: 80,
+            avg_degree: 6.0,
+            hub_count: 0,
+            seed: 77,
+            include_attrs: false,
+            dataset: "dense-zero".into(),
+            schema: None,
+        });
+        let small_path = dir.join("small.rgraph");
+        write_snapshot(&small, &small_path).expect("write small");
+
+        let mut cfg = Config::new("127.0.0.1:0".parse().unwrap(), small_path, Vec::new());
+        cfg.allow_anonymous = true;
+        cfg.audit = AuditSink::Discard;
+        cfg.sparse_permits = Some(4);
+        cfg.dense_permits = Some(0);
+        cfg.sparse_max_cap = Some(16); // triggers sparse spill at >8 settled nodes!
+        let st = State::load(cfg).expect("load dense_permits = 0");
+        assert_eq!(st.arenas.dense_total(), 0);
+        assert_eq!(st.arenas.sparse_total(), 4);
+
+        let listener = bind(&st).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn({
+            let s = Arc::clone(&st);
+            async move {
+                let _ = serve(s, listener).await;
+            }
+        });
+
+        // 6a. Self-loop / tiny sparse query still returns 200 OK.
+        let ok_pair = send_http(
+            addr,
+            "POST",
+            "/paths/pair",
+            None,
+            Some(r##"{"source":"#0","target":"#0","maxHops":2,"costCap":5.0}"##),
+        )
+        .await;
+        assert_eq!(ok_pair.status, 200, "sparse self-loop must succeed: {}", ok_pair.body);
+
+        // 6b. Wide queries across HTTP endpoints cleanly return 422 `dense_disabled` (zero panic!).
+        for (path, body) in [
+            ("/paths/pair", r##"{"source":"#0","target":"#79","maxHops":6,"costCap":50.0}"##),
+            ("/paths/yens", r##"{"source":"#0","target":"#79","k":3,"maxHops":6,"costCap":50.0}"##),
+            ("/paths/reach", r##"{"seed":"#0","maxHops":4,"costCap":50.0}"##),
+            ("/paths/meet", r##"{"seeds":["#0","#79"],"maxHops":4,"costCap":50.0}"##),
+        ] {
+            let r = send_http(addr, "POST", path, None, Some(body)).await;
+            assert_eq!(r.status, 422, "{path} expected 422 dense_disabled, got {}: {}", r.status, r.body);
+            assert!(r.body.contains("dense_disabled"), "{path}: {}", r.body);
+        }
+
+        // 6c. MCP tools cleanly return `isError: true` mentioning `dense_permits = 0` (zero panic!).
+        for (id, tool_name, arguments) in [
+            (1, "shortest_path", json!({"source": "#0", "target": "#79", "maxHops": 6, "costCap": 50.0})),
+            (2, "k_shortest_paths", json!({"source": "#0", "target": "#79", "k": 3, "maxHops": 6, "costCap": 50.0})),
+            (3, "common_bridges", json!({"seeds": ["#0", "#79"], "maxHops": 4, "costCap": 50.0})),
+        ] {
+            let resp = send_http(
+                addr,
+                "POST",
+                "/mcp",
+                None,
+                Some(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "tools/call",
+                        "params": { "name": tool_name, "arguments": arguments }
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+            assert_eq!(resp.status, 200, "mcp {tool_name}: {}", resp.body);
+            let j: Value = serde_json::from_str(&resp.body).unwrap();
+            assert_eq!(j["result"]["isError"], true, "mcp {tool_name} expected isError=true: {j}");
+            let msg = j["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(msg.contains("dense_permits = 0"), "mcp {tool_name}: {msg}");
+        }
+
+        // 6d. Async cross job cleanly transitions to `failed` mentioning `dense_permits = 0`!
+        let sub = send_http(
+            addr,
+            "POST",
+            "/jobs/cross",
+            None,
+            Some(r##"{"left":["#0","#1"],"right":["#78","#79"],"maxHops":6,"costCap":50.0}"##),
+        )
+        .await;
+        assert_eq!(sub.status, 202, "cross submit: {}", sub.body);
+        let job_id = serde_json::from_str::<Value>(&sub.body).unwrap()["id"].as_str().unwrap().to_string();
+        let mut final_job = Value::Null;
+        for _ in 0..100 {
+            let poll = send_http(addr, "GET", &format!("/jobs/{job_id}"), None, None).await;
+            let pv: Value = serde_json::from_str(&poll.body).unwrap();
+            if pv["status"] == "failed" || pv["status"] == "completed" {
+                final_job = pv;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(final_job["status"], "failed", "cross job expected failed: {final_job}");
+        assert!(
+            final_job["error"].as_str().unwrap_or("").contains("dense_permits = 0"),
+            "cross job error: {final_job}"
+        );
+
+        srv.abort();
+        drop(st);
+    }
+
+    // 7. `dense_arena_max_mb` wired to Arenas + dense budget exceeded returns clean 422!
+    {
+        let small = generate_synthetic(&SynthConfig {
+            node_count: 80,
+            avg_degree: 6.0,
+            hub_count: 0,
+            seed: 88,
+            include_attrs: false,
+            dataset: "dense-cap".into(),
+            schema: None,
+        });
+        let small_path = dir.join("small_cap.rgraph");
+        write_snapshot(&small, &small_path).expect("write small_cap");
+
+        let mut cfg = Config::new("127.0.0.1:0".parse().unwrap(), small_path, Vec::new());
+        cfg.allow_anonymous = true;
+        cfg.audit = AuditSink::Discard;
+        cfg.sparse_permits = Some(2);
+        cfg.dense_permits = Some(1);
+        cfg.sparse_max_cap = Some(16);
+        cfg.dense_arena_max_bytes = Some(1 << 20);
+        let st = State::load(cfg).expect("load dense_arena_max_mb");
+        // Verify tight dense budget triggers clean 422 `dense_budget_exceeded` and never panics.
+        st.arenas.set_max_dense_bytes(64);
+        let listener = bind(&st).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn({
+            let s = Arc::clone(&st);
+            async move {
+                let _ = serve(s, listener).await;
+            }
+        });
+        let r = send_http(
+            addr,
+            "POST",
+            "/paths/pair",
+            None,
+            Some(r##"{"source":"#0","target":"#79","maxHops":6,"costCap":50.0}"##),
+        )
+        .await;
+        assert_eq!(r.status, 422, "expected 422 dense_budget_exceeded: {}", r.body);
+        assert!(r.body.contains("dense_budget_exceeded"), "{}", r.body);
+        srv.abort();
+        drop(st);
+    }
+
+    // 8. O(1) pre-open rejection on POST /admin/reload: even with `verifyChecksums: true` and a
+    //    corrupted payload byte past the header/directory, an oversized snapshot MUST fail with
+    //    507 `out_of_memory` from the O(1) `inspect_snapshot` pre-check BEFORE checksum scanning!
+    {
+        let mut corrupt_v2 = fs::read(&v2_path).expect("read v2");
+        let last_idx = corrupt_v2.len() - 1;
+        corrupt_v2[last_idx] ^= 0xFF;
+        let corrupt_v2_path = dir.join("corrupt_v2.rgraph");
+        fs::write(&corrupt_v2_path, &corrupt_v2).expect("write corrupt_v2");
+
+        let st = State::load(make_reload_cfg(ReloadStrategy::DoubleBuffer, StorageMode::Ram, tight_limit))
+            .expect("load double_buffer for pre-open reload check");
+        let listener = bind(&st).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn({
+            let s = Arc::clone(&st);
+            async move {
+                let _ = serve(s, listener).await;
+            }
+        });
+        let r = send_http(
+            addr,
+            "POST",
+            "/admin/reload",
+            Some(admin_tok),
+            Some(r#"{"path":"corrupt_v2.rgraph","verifyChecksums":true}"#),
+        )
+        .await;
+        assert_eq!(
+            r.status, 507,
+            "O(1) pre-open MemoryPlan check must reject with 507 before full CRC scan: {}",
+            r.body
+        );
+        assert!(r.body.contains("out_of_memory"), "{}", r.body);
+        srv.abort();
+        drop(st);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

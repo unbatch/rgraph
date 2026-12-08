@@ -169,7 +169,7 @@ impl Ball {
         self.frontier
             .iter()
             .filter(|&&u| u == self.root || (u != self.other && !gv.relay_blocked(u)))
-            .map(|&u| gv.arcs(u).len() + gv.delta().map_or(0, |d| d.delta_arcs(u).len()))
+            .map(|&u| gv.row_arc_count(u) + gv.delta().map_or(0, |d| d.delta_arcs(u).len()))
             .sum()
     }
 
@@ -184,28 +184,33 @@ impl Ball {
             if !at_root && (u == self.other || gv.relay_blocked(u)) {
                 continue;
             }
-            for arc in gv.arcs(u) {
+            let mut aborted = false;
+            gv.graph().for_each_arc(u, |v, code, arc| {
                 if !budget.table() {
                     self.complete = false;
+                    aborted = true;
                     return false;
                 }
-                let v = gv.arc_target(arc);
                 if v == u {
-                    continue;
+                    return true;
                 }
                 let allowed = if self.is_forward {
-                    gv.hop_allowed(u, v, arc, at_root, v == self.other)
+                    gv.hop_allowed_decoded(u, v, code, arc, at_root, v == self.other)
                 } else {
                     // Walking backwards from `u` toward `v` represents forward hop `v -> u`.
-                    gv.hop_allowed_reverse(u, v, arc, v == self.other, at_root)
+                    gv.hop_allowed_reverse_decoded(u, v, code, arc, v == self.other, at_root)
                 };
                 if !allowed {
-                    continue;
+                    return true;
                 }
                 if let Slot::Vacant(slot) = self.dist.entry(v) {
                     slot.insert(next_depth);
                     next_frontier.push(v);
                 }
+                true
+            });
+            if aborted {
+                return false;
             }
             if let Some(delta) = gv.delta() {
                 for darc in delta.delta_arcs(u) {
@@ -490,46 +495,51 @@ fn enumerate_exact_length<F: HopFilter, P: PathFilter + ?Sized>(
                 continue;
             }
             let mut edges_out: Vec<(NodeId, EdgeTypeId, bool, f64)> = Vec::new();
-            for arc in gv.arcs(u) {
+            let mut aborted = false;
+            gv.graph().for_each_arc(u, |v, code, arc| {
                 if !budget.walk() {
                     *truncated = true;
-                    return;
+                    aborted = true;
+                    return false;
                 }
-                let v = gv.arc_target(arc);
                 if v == u {
-                    continue;
+                    return true;
                 }
                 if step + 1 == l {
                     if v != target {
-                        continue;
+                        return true;
                     }
                 } else {
                     if v == source || v == target {
-                        continue;
+                        return true;
                     }
                     // Prune using reverse ball if within its complete radius.
                     if rev.complete && remaining_after <= rev.depth {
                         if rev.get(v).is_none_or(|rd| rd > remaining_after) {
-                            continue;
+                            return true;
                         }
                     } else if let Some(rd) = rev.get(v)
                         && rd > remaining_after
                     {
-                        continue;
+                        return true;
                     }
                     // Prune using forward ball if within its complete radius.
                     if fwd.complete && (step as u8 + 1) <= fwd.depth && fwd.get(v).is_none_or(|fd| fd > step as u8 + 1)
                     {
-                        continue;
+                        return true;
                     }
                 }
-                if !gv.hop_allowed(u, v, arc, u == source, v == target) {
-                    continue;
+                if !gv.hop_allowed_decoded(u, v, code, arc, u == source, v == target) {
+                    return true;
                 }
-                let t = gv.arc_type(arc);
-                let is_fwd = gv.arc_forward(arc);
-                let w = gv.arc_weight(u, arc);
+                let t = code & crate::graph::TYPE_MASK;
+                let is_fwd = (code & crate::graph::FORWARD) != 0;
+                let w = gv.arc_weight_decoded(u, v, code, arc);
                 edges_out.push((v, t, is_fwd, w));
+                true
+            });
+            if aborted {
+                return;
             }
             if let Some(delta) = gv.delta() {
                 for darc in delta.delta_arcs(u) {
@@ -696,25 +706,30 @@ fn build_target_adj<F: HopFilter>(
     target: NodeId,
     budget: &mut Budget<'_>,
 ) -> Option<TargetAdjMap> {
-    if gv.has_delta() || gv.arcs(target).len() > PATTERN_ADJ_LIMIT {
+    if gv.has_delta() || gv.row_arc_count(target) > PATTERN_ADJ_LIMIT {
         return None;
     }
     let mut map: TargetAdjMap = FastMap::default();
-    for arc_vu in gv.arcs(target) {
+    let mut aborted = false;
+    gv.graph().for_each_arc(target, |u, code_vu, arc_vu| {
         if !budget.table() {
-            return None;
+            aborted = true;
+            return false;
         }
-        let u = gv.arc_target(arc_vu);
         if u == target {
-            continue;
+            return true;
         }
-        if !gv.hop_allowed_reverse(target, u, arc_vu, u == source, true) {
-            continue;
+        if !gv.hop_allowed_reverse_decoded(target, u, code_vu, arc_vu, u == source, true) {
+            return true;
         }
-        let edge_type = gv.arc_type(arc_vu);
-        let forward = !gv.arc_forward(arc_vu);
-        let w = gv.reverse_arc_weight(target, arc_vu);
+        let edge_type = code_vu & crate::graph::TYPE_MASK;
+        let forward = (code_vu & crate::graph::FORWARD) == 0;
+        let w = gv.reverse_arc_weight_decoded(target, u, code_vu, arc_vu);
         map.entry(u).or_default().push((edge_type, forward, w));
+        true
+    });
+    if aborted {
+        return None;
     }
     for arcs in map.values_mut() {
         if arcs.len() > 1 {
@@ -739,8 +754,8 @@ fn run_pattern<F: HopFilter, P: PathFilter + ?Sized>(
 ) {
     let swapped = gv.is_reversible()
         && path_filter.is_symmetric()
-        && gv.arcs(source).len() > PATTERN_ADJ_LIMIT
-        && gv.arcs(target).len() <= PATTERN_ADJ_LIMIT;
+        && gv.row_arc_count(source) > PATTERN_ADJ_LIMIT
+        && gv.row_arc_count(target) <= PATTERN_ADJ_LIMIT;
     let (src, dst) = if swapped { (target, source) } else { (source, target) };
 
     let target_adj = build_target_adj(gv, src, dst, budget);
@@ -858,37 +873,44 @@ fn dfs_pattern<F: HopFilter, P: PathFilter + ?Sized>(
 
     // Collect deduplicated parallel arcs of same (v, edge_type) per step.
     let mut step_arcs: Vec<(NodeId, EdgeTypeId, bool, f64)> = Vec::new();
-    for arc in gv.arcs(u) {
+    let mut aborted = false;
+    gv.graph().for_each_arc(u, |v, code, arc| {
         if !budget.walk() {
             out.truncated = true;
-            return;
+            aborted = true;
+            return false;
         }
-        let v = gv.arc_target(arc);
         if v == u {
-            continue;
+            return true;
         }
         if v == target {
             if depth + 1 < min_hops {
-                continue;
+                return true;
             }
         } else {
             if rem_after == 0 || nodes.contains(&v) {
-                continue;
+                return true;
             }
             if rev.complete && rem_after <= rev.depth {
                 if rev.get(v).is_none_or(|rd| rd > rem_after) {
-                    continue;
+                    return true;
                 }
             } else if let Some(rd) = rev.get(v)
                 && rd > rem_after
             {
-                continue;
+                return true;
             }
         }
-        if !gv.hop_allowed(u, v, arc, at_source, v == target) {
-            continue;
+        if !gv.hop_allowed_decoded(u, v, code, arc, at_source, v == target) {
+            return true;
         }
-        step_arcs.push((v, gv.arc_type(arc), gv.arc_forward(arc), gv.arc_weight(u, arc)));
+        let et = code & crate::graph::TYPE_MASK;
+        let fwd = (code & crate::graph::FORWARD) != 0;
+        step_arcs.push((v, et, fwd, gv.arc_weight_decoded(u, v, code, arc)));
+        true
+    });
+    if aborted {
+        return;
     }
     if let Some(delta) = gv.delta() {
         for darc in delta.delta_arcs(u) {

@@ -322,6 +322,16 @@ def _mermaid_escape(text: str) -> str:
     )
 
 
+def _validate_max_dense_bytes(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"max_dense_bytes must be a non-negative int or None, got {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"max_dense_bytes must be non-negative, got {value}")
+    return value
+
+
 class Snapshot:
     """Zero-copy memory-mapped or in-memory RGRAPH01 graph snapshot."""
 
@@ -329,15 +339,31 @@ class Snapshot:
         self._native = native
 
     @classmethod
-    def open(cls, path: str, *, verify: bool = False) -> "Snapshot":
+    def open(
+        cls,
+        path: str,
+        *,
+        verify: bool = False,
+        verify_mode: str = "structural",
+        max_dense_bytes: int | None = None,
+    ) -> "Snapshot":
         """Map an RGRAPH01 snapshot file zero-copy from disk."""
-        return cls(_rgraph._NativeSnapshot.open(str(path), verify))
+        cap = _validate_max_dense_bytes(max_dense_bytes)
+        return cls(_rgraph._NativeSnapshot.open(str(path), verify, verify_mode, cap))
 
     @classmethod
-    def from_bytes(cls, data: bytes | bytearray | memoryview, *, verify: bool = False) -> "Snapshot":
+    def from_bytes(
+        cls,
+        data: bytes | bytearray | memoryview,
+        *,
+        verify: bool = False,
+        verify_mode: str = "structural",
+        max_dense_bytes: int | None = None,
+    ) -> "Snapshot":
         """Load an RGRAPH01 snapshot from an in-memory bytes buffer."""
+        cap = _validate_max_dense_bytes(max_dense_bytes)
         raw = data if isinstance(data, bytes) else bytes(data)
-        return cls(_rgraph._NativeSnapshot.from_bytes(raw, verify))
+        return cls(_rgraph._NativeSnapshot.from_bytes(raw, verify, verify_mode, cap))
 
     @classmethod
     def from_arrow(
@@ -381,6 +407,14 @@ class Snapshot:
     def warm(self) -> None:
         """Prefault hot CSR arrays into OS page cache."""
         self._native.warm()
+
+    def warm_hybrid(self) -> None:
+        """Advise random access on large CSR sections and prefault only tiny index headers."""
+        self._native.warm_hybrid()
+
+    def clear_searchers(self) -> None:
+        """Drop all idle pooled Searcher arenas to reclaim memory immediately."""
+        self._native.clear_searchers()
 
     def save(self, path: str) -> int:
         """Atomically serialize this snapshot to an RGRAPH01 binary file."""

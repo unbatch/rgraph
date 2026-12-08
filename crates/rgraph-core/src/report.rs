@@ -198,6 +198,7 @@ pub fn render_snapshot_info(info: &SnapshotInfo) -> String {
     let _ = writeln!(out, "Nodes           : {}", info.provenance.node_count);
     let _ = writeln!(out, "Edges           : {}", info.provenance.edge_count);
     let _ = writeln!(out, "Sorted CSR      : {}", info.sorted_csr);
+    let _ = writeln!(out, "Compressed CSR  : {}", info.compressed_csr);
     let _ = writeln!(out, "Checksum        : {}", info.checksum_algo.name());
     if let Some(hdr_cksum) = info.header_checksum {
         let _ = writeln!(out, "Header checksum : {hdr_cksum:#018x} (verified)");
@@ -279,7 +280,7 @@ pub fn snapshot_info_to_json(info: &SnapshotInfo, verified: bool) -> String {
     let mut out = String::new();
     let _ = write!(
         out,
-        "{{\"formatVersion\":{},\"dataset\":{},\"createdAt\":{},\"fileBytes\":{},\"nodeCount\":{},\"edgeCount\":{},\"sortedCsr\":{},\"checksumAlgo\":{},\"headerChecksumVerified\":{},\"hasLabelIndex\":{},\"degreePenaltyAlpha\":{},\"tieBreakEps\":{},\"symmetric\":{},\"verified\":{},\"namedHotCols\":[",
+        "{{\"formatVersion\":{},\"dataset\":{},\"createdAt\":{},\"fileBytes\":{},\"nodeCount\":{},\"edgeCount\":{},\"sortedCsr\":{},\"compressedCsr\":{},\"checksumAlgo\":{},\"headerChecksumVerified\":{},\"hasLabelIndex\":{},\"degreePenaltyAlpha\":{},\"tieBreakEps\":{},\"symmetric\":{},\"verified\":{},\"namedHotCols\":[",
         info.format_version,
         json_str(&info.provenance.dataset),
         info.provenance.created_at,
@@ -287,6 +288,7 @@ pub fn snapshot_info_to_json(info: &SnapshotInfo, verified: bool) -> String {
         info.provenance.node_count,
         info.provenance.edge_count,
         info.sorted_csr,
+        info.compressed_csr,
         json_str(info.checksum_algo.name()),
         info.header_checksum.is_some(),
         info.has_label_index,

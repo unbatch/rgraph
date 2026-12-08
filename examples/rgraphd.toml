@@ -8,10 +8,18 @@ bind = "127.0.0.1:8080"
 
 # Split sparse/dense search arena pools:
 # - `sparse_permits` (default: max(dense_permits * 4, 16)): tiny L2-resident sparse arenas.
-# - `dense_permits` / `search_permits`: bounded ~9 B/node dense spill arenas (used only on >32k spills).
+# - `dense_permits` / `search_permits`: bounded ~9 B/node dense spill arenas (set `dense_permits = 0` to disable dense).
+# - `sparse_max_cap`: optional sparse table slot ceiling (>= 16).
+# - `dense_arena_max_mb`: optional per-arena paged dense RAM cap in MiB.
 search_permits = 4
 # sparse_permits = 16
 # dense_permits = 4
+# sparse_max_cap = 65536
+# dense_arena_max_mb = 256
+# Billion-row / tight-RAM controls:
+# trusted_open = false              # true = HeaderOnly (<1ms open) for trusted immutable snapshots
+# storage_mode = "ram"              # "ram" (default) | "hybrid" (NVMe OS-paged CSR with >=25% page-cache headroom)
+# reload_strategy = "double_buffer" # "double_buffer" (default) | "evict_then_warm" (non-doubling hot reload)
 batch_permits = 2
 batch_workers = 2
 

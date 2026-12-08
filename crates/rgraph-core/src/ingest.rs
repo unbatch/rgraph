@@ -152,6 +152,22 @@ impl NodeArena {
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, format!("duplicate node key '{key}'")))
     }
 
+    pub(crate) fn insert_dense_unchecked(&mut self, label: LabelId, key: &str, name: &str) -> io::Result<NodeId> {
+        if self.len() >= (ARENA_EMPTY as usize) {
+            return Err(io::Error::new(ErrorKind::InvalidData, "node count exceeds u32::MAX - 1 limit"));
+        }
+        let id = self.labels.len() as NodeId;
+        self.key_blob.extend_from_slice(key.as_bytes());
+        self.key_off.push(self.key_blob.len() as u64);
+        if !name.is_empty() {
+            self.has_any_name = true;
+            self.name_blob.extend_from_slice(name.as_bytes());
+        }
+        self.name_off.push(self.name_blob.len() as u64);
+        self.labels.push(label);
+        Ok(id)
+    }
+
     #[must_use]
     pub fn find(&self, label: Option<LabelId>, key: &str) -> Option<NodeId> {
         if self.slots.is_empty() {
@@ -357,6 +373,17 @@ impl NodeArena {
     }
 }
 
+/// Node identifier resolution mode used by CSV/TSV/JSONL importers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IdMode {
+    /// Resolve string keys (`"key"` or `"Label:key"`) against node definitions (default).
+    #[default]
+    Key,
+    /// Pre-indexed dense `0..N-1` `u32` vertex IDs (e.g., Common Crawl `id\tkey` and `src_id\tdst_id`).
+    /// Assigns `node_id = parsed_u32` directly and bypasses key hash-joins on edge ingestion.
+    DenseU32,
+}
+
 /// Configuration for importing a graph from CSV or JSONL files.
 #[derive(Debug, Clone)]
 pub struct CsvImportConfig {
@@ -374,6 +401,10 @@ pub struct CsvImportConfig {
     /// When `true`, duplicate `(label, key)` rows in `nodes.csv`/`nodes.jsonl` are skipped
     /// (keeping the first occurrence) instead of failing.
     pub dedup_nodes: bool,
+    /// When `true`, CSV/TSV inputs contain no header line (positional columns are assumed).
+    pub no_header: bool,
+    /// Node ID mode ([`IdMode::Key`] by default, or [`IdMode::DenseU32`] for pre-indexed `0..N-1` inputs).
+    pub id_mode: IdMode,
 }
 
 impl Default for CsvImportConfig {
@@ -387,6 +418,8 @@ impl Default for CsvImportConfig {
             string_cols: Vec::new(),
             skip_dangling: false,
             dedup_nodes: false,
+            no_header: false,
+            id_mode: IdMode::Key,
         }
     }
 }
@@ -431,10 +464,23 @@ pub fn import_csv(
 
 /// Import a graph snapshot from `nodes.csv` on disk and an edge CSV stream from any [`BufRead`]
 /// (e.g. `stdin`).
-#[allow(clippy::too_many_lines)]
 pub fn import_csv_with_edges_reader<R: BufRead>(
     nodes_path: &Path,
-    mut edges_reader: R,
+    edges_reader: R,
+    schema: Option<Schema>,
+    cfg: &CsvImportConfig,
+) -> io::Result<Snapshot> {
+    let file = File::open(nodes_path)?;
+    let nodes_reader = BufReader::with_capacity(1 << 18, file);
+    import_csv_with_readers(nodes_reader, edges_reader, schema, cfg)
+}
+
+/// Import a graph snapshot from any node CSV [`BufRead`] stream and edge CSV [`BufRead`] stream
+/// (e.g., sharded/gzipped streams or `stdin`).
+#[allow(clippy::too_many_lines)]
+pub fn import_csv_with_readers<RN: BufRead, RE: BufRead>(
+    mut nodes_reader: RN,
+    mut edges_reader: RE,
     schema: Option<Schema>,
     cfg: &CsvImportConfig,
 ) -> io::Result<Snapshot> {
@@ -446,36 +492,89 @@ pub fn import_csv_with_edges_reader<R: BufRead>(
 
     // 1. Stream nodes.csv into flat NodeArena (zero per-node String allocations)
     {
-        let file = File::open(nodes_path)?;
-        let mut reader = BufReader::with_capacity(1 << 18, file);
         let mut line_no = 0usize;
-        let Some(mut headers) = read_csv_record(&mut reader, cfg.delimiter, &mut line_no)? else {
-            return Err(io::Error::new(ErrorKind::InvalidData, "nodes.csv is empty"));
+        let (col_dense_id, col_key, col_label, col_name, attr_cols) = if cfg.no_header {
+            match cfg.id_mode {
+                IdMode::DenseU32 => (Some(0usize), 1usize, Some(2usize), Some(3usize), Vec::new()),
+                IdMode::Key => (None, 0usize, Some(1usize), Some(2usize), Vec::new()),
+            }
+        } else {
+            let Some(mut headers) = read_csv_record(&mut nodes_reader, cfg.delimiter, &mut line_no)? else {
+                return Err(io::Error::new(ErrorKind::InvalidData, "nodes.csv is empty"));
+            };
+            if let Some(first) = headers.first_mut() {
+                *first = first.trim_start_matches('\u{FEFF}').to_string();
+            }
+            let (col_dense_id, col_key) = match cfg.id_mode {
+                IdMode::DenseU32 => {
+                    let cid = find_col(&headers, &["id", "node_id", "key", "node_key"]).ok_or_else(|| {
+                        io::Error::new(ErrorKind::InvalidData, "nodes.csv missing required 'id'/'key' column")
+                    })?;
+                    let ckey = find_col(&headers, &["key", "node_key", "host", "domain"]).unwrap_or(cid);
+                    (Some(cid), ckey)
+                }
+                IdMode::Key => {
+                    let ckey = find_col(&headers, &["key", "id", "node_key"]).ok_or_else(|| {
+                        io::Error::new(ErrorKind::InvalidData, "nodes.csv missing required 'key' column")
+                    })?;
+                    (None, ckey)
+                }
+            };
+            let col_label = find_col(&headers, &["label", "type", "kind"]);
+            let col_name = find_col(&headers, &["name", "display_name", "title"]);
+            let attr_cols: Vec<(usize, String, bool)> = headers
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| {
+                    Some(i) != col_dense_id && Some(i) != Some(col_key) && Some(i) != col_label && Some(i) != col_name
+                })
+                .map(|(i, h)| {
+                    let force_str = is_string_col(cfg, h);
+                    (i, h.clone(), force_str)
+                })
+                .collect();
+            (col_dense_id, col_key, col_label, col_name, attr_cols)
         };
-        if let Some(first) = headers.first_mut() {
-            *first = first.trim_start_matches('\u{FEFF}').to_string();
-        }
-        let col_key = find_col(&headers, &["key", "id", "node_key"])
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "nodes.csv missing required 'key' column"))?;
-        let col_label = find_col(&headers, &["label", "type", "kind"]);
-        let col_name = find_col(&headers, &["name", "display_name", "title"]);
-        let attr_cols: Vec<(usize, String, bool)> = headers
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| Some(i) != Some(col_key) && Some(i) != col_label && Some(i) != col_name)
-            .map(|(i, h)| {
-                let force_str = is_string_col(cfg, h);
-                (i, h.clone(), force_str)
-            })
-            .collect();
 
-        while let Some(row) = read_csv_record(&mut reader, cfg.delimiter, &mut line_no)
+        let mut is_first_row = cfg.no_header;
+        while let Some(mut row) = read_csv_record(&mut nodes_reader, cfg.delimiter, &mut line_no)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("nodes.csv:{line_no}: {e}")))?
         {
+            if is_first_row {
+                is_first_row = false;
+                if let Some(first) = row.first_mut() {
+                    *first = first.trim_start_matches('\u{FEFF}').to_string();
+                }
+            }
             if row.len() == 1 && row[0].trim().is_empty() {
                 continue;
             }
-            let key = row.get(col_key).map_or("", String::as_str).trim();
+            if let Some(cid) = col_dense_id {
+                let id_raw = row.get(cid).map_or("", String::as_str).trim();
+                let parsed_id: u32 = id_raw.parse().map_err(|e| {
+                    io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("nodes.csv:{line_no}: invalid dense u32 id '{id_raw}': {e}"),
+                    )
+                })?;
+                let expected = arena.len() as u32;
+                if parsed_id != expected {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "nodes.csv:{line_no}: dense-u32 node IDs must be sequential 0..N-1 (got {parsed_id}, expected {expected})"
+                        ),
+                    ));
+                }
+            }
+            let key_raw = row.get(col_key).map_or("", String::as_str).trim();
+            let key = if key_raw.is_empty()
+                && let Some(cid) = col_dense_id
+            {
+                row.get(cid).map_or("", String::as_str).trim()
+            } else {
+                key_raw
+            };
             if key.is_empty() {
                 return Err(io::Error::new(ErrorKind::InvalidData, format!("nodes.csv:{line_no}: empty key")));
             }
@@ -487,17 +586,24 @@ pub fn import_csv_with_edges_reader<R: BufRead>(
             let lid = resolve_or_add_label(&mut schema, lbl_name, infer)
                 .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("nodes.csv:{line_no}: {e}")))?;
             let name = col_name.and_then(|c| row.get(c)).map_or("", String::as_str).trim();
-            let Some(node_id) = arena
-                .insert_if_absent(lid, key, name)
-                .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("nodes.csv:{line_no}: {e}")))?
-            else {
-                if cfg.dedup_nodes {
-                    continue;
-                }
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!("nodes.csv:{line_no}: duplicate node '{lbl_name}:{key}'"),
-                ));
+            let node_id = if cfg.id_mode == IdMode::DenseU32 {
+                arena
+                    .insert_dense_unchecked(lid, key, name)
+                    .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("nodes.csv:{line_no}: {e}")))?
+            } else {
+                let Some(nid) = arena
+                    .insert_if_absent(lid, key, name)
+                    .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("nodes.csv:{line_no}: {e}")))?
+                else {
+                    if cfg.dedup_nodes {
+                        continue;
+                    }
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("nodes.csv:{line_no}: duplicate node '{lbl_name}:{key}'"),
+                    ));
+                };
+                nid
             };
 
             for (col_idx, attr_name, force_str) in &attr_cols {
@@ -617,65 +723,113 @@ fn stream_csv_edges<R: BufRead>(
     edge_attrs: &mut EdgeAttrsBuilder,
 ) -> io::Result<()> {
     let mut line_no = 0usize;
-    let Some(mut headers) = read_csv_record(reader, cfg.delimiter, &mut line_no)? else {
-        return Err(io::Error::new(ErrorKind::InvalidData, "edges.csv is empty"));
+    let (col_src, col_dst, col_type, col_weight, attr_cols) = if cfg.no_header {
+        (0usize, 1usize, Some(2usize), Some(3usize), Vec::new())
+    } else {
+        let Some(mut headers) = read_csv_record(reader, cfg.delimiter, &mut line_no)? else {
+            return Err(io::Error::new(ErrorKind::InvalidData, "edges.csv is empty"));
+        };
+        if let Some(first) = headers.first_mut() {
+            *first = first.trim_start_matches('\u{FEFF}').to_string();
+        }
+        let col_src = find_col(&headers, &["src", "from", "source"])
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "edges.csv missing required 'src' column"))?;
+        let col_dst = find_col(&headers, &["dst", "to", "target"])
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "edges.csv missing required 'dst' column"))?;
+        let col_type = find_col(&headers, &["type", "edge_type", "rel", "relation"]);
+        let col_weight = find_col(&headers, &["weight", "cost"]);
+        let attr_cols: Vec<(usize, String, bool)> = headers
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| {
+                Some(i) != Some(col_src) && Some(i) != Some(col_dst) && Some(i) != col_type && Some(i) != col_weight
+            })
+            .map(|(i, h)| {
+                let force_str = is_string_col(cfg, h);
+                (i, h.clone(), force_str)
+            })
+            .collect();
+        (col_src, col_dst, col_type, col_weight, attr_cols)
     };
-    if let Some(first) = headers.first_mut() {
-        *first = first.trim_start_matches('\u{FEFF}').to_string();
-    }
-    let col_src = find_col(&headers, &["src", "from", "source"])
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "edges.csv missing required 'src' column"))?;
-    let col_dst = find_col(&headers, &["dst", "to", "target"])
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "edges.csv missing required 'dst' column"))?;
-    let col_type = find_col(&headers, &["type", "edge_type", "rel", "relation"]);
-    let col_weight = find_col(&headers, &["weight", "cost"]);
-    let attr_cols: Vec<(usize, String, bool)> = headers
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| {
-            Some(i) != Some(col_src) && Some(i) != Some(col_dst) && Some(i) != col_type && Some(i) != col_weight
-        })
-        .map(|(i, h)| {
-            let force_str = is_string_col(cfg, h);
-            (i, h.clone(), force_str)
-        })
-        .collect();
 
-    while let Some(row) = read_csv_record(reader, cfg.delimiter, &mut line_no)
+    let mut is_first_row = cfg.no_header;
+    while let Some(mut row) = read_csv_record(reader, cfg.delimiter, &mut line_no)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.csv:{line_no}: {e}")))?
     {
+        if is_first_row {
+            is_first_row = false;
+            if let Some(first) = row.first_mut() {
+                *first = first.trim_start_matches('\u{FEFF}').to_string();
+            }
+        }
         if row.len() == 1 && row[0].trim().is_empty() {
             continue;
         }
         let src_raw = row.get(col_src).map_or("", String::as_str).trim();
         let dst_raw = row.get(col_dst).map_or("", String::as_str).trim();
-        let u = if auto_create_nodes {
-            arena
-                .resolve_or_insert(src_raw, schema, infer, &cfg.default_label)
-                .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.csv:{line_no}: {e}")))?
-        } else if let Some(id) = arena.resolve(src_raw, schema) {
-            id
-        } else if cfg.skip_dangling {
-            continue;
+        let (u, v) = if cfg.id_mode == IdMode::DenseU32 {
+            let u: NodeId = src_raw.parse().map_err(|e| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("edges.csv:{line_no}: invalid dense u32 src '{src_raw}': {e}"),
+                )
+            })?;
+            let v: NodeId = dst_raw.parse().map_err(|e| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("edges.csv:{line_no}: invalid dense u32 dst '{dst_raw}': {e}"),
+                )
+            })?;
+            if auto_create_nodes {
+                let need = (u.max(v) as usize).saturating_add(1);
+                if need > arena.len() {
+                    let def_lid = resolve_or_add_label(schema, &cfg.default_label, infer)
+                        .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.csv:{line_no}: {e}")))?;
+                    while arena.len() < need {
+                        let k = arena.len().to_string();
+                        arena.insert_dense_unchecked(def_lid, &k, "")?;
+                    }
+                }
+            } else if (u as usize) >= arena.len() || (v as usize) >= arena.len() {
+                if cfg.skip_dangling {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("edges.csv:{line_no}: dense edge ({u}, {v}) out of bounds for node_count={}", arena.len()),
+                ));
+            }
+            (u, v)
         } else {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                format!("edges.csv:{line_no}: unknown source node '{src_raw}'"),
-            ));
-        };
-        let v = if auto_create_nodes {
-            arena
-                .resolve_or_insert(dst_raw, schema, infer, &cfg.default_label)
-                .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.csv:{line_no}: {e}")))?
-        } else if let Some(id) = arena.resolve(dst_raw, schema) {
-            id
-        } else if cfg.skip_dangling {
-            continue;
-        } else {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                format!("edges.csv:{line_no}: unknown target node '{dst_raw}'"),
-            ));
+            let u = if auto_create_nodes {
+                arena
+                    .resolve_or_insert(src_raw, schema, infer, &cfg.default_label)
+                    .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.csv:{line_no}: {e}")))?
+            } else if let Some(id) = arena.resolve(src_raw, schema) {
+                id
+            } else if cfg.skip_dangling {
+                continue;
+            } else {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("edges.csv:{line_no}: unknown source node '{src_raw}'"),
+                ));
+            };
+            let v = if auto_create_nodes {
+                arena
+                    .resolve_or_insert(dst_raw, schema, infer, &cfg.default_label)
+                    .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.csv:{line_no}: {e}")))?
+            } else if let Some(id) = arena.resolve(dst_raw, schema) {
+                id
+            } else if cfg.skip_dangling {
+                continue;
+            } else {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("edges.csv:{line_no}: unknown target node '{dst_raw}'"),
+                ));
+            };
+            (u, v)
         };
         if u == v {
             continue;
@@ -758,10 +912,22 @@ pub fn import_jsonl(
 
 /// Import a graph snapshot from `nodes.jsonl` on disk and an edge JSONL stream from any [`BufRead`]
 /// (e.g. `stdin`).
-#[allow(clippy::too_many_lines)]
 pub fn import_jsonl_with_edges_reader<R: BufRead>(
     nodes_path: &Path,
     edges_reader: R,
+    schema: Option<Schema>,
+    cfg: &CsvImportConfig,
+) -> io::Result<Snapshot> {
+    let file = File::open(nodes_path)?;
+    let nodes_reader = BufReader::with_capacity(1 << 18, file);
+    import_jsonl_with_readers(nodes_reader, edges_reader, schema, cfg)
+}
+
+/// Import a graph snapshot from any node JSONL [`BufRead`] stream and edge JSONL [`BufRead`] stream.
+#[allow(clippy::too_many_lines)]
+pub fn import_jsonl_with_readers<RN: BufRead, RE: BufRead>(
+    nodes_reader: RN,
+    edges_reader: RE,
     schema: Option<Schema>,
     cfg: &CsvImportConfig,
 ) -> io::Result<Snapshot> {
@@ -773,9 +939,7 @@ pub fn import_jsonl_with_edges_reader<R: BufRead>(
 
     // 1. Stream nodes.jsonl into flat NodeArena
     {
-        let file = File::open(nodes_path)?;
-        let reader = BufReader::with_capacity(1 << 18, file);
-        for (idx, line_res) in reader.lines().enumerate() {
+        for (idx, line_res) in nodes_reader.lines().enumerate() {
             let line_no = idx + 1;
             let raw = line_res?;
             let line = if line_no == 1 { raw.trim_start_matches('\u{FEFF}') } else { raw.as_str() };
@@ -785,6 +949,26 @@ pub fn import_jsonl_with_edges_reader<R: BufRead>(
             }
             let obj = parse_json_object(trimmed)
                 .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("nodes.jsonl:{line_no}: {e}")))?;
+            if cfg.id_mode == IdMode::DenseU32 {
+                let id_str = obj.get_key("id").or_else(|| obj.get_key("key")).ok_or_else(|| {
+                    io::Error::new(ErrorKind::InvalidData, format!("nodes.jsonl:{line_no}: missing 'id'"))
+                })?;
+                let parsed_id: u32 = id_str.trim().parse().map_err(|e| {
+                    io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("nodes.jsonl:{line_no}: invalid dense u32 id '{id_str}': {e}"),
+                    )
+                })?;
+                let expected = arena.len() as u32;
+                if parsed_id != expected {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "nodes.jsonl:{line_no}: dense-u32 node IDs must be sequential 0..N-1 (got {parsed_id}, expected {expected})"
+                        ),
+                    ));
+                }
+            }
             let key = obj.get_key("key").or_else(|| obj.get_key("id")).ok_or_else(|| {
                 io::Error::new(ErrorKind::InvalidData, format!("nodes.jsonl:{line_no}: missing or empty 'key'"))
             })?;
@@ -792,17 +976,24 @@ pub fn import_jsonl_with_edges_reader<R: BufRead>(
             let lid = resolve_or_add_label(&mut schema, lbl_name, infer)
                 .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("nodes.jsonl:{line_no}: {e}")))?;
             let name = obj.get_str("name").unwrap_or("");
-            let Some(node_id) = arena
-                .insert_if_absent(lid, &key, name)
-                .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("nodes.jsonl:{line_no}: {e}")))?
-            else {
-                if cfg.dedup_nodes {
-                    continue;
-                }
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!("nodes.jsonl:{line_no}: duplicate node '{lbl_name}:{key}'"),
-                ));
+            let node_id = if cfg.id_mode == IdMode::DenseU32 {
+                arena
+                    .insert_dense_unchecked(lid, &key, name)
+                    .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("nodes.jsonl:{line_no}: {e}")))?
+            } else {
+                let Some(nid) = arena
+                    .insert_if_absent(lid, &key, name)
+                    .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("nodes.jsonl:{line_no}: {e}")))?
+                else {
+                    if cfg.dedup_nodes {
+                        continue;
+                    }
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("nodes.jsonl:{line_no}: duplicate node '{lbl_name}:{key}'"),
+                    ));
+                };
+                nid
             };
 
             for (k, v) in &obj.fields {
@@ -957,33 +1148,78 @@ fn stream_jsonl_edges<R: BufRead>(
             obj.get_key("dst").or_else(|| obj.get_key("to")).or_else(|| obj.get_key("target")).ok_or_else(|| {
                 io::Error::new(ErrorKind::InvalidData, format!("edges.jsonl:{line_no}: missing 'dst'"))
             })?;
-        let u = if auto_create_nodes {
-            arena
-                .resolve_or_insert(&src_raw, schema, infer, &cfg.default_label)
-                .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.jsonl:{line_no}: {e}")))?
-        } else if let Some(id) = arena.resolve(&src_raw, schema) {
-            id
-        } else if cfg.skip_dangling {
-            continue;
+        let (u, v) = if cfg.id_mode == IdMode::DenseU32 {
+            let u: NodeId = src_raw.trim().parse().map_err(|e| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("edges.jsonl:{line_no}: invalid dense u32 src '{src_raw}': {e}"),
+                )
+            })?;
+            let v: NodeId = dst_raw.trim().parse().map_err(|e| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("edges.jsonl:{line_no}: invalid dense u32 dst '{dst_raw}': {e}"),
+                )
+            })?;
+            if auto_create_nodes {
+                let need =
+                    (u.max(v) as usize).checked_add(1).filter(|&n| n < NodeId::MAX as usize).ok_or_else(|| {
+                        io::Error::new(
+                            ErrorKind::InvalidData,
+                            format!("edges.jsonl:{line_no}: dense node_count exceeds u32::MAX - 1"),
+                        )
+                    })?;
+                if need > arena.len() {
+                    let def_lid = resolve_or_add_label(schema, &cfg.default_label, infer)
+                        .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.jsonl:{line_no}: {e}")))?;
+                    while arena.len() < need {
+                        let k = arena.len().to_string();
+                        arena.insert_dense_unchecked(def_lid, &k, "")?;
+                    }
+                }
+            } else if (u as usize) >= arena.len() || (v as usize) >= arena.len() {
+                if cfg.skip_dangling {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "edges.jsonl:{line_no}: dense edge ({u}, {v}) out of bounds for node_count={}",
+                        arena.len()
+                    ),
+                ));
+            }
+            (u, v)
         } else {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                format!("edges.jsonl:{line_no}: unknown source '{src_raw}'"),
-            ));
-        };
-        let v = if auto_create_nodes {
-            arena
-                .resolve_or_insert(&dst_raw, schema, infer, &cfg.default_label)
-                .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.jsonl:{line_no}: {e}")))?
-        } else if let Some(id) = arena.resolve(&dst_raw, schema) {
-            id
-        } else if cfg.skip_dangling {
-            continue;
-        } else {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                format!("edges.jsonl:{line_no}: unknown target '{dst_raw}'"),
-            ));
+            let u = if auto_create_nodes {
+                arena
+                    .resolve_or_insert(&src_raw, schema, infer, &cfg.default_label)
+                    .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.jsonl:{line_no}: {e}")))?
+            } else if let Some(id) = arena.resolve(&src_raw, schema) {
+                id
+            } else if cfg.skip_dangling {
+                continue;
+            } else {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("edges.jsonl:{line_no}: unknown source '{src_raw}'"),
+                ));
+            };
+            let v = if auto_create_nodes {
+                arena
+                    .resolve_or_insert(&dst_raw, schema, infer, &cfg.default_label)
+                    .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.jsonl:{line_no}: {e}")))?
+            } else if let Some(id) = arena.resolve(&dst_raw, schema) {
+                id
+            } else if cfg.skip_dangling {
+                continue;
+            } else {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("edges.jsonl:{line_no}: unknown target '{dst_raw}'"),
+                ));
+            };
+            (u, v)
         };
         if u == v {
             continue;

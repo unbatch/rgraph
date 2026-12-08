@@ -9,7 +9,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
 use rgraph_service::mcp::{self, McpContext, McpLimits};
-use rgraph_service::{AuditSink, Config, GraphConfig, State, is_valid_graph_name};
+use rgraph_service::{AuditSink, Config, GraphConfig, State, StorageMode, is_valid_graph_name};
 
 /// Maximum bytes read for a single newline-delimited JSON-RPC stdio line (1 MiB).
 const MAX_MCP_LINE_BYTES: usize = 1 << 20;
@@ -25,6 +25,13 @@ OPTIONS:
   --profile <name>       Default query profile (default: default)
   --accelerate-profiles <P1,P2> Comma-separated profiles to pre-materialize in RAM
   --accelerate-max-mb <mb> Optional RAM budget in MiB for profile accelerators; 0 disables
+  --trusted-open         Open snapshots with HeaderOnly verification (<1ms)
+  --storage-mode <mode>  Snapshot residency: ram (default) | hybrid
+  --sparse-permits <n>   High-concurrency sparse arena permits
+  --dense-permits <n>    Bounded dense spill arena permits; 0 disables dense
+  --sparse-max-cap <n>   Sparse arena table slot ceiling >= 16
+  --dense-arena-max-mb <mb> Per-arena paged dense RAM cap in MiB
+  --memory-limit-mb <mb> Explicit process memory limit in MiB
   --max-nodes <n>        Maximum nodes/entities/bridges per tool call (default: 50)
   --max-paths <n>        Maximum paths/cycles per tool call (default: 10)
   -V, --version          Print version and exit
@@ -82,6 +89,7 @@ fn parse_csv_profiles(raw: &str) -> Vec<String> {
     out
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_args(args: &[String]) -> Result<McpCli, String> {
     let args = normalize_args(args);
     let mut snapshot: Option<PathBuf> = None;
@@ -89,6 +97,13 @@ fn parse_args(args: &[String]) -> Result<McpCli, String> {
     let mut profile: Option<String> = None;
     let mut accelerate_profiles: Vec<String> = Vec::new();
     let mut accelerate_max_mb: Option<u64> = None;
+    let mut trusted_open = false;
+    let mut storage_mode = StorageMode::Ram;
+    let mut sparse_permits: Option<usize> = None;
+    let mut dense_permits: Option<usize> = None;
+    let mut sparse_max_cap: Option<usize> = None;
+    let mut dense_arena_max_mb: Option<u64> = None;
+    let mut memory_limit_mb: Option<u64> = None;
     let mut limits = McpLimits::default();
 
     let mut i = 0;
@@ -117,6 +132,49 @@ fn parse_args(args: &[String]) -> Result<McpCli, String> {
                 let s = args.get(i).ok_or("--accelerate-max-mb requires a non-negative integer")?;
                 accelerate_max_mb =
                     Some(s.parse::<u64>().map_err(|e| format!("invalid --accelerate-max-mb '{s}': {e}"))?);
+            }
+            "--trusted-open" => trusted_open = true,
+            "--storage-mode" => {
+                i += 1;
+                let s = args.get(i).ok_or("--storage-mode requires 'ram' or 'hybrid'")?;
+                storage_mode = StorageMode::parse(s)?;
+            }
+            "--sparse-permits" => {
+                i += 1;
+                let s = args.get(i).ok_or("--sparse-permits requires a positive integer")?;
+                sparse_permits = Some(parse_pos_usize(s, "--sparse-permits")?);
+            }
+            "--dense-permits" => {
+                i += 1;
+                let s = args.get(i).ok_or("--dense-permits requires a non-negative integer")?;
+                dense_permits = Some(s.parse::<usize>().map_err(|e| format!("invalid --dense-permits '{s}': {e}"))?);
+            }
+            "--sparse-max-cap" => {
+                i += 1;
+                let s = args.get(i).ok_or("--sparse-max-cap requires an integer >= 16")?;
+                let cap = s.parse::<usize>().map_err(|e| format!("invalid --sparse-max-cap '{s}': {e}"))?;
+                if cap < 16 {
+                    return Err("--sparse-max-cap must be >= 16".to_string());
+                }
+                sparse_max_cap = Some(cap);
+            }
+            "--dense-arena-max-mb" => {
+                i += 1;
+                let s = args.get(i).ok_or("--dense-arena-max-mb requires a positive integer")?;
+                let v = s.parse::<u64>().map_err(|e| format!("invalid --dense-arena-max-mb '{s}': {e}"))?;
+                if v == 0 {
+                    return Err("--dense-arena-max-mb must be >= 1".to_string());
+                }
+                dense_arena_max_mb = Some(v);
+            }
+            "--memory-limit-mb" => {
+                i += 1;
+                let s = args.get(i).ok_or("--memory-limit-mb requires a positive integer")?;
+                let v = s.parse::<u64>().map_err(|e| format!("invalid --memory-limit-mb '{s}': {e}"))?;
+                if v == 0 {
+                    return Err("--memory-limit-mb must be >= 1".to_string());
+                }
+                memory_limit_mb = Some(v);
             }
             "--max-nodes" => {
                 i += 1;
@@ -152,18 +210,31 @@ fn parse_args(args: &[String]) -> Result<McpCli, String> {
     if let Some(mb) = accelerate_max_mb {
         cfg.accelerate_max_bytes = Some(mb.saturating_mul(1 << 20));
     }
+    cfg.trusted_open = trusted_open;
+    cfg.storage_mode = storage_mode;
+    cfg.sparse_permits = sparse_permits;
+    cfg.dense_permits = dense_permits;
+    cfg.sparse_max_cap = sparse_max_cap;
+    cfg.dense_arena_max_bytes = dense_arena_max_mb.map(|mb| mb.saturating_mul(1 << 20));
+    if let Some(mb) = memory_limit_mb {
+        cfg.memory_limit = Some(mb.saturating_mul(1 << 20));
+    }
 
     if !graphs.is_empty() {
         if snapshot.is_some() && !graphs.iter().any(|(n, _)| n == "default") {
             let mut def_gc = GraphConfig::new("default", default_snap);
             def_gc.default_profile.clone_from(&cfg.default_profile);
             def_gc.accelerate_profiles.clone_from(&cfg.accelerate_profiles);
+            def_gc.trusted_open = cfg.trusted_open;
+            def_gc.storage_mode = cfg.storage_mode;
             cfg.graphs.insert("default".to_string(), def_gc);
         }
         for (name, path) in graphs {
             let mut gc = GraphConfig::new(name.clone(), path);
             gc.default_profile.clone_from(&cfg.default_profile);
             gc.accelerate_profiles.clone_from(&cfg.accelerate_profiles);
+            gc.trusted_open = cfg.trusted_open;
+            gc.storage_mode = cfg.storage_mode;
             cfg.graphs.insert(name, gc);
         }
     }
@@ -317,6 +388,26 @@ mod tests {
         assert!(parse_args(&[]).is_err());
         let zero: Vec<String> = ["--snapshot", "a.rgraph", "--max-nodes", "0"].into_iter().map(String::from).collect();
         assert!(parse_args(&zero).is_err());
+
+        let m1c_args: Vec<String> = [
+            "--snapshot=a.rgraph",
+            "--trusted-open",
+            "--storage-mode=hybrid",
+            "--dense-permits=0",
+            "--sparse-max-cap=16384",
+            "--dense-arena-max-mb=64",
+            "--memory-limit-mb=4096",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let m1c = parse_args(&m1c_args).expect("m1c mcp args");
+        assert!(m1c.config.trusted_open);
+        assert_eq!(m1c.config.storage_mode, StorageMode::Hybrid);
+        assert_eq!(m1c.config.effective_dense_permits(), 0);
+        assert_eq!(m1c.config.sparse_max_cap, Some(16384));
+        assert_eq!(m1c.config.dense_arena_max_bytes, Some(64 << 20));
+        assert_eq!(m1c.config.memory_limit, Some(4096 << 20));
     }
 
     #[test]

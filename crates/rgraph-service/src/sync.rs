@@ -24,11 +24,16 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use rgraph_core::pack::{open_snapshot, open_snapshot_verified};
+use rgraph_core::pack::{
+    OpenOptions, VerifyMode, inspect_snapshot, open_snapshot_verified, open_snapshot_with_options,
+};
 
 use super::dto::SnapshotOut;
 use super::memory::MemoryPlan;
-use super::{GraphSlot, Loaded, State, build_accelerators, validate_accelerate_profiles};
+use super::{
+    GraphSlot, Loaded, ReloadStrategy, State, StorageMode, build_accelerators, check_dataset_hot_quota_bytes,
+    validate_accelerate_profiles, validate_accelerate_profiles_schema,
+};
 
 static SYNC_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1132,23 +1137,97 @@ async fn sync_dataset_inner(
     // so concurrent multi-dataset reloads/syncs cannot race past `memory_limit`.
     let mem_guard = state.reload_mem_lock.lock().await;
 
+    let reload_strategy = state.config.reload_strategy;
+    let storage_mode = slot.config.storage_mode;
     let sparse_permits = state.config.effective_sparse_permits();
     let dense_permits = state.config.effective_dense_permits();
+    let sparse_max_cap = state.config.sparse_max_cap;
+    let dense_arena_max_bytes = state.config.dense_arena_max_bytes;
     let results_budget = state.config.max_results_bytes;
     let mem_limit = state.memory_limit;
-    let existing_total_hot = state.total_hot_bytes();
+    let existing_planned_hot = state.planned_hot_bytes();
+    let has_hybrid = state.has_hybrid_graph();
+    let old_loaded_cur = slot.loaded();
+    let old_slot_hot = match storage_mode {
+        StorageMode::Ram => old_loaded_cur.snapshot.hot_bytes() as u64,
+        StorageMode::Hybrid => MemoryPlan::hybrid_index_bytes_for_snapshot(&old_loaded_cur.snapshot),
+    };
+    let old_slot_accel = old_loaded_cur.accelerator_bytes as u64;
+    drop(old_loaded_cur);
     let existing_max_nodes = state.max_node_count();
+    let other_max_nodes = state.max_node_count_excluding(&slot.name);
+    let active_comp_bytes = state.components_reserved_bytes() as u64;
     let slot_for_check = Arc::clone(&slot);
     let verify_path = rgraph_guard.path().to_path_buf();
 
     let verify_res = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        // O(1) header-only pre-check so oversized synced snapshots fail immediately before full
+        // file verification faults/hashes gigabytes of pages.
+        let pre_info = inspect_snapshot(&verify_path, false)?;
+        let pre_full_hot = MemoryPlan::hot_bytes_from_info(&pre_info);
+        check_dataset_hot_quota_bytes(&slot_for_check.name, slot_for_check.config.max_hot_bytes, pre_full_hot)?;
+        validate_accelerate_profiles_schema(
+            &slot_for_check.name,
+            &pre_info.schema,
+            &slot_for_check.config.accelerate_profiles,
+        )?;
+        let pre_slot_hot = match storage_mode {
+            StorageMode::Ram => pre_full_hot,
+            StorageMode::Hybrid => MemoryPlan::hybrid_index_bytes_from_info(&pre_info),
+        };
+        let pre_nodes = pre_info.provenance.node_count as usize;
+        let (pre_base_hot, pre_max_nodes) = match reload_strategy {
+            ReloadStrategy::DoubleBuffer => {
+                (existing_planned_hot.saturating_add(pre_slot_hot), existing_max_nodes.max(pre_nodes))
+            }
+            ReloadStrategy::EvictThenWarm => (
+                existing_planned_hot
+                    .saturating_sub(old_slot_hot.saturating_add(old_slot_accel))
+                    .saturating_add(pre_slot_hot),
+                other_max_nodes.max(pre_nodes),
+            ),
+        };
+        let pre_plan = MemoryPlan::estimate_configured(
+            pre_base_hot,
+            pre_max_nodes,
+            sparse_permits,
+            dense_permits,
+            sparse_max_cap,
+            dense_arena_max_bytes,
+            results_budget,
+            has_hybrid,
+        );
+        pre_plan.check_with_reserved(mem_limit, active_comp_bytes)?;
+
         let snap = open_snapshot_verified(&verify_path, true)?;
         slot_for_check.check_hot_quota(&snap)?;
         validate_accelerate_profiles(&slot_for_check.name, &snap, &slot_for_check.config.accelerate_profiles)?;
-        let max_nodes = existing_max_nodes.max(snap.graph.node_count());
-        let total_hot = existing_total_hot.saturating_add(snap.hot_bytes() as u64);
-        let plan = MemoryPlan::estimate_bytes(total_hot, max_nodes, sparse_permits, dense_permits, results_budget);
-        plan.check(mem_limit)?;
+        let new_slot_hot = match storage_mode {
+            StorageMode::Ram => snap.hot_bytes() as u64,
+            StorageMode::Hybrid => MemoryPlan::hybrid_index_bytes_for_snapshot(&snap),
+        };
+        let (base_hot, max_nodes) = match reload_strategy {
+            ReloadStrategy::DoubleBuffer => {
+                (existing_planned_hot.saturating_add(new_slot_hot), existing_max_nodes.max(snap.graph.node_count()))
+            }
+            ReloadStrategy::EvictThenWarm => (
+                existing_planned_hot
+                    .saturating_sub(old_slot_hot.saturating_add(old_slot_accel))
+                    .saturating_add(new_slot_hot),
+                other_max_nodes.max(snap.graph.node_count()),
+            ),
+        };
+        let plan = MemoryPlan::estimate_configured(
+            base_hot,
+            max_nodes,
+            sparse_permits,
+            dense_permits,
+            sparse_max_cap,
+            dense_arena_max_bytes,
+            results_budget,
+            has_hybrid,
+        );
+        plan.check_with_reserved(mem_limit, active_comp_bytes)?;
         drop(snap);
         Ok(())
     })
@@ -1221,15 +1300,44 @@ async fn sync_dataset_inner(
     let slot_for_open = Arc::clone(&slot);
     let accel_budget = state.remaining_accel_budget_excluding(&slot.name);
     let open_res = tokio::task::spawn_blocking(move || -> io::Result<Arc<Loaded>> {
-        let snap = open_snapshot(&path_for_open)?;
+        // Freshly verified with `VerifyMode::Full` immediately above before atomic rename;
+        // open with `VerifyMode::HeaderOnly` to avoid re-scanning the entire file.
+        let snap = open_snapshot_with_options(&path_for_open, OpenOptions { verify: VerifyMode::HeaderOnly })?;
         let (accelerators, accelerator_bytes) =
             build_accelerators(&slot_for_open.name, &snap, &slot_for_open.config.accelerate_profiles, accel_budget)?;
-        let max_nodes = existing_max_nodes.max(snap.graph.node_count());
-        let total_hot = existing_total_hot.saturating_add(snap.hot_bytes() as u64);
-        let plan = MemoryPlan::estimate_bytes(total_hot, max_nodes, sparse_permits, dense_permits, results_budget)
-            .with_accelerator_bytes(accelerator_bytes as u64);
-        plan.check(mem_limit)?;
-        snap.warm();
+        let new_slot_hot = match storage_mode {
+            StorageMode::Ram => snap.hot_bytes() as u64,
+            StorageMode::Hybrid => MemoryPlan::hybrid_index_bytes_for_snapshot(&snap),
+        };
+        let (base_hot, max_nodes) = match reload_strategy {
+            ReloadStrategy::DoubleBuffer => {
+                (existing_planned_hot.saturating_add(new_slot_hot), existing_max_nodes.max(snap.graph.node_count()))
+            }
+            ReloadStrategy::EvictThenWarm => (
+                existing_planned_hot
+                    .saturating_sub(old_slot_hot.saturating_add(old_slot_accel))
+                    .saturating_add(new_slot_hot),
+                other_max_nodes.max(snap.graph.node_count()),
+            ),
+        };
+        let plan = MemoryPlan::estimate_configured(
+            base_hot,
+            max_nodes,
+            sparse_permits,
+            dense_permits,
+            sparse_max_cap,
+            dense_arena_max_bytes,
+            results_budget,
+            has_hybrid,
+        )
+        .with_accelerator_bytes(accelerator_bytes as u64);
+        plan.check_with_reserved(mem_limit, active_comp_bytes)?;
+        if reload_strategy == ReloadStrategy::DoubleBuffer {
+            match storage_mode {
+                StorageMode::Ram => snap.warm(),
+                StorageMode::Hybrid => snap.warm_hybrid(),
+            }
+        }
         Ok(Arc::new(Loaded { snapshot: Arc::new(snap), path: path_for_open, accelerators, accelerator_bytes }))
     })
     .await;
@@ -1260,7 +1368,22 @@ async fn sync_dataset_inner(
     let _ = final_guard.disarm();
 
     let snap_out = SnapshotOut::from_loaded(&new_loaded);
-    slot.swap_loaded(new_loaded);
+    let new_snap_for_warm = Arc::clone(&new_loaded.snapshot);
+    let old_loaded = slot.swap_loaded(new_loaded);
+    if reload_strategy == ReloadStrategy::EvictThenWarm {
+        let _ = tokio::task::spawn_blocking(move || {
+            let old_path = old_loaded.path.clone();
+            drop(old_loaded);
+            rgraph_core::region::evict_file_cache(&old_path);
+            match storage_mode {
+                StorageMode::Ram => new_snap_for_warm.warm(),
+                StorageMode::Hybrid => new_snap_for_warm.warm_hybrid(),
+            }
+        })
+        .await;
+    } else {
+        drop(old_loaded);
+    }
     let peak_nodes = state.max_node_count();
     drop(mem_guard);
 

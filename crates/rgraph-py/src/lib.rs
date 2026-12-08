@@ -17,26 +17,32 @@ use rgraph_core::attrs::{EdgeAttrs, NodeAttrs};
 use rgraph_core::delta::DeltaOverlay;
 use rgraph_core::engine::{DeltaMutation, QueryEngine, QuerySpec, delta_stats_to_json};
 use rgraph_core::graph::{CancelToken, NodeId, build_csr_with_hot_cols};
-use rgraph_core::pack::{open_snapshot_from_vec, open_snapshot_verified, write_snapshot, write_snapshot_to_vec};
+use rgraph_core::pack::{
+    OpenOptions, VerifyMode, open_snapshot_from_vec_with_options, open_snapshot_with_options, write_snapshot,
+    write_snapshot_to_vec,
+};
 use rgraph_core::report;
 use rgraph_core::schema::{EdgeTypeId, LabelId, Schema};
 use rgraph_core::search::Searcher;
 use rgraph_core::snapshot::{Provenance, Snapshot};
 
 /// Maximum number of idle [`Searcher`] arenas retained per snapshot to bound memory after bursts.
-const MAX_POOLED_SEARCHERS: usize = 64;
+const MAX_POOLED_SEARCHERS: usize = 8;
 
-/// RAII lease borrowing a reusable [`Searcher`] arena from a [`NativeSnapshot`]'s pool and
-/// returning it on drop (even across panics).
+/// RAII lease borrowing a reusable [`Searcher`] arena from a [`NativeSnapshot`]'s pool, calling
+/// [`Searcher::release`] and returning it on drop (even across panics).
 struct SearcherLease {
     pool: Arc<Mutex<Vec<Searcher>>>,
     searcher: Option<Searcher>,
 }
 
 impl SearcherLease {
-    fn acquire(pool: Arc<Mutex<Vec<Searcher>>>, node_count: usize) -> Self {
+    fn acquire(pool: Arc<Mutex<Vec<Searcher>>>, node_count: usize, max_dense_bytes: Option<usize>) -> Self {
         let existing = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
-        let searcher = existing.unwrap_or_else(|| Searcher::new(node_count));
+        let mut searcher = existing.unwrap_or_else(|| Searcher::new(node_count));
+        if let Some(cap) = max_dense_bytes {
+            searcher.set_max_dense_bytes(cap);
+        }
         Self { pool, searcher: Some(searcher) }
     }
 
@@ -47,12 +53,30 @@ impl SearcherLease {
 
 impl Drop for SearcherLease {
     fn drop(&mut self) {
-        if let Some(sc) = self.searcher.take() {
+        if let Some(mut sc) = self.searcher.take() {
+            sc.release();
             let mut guard = self.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.len() < MAX_POOLED_SEARCHERS {
                 guard.push(sc);
             }
         }
+    }
+}
+
+fn parse_verify_mode(verify: bool, verify_mode: &str) -> PyResult<VerifyMode> {
+    match verify_mode.trim().to_ascii_lowercase().as_str() {
+        "full" => Ok(VerifyMode::Full),
+        "structural" => Ok(if verify { VerifyMode::Full } else { VerifyMode::Structural }),
+        "header_only" => {
+            if verify {
+                Err(PyValueError::new_err("cannot combine verify=True with verify_mode='header_only'"))
+            } else {
+                Ok(VerifyMode::HeaderOnly)
+            }
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid verify_mode '{other}': expected 'full', 'structural', or 'header_only'"
+        ))),
     }
 }
 
@@ -77,14 +101,16 @@ struct NativeSnapshot {
     inner: Arc<Snapshot>,
     searchers: Arc<Mutex<Vec<Searcher>>>,
     delta: Arc<RwLock<Arc<DeltaOverlay>>>,
+    max_dense_bytes: Option<usize>,
 }
 
 impl NativeSnapshot {
-    fn from_snapshot(snap: Snapshot) -> Self {
+    fn from_snapshot(snap: Snapshot, max_dense_bytes: Option<usize>) -> Self {
         Self {
             inner: Arc::new(snap),
             searchers: Arc::new(Mutex::new(Vec::new())),
             delta: Arc::new(RwLock::new(Arc::new(DeltaOverlay::new()))),
+            max_dense_bytes,
         }
     }
 
@@ -97,25 +123,40 @@ impl NativeSnapshot {
 #[allow(clippy::too_many_arguments)]
 impl NativeSnapshot {
     #[staticmethod]
-    #[pyo3(signature = (path, verify = false))]
-    fn open(py: Python<'_>, path: &str, verify: bool) -> PyResult<Self> {
+    #[pyo3(signature = (path, verify = false, verify_mode = "structural", max_dense_bytes = None))]
+    fn open(
+        py: Python<'_>,
+        path: &str,
+        verify: bool,
+        verify_mode: &str,
+        max_dense_bytes: Option<usize>,
+    ) -> PyResult<Self> {
+        let mode = parse_verify_mode(verify, verify_mode)?;
         let path_owned = path.to_string();
-        let snap =
-            py.detach(move || open_snapshot_verified(Path::new(&path_owned), verify)).map_err(|e| match e.kind() {
+        let snap = py
+            .detach(move || open_snapshot_with_options(Path::new(&path_owned), OpenOptions { verify: mode }))
+            .map_err(|e| match e.kind() {
                 ErrorKind::InvalidData | ErrorKind::InvalidInput => PyValueError::new_err(e.to_string()),
                 _ => PyIOError::new_err(e.to_string()),
             })?;
-        Ok(Self::from_snapshot(snap))
+        Ok(Self::from_snapshot(snap, max_dense_bytes))
     }
 
     #[staticmethod]
-    #[pyo3(signature = (data, verify = false))]
-    fn from_bytes(py: Python<'_>, data: &[u8], verify: bool) -> PyResult<Self> {
+    #[pyo3(signature = (data, verify = false, verify_mode = "structural", max_dense_bytes = None))]
+    fn from_bytes(
+        py: Python<'_>,
+        data: &[u8],
+        verify: bool,
+        verify_mode: &str,
+        max_dense_bytes: Option<usize>,
+    ) -> PyResult<Self> {
+        let mode = parse_verify_mode(verify, verify_mode)?;
         let owned = data.to_vec();
         let snap = py
-            .detach(move || open_snapshot_from_vec(owned, verify))
+            .detach(move || open_snapshot_from_vec_with_options(owned, OpenOptions { verify: mode }))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(Self::from_snapshot(snap))
+        Ok(Self::from_snapshot(snap, max_dense_bytes))
     }
 
     #[staticmethod]
@@ -272,12 +313,23 @@ impl NativeSnapshot {
                 ))
             })
             .map_err(PyValueError::new_err)?;
-        Ok(Self::from_snapshot(snap))
+        Ok(Self::from_snapshot(snap, None))
     }
 
     fn warm(&self, py: Python<'_>) {
         let snap = Arc::clone(&self.inner);
         py.detach(move || snap.warm());
+    }
+
+    fn warm_hybrid(&self, py: Python<'_>) {
+        let snap = Arc::clone(&self.inner);
+        py.detach(move || snap.warm_hybrid());
+    }
+
+    fn clear_searchers(&self) {
+        let mut guard = self.searchers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+        guard.shrink_to_fit();
     }
 
     fn save(&self, py: Python<'_>, path: &str) -> PyResult<u64> {
@@ -406,6 +458,7 @@ impl NativeSnapshot {
     ) -> PyResult<String> {
         let snap = Arc::clone(&self.inner);
         let pool = Arc::clone(&self.searchers);
+        let max_dense_bytes = self.max_dense_bytes;
         let base_delta = self.current_delta();
         let prof = profile.map(str::to_string);
         let ojson = opts_json.map(str::to_string);
@@ -426,7 +479,7 @@ impl NativeSnapshot {
             }
             let delta = resolve_delta(&snap, &base_delta, djson.as_deref())?;
             let engine = QueryEngine::new(&snap).with_delta(&delta);
-            let mut sc = SearcherLease::acquire(pool, snap.graph.node_count());
+            let mut sc = SearcherLease::acquire(pool, snap.graph.node_count(), max_dense_bytes);
             engine.pair_json(sc.as_mut(), source, target, &spec, CancelToken::none()).map_err(|e| e.to_string())
         })
         .map_err(PyValueError::new_err)
@@ -448,6 +501,7 @@ impl NativeSnapshot {
     ) -> PyResult<String> {
         let snap = Arc::clone(&self.inner);
         let pool = Arc::clone(&self.searchers);
+        let max_dense_bytes = self.max_dense_bytes;
         let base_delta = self.current_delta();
         let prof = profile.map(str::to_string);
         let ojson = opts_json.map(str::to_string);
@@ -468,7 +522,7 @@ impl NativeSnapshot {
             }
             let delta = resolve_delta(&snap, &base_delta, djson.as_deref())?;
             let engine = QueryEngine::new(&snap).with_delta(&delta);
-            let mut sc = SearcherLease::acquire(pool, snap.graph.node_count());
+            let mut sc = SearcherLease::acquire(pool, snap.graph.node_count(), max_dense_bytes);
             engine
                 .yens_json(sc.as_mut(), source, target, k.max(1), &spec, CancelToken::none())
                 .map_err(|e| e.to_string())
@@ -612,6 +666,7 @@ impl NativeSnapshot {
     ) -> PyResult<String> {
         let snap = Arc::clone(&self.inner);
         let pool = Arc::clone(&self.searchers);
+        let max_dense_bytes = self.max_dense_bytes;
         let base_delta = self.current_delta();
         let prof = profile.map(str::to_string);
         let ojson = opts_json.map(str::to_string);
@@ -635,7 +690,7 @@ impl NativeSnapshot {
             }
             let delta = resolve_delta(&snap, &base_delta, djson.as_deref())?;
             let engine = QueryEngine::new(&snap).with_delta(&delta);
-            let mut sc = SearcherLease::acquire(pool, snap.graph.node_count());
+            let mut sc = SearcherLease::acquire(pool, snap.graph.node_count(), max_dense_bytes);
             engine.reach_json(sc.as_mut(), source, &spec, CancelToken::none()).map_err(|e| e.to_string())
         })
         .map_err(PyValueError::new_err)
@@ -657,6 +712,7 @@ impl NativeSnapshot {
     ) -> PyResult<String> {
         let snap = Arc::clone(&self.inner);
         let pool = Arc::clone(&self.searchers);
+        let max_dense_bytes = self.max_dense_bytes;
         let base_delta = self.current_delta();
         let prof = profile.map(str::to_string);
         let ojson = opts_json.map(str::to_string);
@@ -683,7 +739,7 @@ impl NativeSnapshot {
             }
             let delta = resolve_delta(&snap, &base_delta, djson.as_deref())?;
             let engine = QueryEngine::new(&snap).with_delta(&delta);
-            let mut sc = SearcherLease::acquire(pool, snap.graph.node_count());
+            let mut sc = SearcherLease::acquire(pool, snap.graph.node_count(), max_dense_bytes);
             engine.meet_json(sc.as_mut(), &seeds, &spec, CancelToken::none()).map_err(|e| e.to_string())
         })
         .map_err(PyValueError::new_err)

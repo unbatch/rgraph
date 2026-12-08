@@ -1052,6 +1052,7 @@ version = "0.1.2"
 dependencies = [
  "arrow-array",
  "arrow-schema",
+ "flate2",
  "parquet",
  "rgraph-core",
 ]

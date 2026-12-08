@@ -33,15 +33,16 @@ use super::openapi;
 use super::pool::{AcquireError, ClientSlot, Lease, SlotRefusal};
 use super::sync::{self, SyncError, SyncRequest};
 use super::{
-    ComponentsCacheEntry, GraphSlot, Loaded, State, build_accelerators, build_resolved_view, select_accelerator,
-    validate_accelerate_profiles,
+    ComponentsCacheEntry, GraphSlot, Loaded, ReloadStrategy, State, StorageMode, build_accelerators,
+    build_resolved_view, check_dataset_hot_quota_bytes, select_accelerator, validate_accelerate_profiles,
+    validate_accelerate_profiles_schema,
 };
 use rgraph_core::analytics;
 use rgraph_core::components;
 use rgraph_core::delta::{DeltaEdge, DeltaError};
 use rgraph_core::engine::{QueryEngine, QuerySpec};
 use rgraph_core::graph::{CancelToken, HopFilter, View};
-use rgraph_core::pack::open_snapshot_verified;
+use rgraph_core::pack::{OpenOptions, VerifyMode, inspect_snapshot, open_snapshot_with_options};
 use rgraph_core::schema::Profile;
 use rgraph_core::search::{Mask, Path, Potential};
 use rgraph_core::snapshot::Snapshot;
@@ -397,12 +398,31 @@ enum SparseAttempt<T, C = ()> {
     NeedsDense(C),
 }
 
+fn dense_disabled_failure() -> Failure {
+    Failure::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "dense_disabled",
+        Reject::BadRequest,
+        "query exceeded sparse arena capacity and dense arenas are disabled (dense_permits = 0); narrow maxHops/costCap or increase sparse_max_cap/dense_permits",
+    )
+}
+
+fn dense_budget_failure() -> Failure {
+    Failure::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "dense_budget_exceeded",
+        Reject::BadRequest,
+        "query exceeded dense_arena_max_mb limit; narrow maxHops/costCap or increase dense_arena_max_mb",
+    )
+}
+
 async fn acquire_sparse_arena(state: &State, timeout: Duration, node_count: usize) -> Result<Lease, Failure> {
     state.arenas.acquire_sparse(timeout, node_count).await.map_err(|err| match err {
         AcquireError::Timeout => {
             Failure::busy("queue_timeout", Reject::QueueTimeout, "timed out waiting for a free sparse search arena")
         }
         AcquireError::Closed => Failure::shutting_down(),
+        AcquireError::DenseDisabled => dense_disabled_failure(),
     })
 }
 
@@ -412,6 +432,7 @@ async fn acquire_dense_arena(state: &State, timeout: Duration, node_count: usize
             Failure::busy("queue_timeout", Reject::QueueTimeout, "timed out waiting for a free dense search arena")
         }
         AcquireError::Closed => Failure::shutting_down(),
+        AcquireError::DenseDisabled => dense_disabled_failure(),
     })
 }
 
@@ -1034,6 +1055,7 @@ async fn components_handler_graph(
     components_handler_impl(state, headers, Some(dataset), raw_query).await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn components_handler_impl(
     state: Arc<State>,
     headers: HeaderMap,
@@ -1084,29 +1106,38 @@ async fn components_handler_impl(
                     drop(compute_guard);
                     return Err(timeout_failure(&state));
                 }
+                let node_count = snap.graph.node_count();
+                let comp_bytes = if node_count < (1usize << 31) {
+                    node_count.saturating_mul(4)
+                } else {
+                    node_count.saturating_mul(8)
+                };
+                let mem_guard = state.try_reserve_components_mem(comp_bytes).map_err(|detail| {
+                    Failure::new(StatusCode::INSUFFICIENT_STORAGE, "out_of_memory", Reject::Internal, detail)
+                })?;
                 let snap_for_work = Arc::clone(&snap);
                 let delta_for_work = Arc::clone(&delta);
                 let slot_for_cache = Arc::clone(&graph_slot);
                 let profile_for_work = profile.clone();
                 run_blocking_cancellable_with_timeout(&state, remaining, move |cancel, dl| {
-                    // Hold `compute_guard` inside the blocking task until `comp` (8*N bytes) is
-                    // dropped so timed-out requests cannot trigger a concurrent 8*N RAM spike.
+                    // Hold `compute_guard` and global `mem_guard` inside the blocking task until
+                    // the `4 * N` DSU summary completes and frees its working buffer.
                     let _guard = compute_guard;
+                    let _mem_guard = mem_guard;
                     let view = snap_for_work
                         .graph
                         .view_for(&profile_for_work)
                         .with_allowed_types(allowed_types)
                         .with_delta(&delta_for_work);
                     let token = CancelToken::from_flag(&cancel).with_deadline(dl);
-                    let Some(comp) = components::compute_with_cancel(view, token) else {
+                    let Some(summary) = components::compute_summary_view(view, 100, token) else {
                         return Ok((None, true));
                     };
                     let entry = Arc::new(ComponentsCacheEntry {
-                        component_count: comp.count(),
-                        isolated: comp.isolated(),
-                        top_roots: comp.largest(100),
+                        component_count: summary.count,
+                        isolated: summary.isolated,
+                        top_roots: summary.largest,
                     });
-                    drop(comp);
                     slot_for_cache.put_cached_components(cache_key, Arc::clone(&entry));
                     Ok((Some(entry), false))
                 })
@@ -1442,6 +1473,9 @@ async fn pair_impl(
                         (st, p)
                     };
                     let cancelled = st.cancelled || token.is_cancelled();
+                    if !cancelled && st.spilled_blocked {
+                        return Err(dense_budget_failure());
+                    }
                     let p = path.map(|path| {
                         let oriented = if flipped { path.reversed() } else { path };
                         PathOut::from_path_with_delta(&snap2, Some(&delta2), &oriented, include_attrs)
@@ -1634,6 +1668,9 @@ async fn yens_impl(
                         .yens(&mut lease, src, dst, k, &yens_spec2, token)
                         .map_err(|e| Failure::bad_request(e.to_string()))?;
                     let cancelled = ystats.cancelled || token.is_cancelled();
+                    if !cancelled && ystats.spilled_blocked {
+                        return Err(dense_budget_failure());
+                    }
                     let outs: Vec<PathOut> = if cancelled {
                         Vec::new()
                     } else {
@@ -2060,6 +2097,9 @@ async fn reach_handler_impl(
                     analytics::reach(&mut lease, view.with_filter(ep), seed, max_hops, cost_cap, limit, token)
                 };
                 let cancelled = out.stats.cancelled || token.is_cancelled();
+                if !cancelled && out.stats.spilled_blocked {
+                    return Err(dense_budget_failure());
+                }
                 let entries = if cancelled {
                     Vec::new()
                 } else {
@@ -2285,6 +2325,9 @@ async fn meet_handler_impl(
                     )
                 };
                 let cancelled = out.stats.cancelled || token.is_cancelled();
+                if !cancelled && out.stats.spilled_blocked {
+                    return Err(dense_budget_failure());
+                }
                 let bridges = if cancelled {
                     Vec::new()
                 } else {
@@ -2686,35 +2729,121 @@ async fn reload_impl(
             .map_err(|e| Failure::bad_request(e.to_string()))?;
 
             let mem_guard = st.reload_mem_lock.lock().await;
-            let verify = req.verify_checksums;
+            let verify_checksums = req.verify_checksums;
+            let reload_strategy = st.config.reload_strategy;
+            let storage_mode = sl.config.storage_mode;
+            let trusted_open = sl.config.trusted_open;
             let sparse_permits = st.config.effective_sparse_permits();
             let dense_permits = st.config.effective_dense_permits();
+            let sparse_max_cap = st.config.sparse_max_cap;
+            let dense_arena_max_bytes = st.config.dense_arena_max_bytes;
             let results_budget = st.config.max_results_bytes;
             let mem_limit = st.memory_limit;
             let accel_budget = st.remaining_accel_budget_excluding(&sl.name);
-            let existing_total_hot = st.total_hot_bytes();
+            let existing_planned_hot = st.planned_hot_bytes();
+            let has_hybrid = st.has_hybrid_graph();
+            let old_loaded_cur = sl.loaded();
+            let old_slot_hot = match storage_mode {
+                StorageMode::Ram => old_loaded_cur.snapshot.hot_bytes() as u64,
+                StorageMode::Hybrid => MemoryPlan::hybrid_index_bytes_for_snapshot(&old_loaded_cur.snapshot),
+            };
+            let old_slot_accel = old_loaded_cur.accelerator_bytes as u64;
+            drop(old_loaded_cur);
             let existing_max_nodes = st.max_node_count();
+            let other_max_nodes = st.max_node_count_excluding(&sl.name);
+            let active_comp_bytes = st.components_reserved_bytes() as u64;
             let slot_for_check = Arc::clone(&sl);
 
             let new_loaded = tokio::task::spawn_blocking(move || -> std::io::Result<Arc<Loaded>> {
-                let snap = open_snapshot_verified(&safe_path, verify)?;
+                // O(1) header-only pre-check so oversized reloads reject with OutOfMemory BEFORE
+                // mapping, structurally scanning, or checksum-hashing gigabytes of file pages.
+                let pre_info = inspect_snapshot(&safe_path, false)?;
+                let pre_full_hot = MemoryPlan::hot_bytes_from_info(&pre_info);
+                check_dataset_hot_quota_bytes(&slot_for_check.name, slot_for_check.config.max_hot_bytes, pre_full_hot)?;
+                validate_accelerate_profiles_schema(
+                    &slot_for_check.name,
+                    &pre_info.schema,
+                    &slot_for_check.config.accelerate_profiles,
+                )?;
+                let pre_slot_hot = match storage_mode {
+                    StorageMode::Ram => pre_full_hot,
+                    StorageMode::Hybrid => MemoryPlan::hybrid_index_bytes_from_info(&pre_info),
+                };
+                let pre_nodes = pre_info.provenance.node_count as usize;
+                let (pre_base_hot, pre_max_nodes) = match reload_strategy {
+                    ReloadStrategy::DoubleBuffer => {
+                        (existing_planned_hot.saturating_add(pre_slot_hot), existing_max_nodes.max(pre_nodes))
+                    }
+                    ReloadStrategy::EvictThenWarm => (
+                        existing_planned_hot
+                            .saturating_sub(old_slot_hot.saturating_add(old_slot_accel))
+                            .saturating_add(pre_slot_hot),
+                        other_max_nodes.max(pre_nodes),
+                    ),
+                };
+                let pre_plan = MemoryPlan::estimate_configured(
+                    pre_base_hot,
+                    pre_max_nodes,
+                    sparse_permits,
+                    dense_permits,
+                    sparse_max_cap,
+                    dense_arena_max_bytes,
+                    results_budget,
+                    has_hybrid,
+                );
+                pre_plan.check_with_reserved(mem_limit, active_comp_bytes)?;
+
+                let verify = if verify_checksums {
+                    VerifyMode::Full
+                } else if trusted_open {
+                    VerifyMode::HeaderOnly
+                } else {
+                    VerifyMode::Structural
+                };
+                let snap = open_snapshot_with_options(&safe_path, OpenOptions { verify })?;
                 slot_for_check.check_hot_quota(&snap)?;
                 validate_accelerate_profiles(&slot_for_check.name, &snap, &slot_for_check.config.accelerate_profiles)?;
-                // During swap both old and new hot snapshots (plus accelerators) coexist alongside
-                // all other datasets, and arenas must cover max(all existing, new).
-                let max_nodes = existing_max_nodes.max(snap.graph.node_count());
-                let total_hot = existing_total_hot.saturating_add(snap.hot_bytes() as u64);
-                let plan =
-                    MemoryPlan::estimate_bytes(total_hot, max_nodes, sparse_permits, dense_permits, results_budget);
-                plan.check(mem_limit)?;
+                let new_slot_hot = match storage_mode {
+                    StorageMode::Ram => snap.hot_bytes() as u64,
+                    StorageMode::Hybrid => MemoryPlan::hybrid_index_bytes_for_snapshot(&snap),
+                };
+                let (base_hot, max_nodes) = match reload_strategy {
+                    ReloadStrategy::DoubleBuffer => (
+                        existing_planned_hot.saturating_add(new_slot_hot),
+                        existing_max_nodes.max(snap.graph.node_count()),
+                    ),
+                    ReloadStrategy::EvictThenWarm => (
+                        existing_planned_hot
+                            .saturating_sub(old_slot_hot.saturating_add(old_slot_accel))
+                            .saturating_add(new_slot_hot),
+                        other_max_nodes.max(snap.graph.node_count()),
+                    ),
+                };
+                let plan = MemoryPlan::estimate_configured(
+                    base_hot,
+                    max_nodes,
+                    sparse_permits,
+                    dense_permits,
+                    sparse_max_cap,
+                    dense_arena_max_bytes,
+                    results_budget,
+                    has_hybrid,
+                );
+                plan.check_with_reserved(mem_limit, active_comp_bytes)?;
                 let (accelerators, accelerator_bytes) = build_accelerators(
                     &slot_for_check.name,
                     &snap,
                     &slot_for_check.config.accelerate_profiles,
                     accel_budget,
                 )?;
-                plan.with_accelerator_bytes(accelerator_bytes as u64).check(mem_limit)?;
-                snap.warm();
+                plan.with_accelerator_bytes(accelerator_bytes as u64)
+                    .check_with_reserved(mem_limit, active_comp_bytes)?;
+                if reload_strategy == ReloadStrategy::DoubleBuffer {
+                    match storage_mode {
+                        StorageMode::Ram => snap.warm(),
+                        StorageMode::Hybrid => snap.warm_hybrid(),
+                    }
+                }
                 Ok(Arc::new(Loaded { snapshot: Arc::new(snap), path: safe_path, accelerators, accelerator_bytes }))
             })
             .await
@@ -2733,7 +2862,22 @@ async fn reload_impl(
             })?;
 
             let out = SnapshotOut::from_loaded(&new_loaded);
-            sl.swap_loaded(new_loaded);
+            let new_snap_for_warm = Arc::clone(&new_loaded.snapshot);
+            let old_loaded = sl.swap_loaded(new_loaded);
+            if reload_strategy == ReloadStrategy::EvictThenWarm {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let old_path = old_loaded.path.clone();
+                    drop(old_loaded);
+                    rgraph_core::region::evict_file_cache(&old_path);
+                    match storage_mode {
+                        StorageMode::Ram => new_snap_for_warm.warm(),
+                        StorageMode::Hybrid => new_snap_for_warm.warm_hybrid(),
+                    }
+                })
+                .await;
+            } else {
+                drop(old_loaded);
+            }
             let peak_nodes = st.max_node_count();
             drop(mem_guard);
 

@@ -324,6 +324,31 @@ pub fn as_bytes<T: Pod>(data: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data)) }
 }
 
+/// Best-effort hint to drop clean OS page-cache pages for `path` (Linux `POSIX_FADV_DONTNEED`).
+///
+/// Useful in cold-I/O benchmarks and memory-bounded deployments. No-op on non-Linux targets or if
+/// `path` cannot be opened.
+pub fn evict_file_cache(path: &std::path::Path) {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        const POSIX_FADV_DONTNEED: i32 = 4;
+        unsafe extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        if let Ok(file) = std::fs::File::open(path) {
+            // SAFETY: valid open file descriptor; offset=0, len=0 advises the entire file.
+            unsafe {
+                let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    {
+        let _ = path;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

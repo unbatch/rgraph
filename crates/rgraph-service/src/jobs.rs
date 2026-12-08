@@ -981,6 +981,13 @@ async fn run_cross_job(state: Arc<State>, task: QueuedTask) {
                                 Err(super::pool::AcquireError::Closed) => {
                                     return Err((JobStatus::Cancelled, "service shutting down".to_string()));
                                 }
+                                Err(super::pool::AcquireError::DenseDisabled) => {
+                                    return Err((
+                                        JobStatus::Failed,
+                                        "cross-product search exceeded sparse arena capacity and dense arenas are disabled (dense_permits = 0)"
+                                            .to_string(),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1106,7 +1113,7 @@ async fn run_cross_job(state: Arc<State>, task: QueuedTask) {
                     if c_clone.load(Ordering::Relaxed) {
                         return Err((JobStatus::Cancelled, "job cancelled".to_string()));
                     }
-                    let (out2, s2, r2, c2) = tokio::task::spawn_blocking(move || {
+                    let (out2, s2, r2, c2, budget_hit) = tokio::task::spawn_blocking(move || {
                         let rules = s_clone.profile_rules(&p_clone);
                         let mut view = s_clone.view_with_rules(&p_clone, &rules).with_delta(&d_clone);
                         if let Some(d) = dir_override {
@@ -1129,7 +1136,7 @@ async fn run_cross_job(state: Arc<State>, task: QueuedTask) {
                         let mut relaxed_d = 0u64;
                         for (src_spec, src_id) in remaining_chunk.into_iter().skip(start_idx) {
                             if token.is_cancelled() {
-                                return (out_d, settled_d, relaxed_d, true);
+                                return (out_d, settled_d, relaxed_d, true, false);
                             }
                             let st_res = if ep.is_empty() {
                                 dense_lease.run_towards_with_cancel(
@@ -1155,7 +1162,10 @@ async fn run_cross_job(state: Arc<State>, task: QueuedTask) {
                             settled_d += st_res.settled;
                             relaxed_d += st_res.relaxed;
                             if st_res.cancelled {
-                                return (out_d, settled_d, relaxed_d, true);
+                                return (out_d, settled_d, relaxed_d, true, false);
+                            }
+                            if st_res.spilled_blocked {
+                                return (out_d, settled_d, relaxed_d, false, true);
                             }
                             for (dst_spec, dst_id) in dst_owned.iter() {
                                 if src_id == *dst_id {
@@ -1185,13 +1195,19 @@ async fn run_cross_job(state: Arc<State>, task: QueuedTask) {
                                 }
                             }
                         }
-                        (out_d, settled_d, relaxed_d, false)
+                        (out_d, settled_d, relaxed_d, false, false)
                     })
                     .await
                     .map_err(|e| (JobStatus::Failed, format!("worker panic: {e}")))?;
 
                     if c2 {
                         return Err((JobStatus::Cancelled, "job cancelled".to_string()));
+                    }
+                    if budget_hit {
+                        return Err((
+                            JobStatus::Failed,
+                            "cross-product search exceeded dense_arena_max_mb limit".to_string(),
+                        ));
                     }
                     out.extend(out2);
                     settled += s2;

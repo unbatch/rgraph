@@ -12,8 +12,8 @@ use rgraph_core::hot_cols::{NamedEdgeHotInput, NamedHotCol};
 use rgraph_core::ingest::{CsvImportConfig, import_edges_only_csv_reader, import_edges_only_jsonl_reader};
 use rgraph_core::label_index::LabelIndex;
 use rgraph_core::pack::{
-    ChecksumAlgo, inspect_snapshot_bytes, open_snapshot_from_bytes, write_snapshot_to_vec,
-    write_snapshot_to_vec_with_checksum,
+    ChecksumAlgo, OpenOptions, VerifyMode, compress_snapshot_file, inspect_snapshot_bytes, open_snapshot_from_bytes,
+    open_snapshot_from_bytes_with_options, write_snapshot, write_snapshot_to_vec, write_snapshot_to_vec_with_checksum,
 };
 use rgraph_core::schema::{Direction, Schema};
 use rgraph_core::search::{Mask, Potential, Searcher};
@@ -92,6 +92,7 @@ fn fuzz_pack_decode_input(data: &[u8]) {
 
     let shared: Arc<[u8]> = Arc::from(data);
     let _ = open_snapshot_from_bytes(Arc::clone(&shared), false);
+    let _ = open_snapshot_from_bytes_with_options(Arc::clone(&shared), OpenOptions { verify: VerifyMode::HeaderOnly });
     if let Ok(snap) = open_snapshot_from_bytes(shared, true) {
         let n = snap.graph.node_count();
         if n > 0 {
@@ -99,6 +100,7 @@ fn fuzz_pack_decode_input(data: &[u8]) {
             let _ = snap.name_of(0);
             let _ = snap.node_attrs.get_all(0);
             let _ = snap.resolve_ref("#0");
+            let _ = snap.graph.find_arc_exact(0, (n - 1) as u32, 0, true);
             if n <= 4_096 {
                 let view = snap.graph.view(snap.schema.all_edge_types_mask(), 1_000, Direction::Undirected);
                 let mut sc = Searcher::new(n);
@@ -215,15 +217,29 @@ fn fuzz_smoke_pack_decode_on_mutated_valid_and_random_inputs() {
 
     let seed_crc = write_snapshot_to_vec_with_checksum(&snap, ChecksumAlgo::Crc32c).expect("write crc");
     let seed_fnv = write_snapshot_to_vec_with_checksum(&snap, ChecksumAlgo::Fnv1a64).expect("write fnv");
+    let tmp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let flat_tmp = tmp_dir.join(format!("rgraph_fuzz_flat_{pid}.rgraph"));
+    let comp_tmp = tmp_dir.join(format!("rgraph_fuzz_comp_{pid}.rgraph"));
+    write_snapshot(&snap, &flat_tmp).expect("write flat for compress");
+    compress_snapshot_file(&flat_tmp, &comp_tmp).expect("compress fuzz seed");
+    let seed_comp = std::fs::read(&comp_tmp).expect("read compressed fuzz seed");
+    let _ = std::fs::remove_file(&flat_tmp);
+    let _ = std::fs::remove_file(&comp_tmp);
 
     fuzz_pack_decode_input(&[]);
     fuzz_pack_decode_input(b"RGRAPH01");
     fuzz_pack_decode_input(&seed_crc);
     fuzz_pack_decode_input(&seed_fnv);
+    fuzz_pack_decode_input(&seed_comp);
 
     let mut rng = SplitMix64::new(0xf00d_cafe_0001);
-    for i in 0..100 {
-        let base = if i % 2 == 0 { &seed_crc } else { &seed_fnv };
+    for i in 0..150 {
+        let base = match i % 3 {
+            0 => &seed_crc,
+            1 => &seed_fnv,
+            _ => &seed_comp,
+        };
         let mutated = mutate_bytes(base, &mut rng);
         fuzz_pack_decode_input(&mutated);
     }

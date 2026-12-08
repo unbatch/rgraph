@@ -139,6 +139,12 @@ impl LabelIndex {
         Self { bytes: out.into(), num_labels, node_count: labels.len() }
     }
 
+    /// Create an incremental chunked builder that holds at most one 65,536-node chunk in RAM.
+    #[must_use]
+    pub fn streaming_builder() -> StreamingLabelIndexBuilder {
+        StreamingLabelIndexBuilder::new()
+    }
+
     /// Wrap and validate a zero-copy `Region<u8>` loaded from an `RGRAPH01` snapshot.
     pub fn from_region(bytes: Region<u8>, node_count: usize, verify: bool) -> io::Result<Self> {
         if bytes.is_empty() {
@@ -235,6 +241,53 @@ impl LabelIndex {
         Ok(Self { bytes, num_labels, node_count })
     }
 
+    /// Wrap a zero-copy `Region<u8>` validating only the 8-byte header and `num_labels * 16 B`
+    /// label directory in `O(num_labels)` time (skipping the chunk header loop for `<1 ms` open).
+    pub fn from_region_header_only(bytes: Region<u8>, node_count: usize) -> io::Result<Self> {
+        if bytes.is_empty() {
+            return Ok(Self::default());
+        }
+        let bad = |msg: &str| io::Error::new(ErrorKind::InvalidData, format!("label_index: {msg}"));
+        if bytes.len() < HEADER_BYTES {
+            return Err(bad("truncated header"));
+        }
+        let version = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        if version != INDEX_VERSION {
+            return Err(io::Error::new(ErrorKind::InvalidData, format!("label_index: unsupported version {version}")));
+        }
+        let num_labels = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        if num_labels > 256 {
+            return Err(bad("num_labels exceeds 256"));
+        }
+        let dir_end = HEADER_BYTES + num_labels * LABEL_ENTRY_BYTES;
+        if dir_end > bytes.len() {
+            return Err(bad("truncated label directory"));
+        }
+        for l in 0..num_labels {
+            let entry_base = HEADER_BYTES + l * LABEL_ENTRY_BYTES;
+            let num_chunks = u32::from_le_bytes(bytes[entry_base + 4..entry_base + 8].try_into().unwrap()) as usize;
+            if num_chunks == 0 {
+                continue;
+            }
+            if num_chunks > 65_536 {
+                return Err(bad("num_chunks exceeds 65536"));
+            }
+            let chunks_off =
+                usize::try_from(u64::from_le_bytes(bytes[entry_base + 8..entry_base + 16].try_into().unwrap()))
+                    .map_err(|_| bad("chunks_offset exceeds usize"))?;
+            if chunks_off < dir_end || chunks_off > bytes.len() {
+                return Err(bad("chunks_offset out of bounds"));
+            }
+            let table_bytes =
+                num_chunks.checked_mul(CHUNK_HEADER_BYTES).ok_or_else(|| bad("chunk table size overflow"))?;
+            let table_end = chunks_off.checked_add(table_bytes).ok_or_else(|| bad("chunk table overflow"))?;
+            if table_end > bytes.len() {
+                return Err(bad("truncated chunk header table"));
+            }
+        }
+        Ok(Self { bytes, num_labels, node_count })
+    }
+
     /// Returns `true` when no compressed label index is present (e.g. snapshots built with `write_label_index = false`).
     #[must_use]
     #[inline]
@@ -263,6 +316,15 @@ impl LabelIndex {
 
     pub fn advise_random(&self) {
         self.bytes.advise_random();
+    }
+
+    /// Prefault only the tiny header + per-label directory (`<= 4 KiB`) into page cache.
+    pub fn prefault_header(&self) {
+        if self.bytes.is_empty() {
+            return;
+        }
+        let dir_end = (HEADER_BYTES + self.num_labels * LABEL_ENTRY_BYTES).min(self.bytes.len());
+        let _ = crate::region::prefault(&self.bytes[..dir_end]);
     }
 
     fn label_dir(&self, label: LabelId) -> Option<(u32, usize, usize)> {
@@ -398,6 +460,142 @@ struct EncodedChunk {
     kind: u8,
     param: u16,
     payload: Vec<u8>,
+}
+
+/// Incremental [`LabelIndex`] builder that buffers at most one 65,536-node chunk (`<= 128 KiB`)
+/// in RAM at a time, flushing each completed 16-bit high-key chunk into its compressed container.
+///
+/// Produces byte-for-byte identical output to [`LabelIndex::build`].
+pub struct StreamingLabelIndexBuilder {
+    active_hi: u16,
+    active_lows: Vec<Vec<u16>>,
+    label_chunks: Vec<Vec<(u16, EncodedChunk)>>,
+    cardinalities: Vec<u32>,
+    node_count: usize,
+}
+
+impl std::fmt::Debug for StreamingLabelIndexBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingLabelIndexBuilder")
+            .field("node_count", &self.node_count)
+            .field("num_labels", &self.cardinalities.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for StreamingLabelIndexBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingLabelIndexBuilder {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            active_hi: 0,
+            active_lows: Vec::new(),
+            label_chunks: Vec::new(),
+            cardinalities: Vec::new(),
+            node_count: 0,
+        }
+    }
+
+    #[inline]
+    fn ensure_label(&mut self, l: usize) {
+        if l >= self.cardinalities.len() {
+            let new_len = l + 1;
+            self.active_lows.resize_with(new_len, Vec::new);
+            self.label_chunks.resize_with(new_len, Vec::new);
+            self.cardinalities.resize(new_len, 0);
+        }
+    }
+
+    fn flush_active_chunk(&mut self) {
+        let hi = self.active_hi;
+        for l in 0..self.active_lows.len() {
+            if !self.active_lows[l].is_empty() {
+                let encoded = encode_chunk(&self.active_lows[l]);
+                self.label_chunks[l].push((hi, encoded));
+                self.active_lows[l].clear();
+            }
+        }
+    }
+
+    /// Push the next node's [`LabelId`] in ascending `NodeId` order (`0, 1, 2, ...`).
+    #[inline]
+    pub fn push(&mut self, lbl: LabelId) {
+        let nid = self.node_count as NodeId;
+        let hi = (nid >> 16) as u16;
+        let lo = (nid & 0xFFFF) as u16;
+        if self.node_count > 0 && hi != self.active_hi {
+            self.flush_active_chunk();
+            self.active_hi = hi;
+        }
+        let l = lbl as usize;
+        self.ensure_label(l);
+        self.cardinalities[l] = self.cardinalities[l].saturating_add(1);
+        self.active_lows[l].push(lo);
+        self.node_count += 1;
+    }
+
+    /// Finalize and serialize the compressed [`LabelIndex`].
+    #[must_use]
+    pub fn finish(mut self) -> LabelIndex {
+        if self.node_count == 0 {
+            return LabelIndex::default();
+        }
+        self.flush_active_chunk();
+        let num_labels = self.cardinalities.len();
+        let dir_end = HEADER_BYTES + num_labels * LABEL_ENTRY_BYTES;
+        let mut out = Vec::with_capacity(dir_end + 1024);
+        out.extend_from_slice(&INDEX_VERSION.to_le_bytes());
+        out.extend_from_slice(&(num_labels as u32).to_le_bytes());
+        out.resize(dir_end, 0);
+
+        for l in 0..num_labels {
+            let chunks = &self.label_chunks[l];
+            let card = self.cardinalities[l];
+            let num_chunks = chunks.len() as u32;
+            let chunks_offset = if chunks.is_empty() {
+                0u64
+            } else {
+                let pad = (8 - (out.len() % 8)) % 8;
+                out.resize(out.len() + pad, 0);
+                out.len() as u64
+            };
+            let entry_base = HEADER_BYTES + l * LABEL_ENTRY_BYTES;
+            out[entry_base..entry_base + 4].copy_from_slice(&card.to_le_bytes());
+            out[entry_base + 4..entry_base + 8].copy_from_slice(&num_chunks.to_le_bytes());
+            out[entry_base + 8..entry_base + 16].copy_from_slice(&chunks_offset.to_le_bytes());
+
+            if chunks.is_empty() {
+                continue;
+            }
+            let block_start = out.len();
+            let header_table_bytes = chunks.len() * CHUNK_HEADER_BYTES;
+            out.resize(block_start + header_table_bytes, 0);
+
+            for (ci, (key, chunk)) in chunks.iter().enumerate() {
+                let align = if chunk.kind == CONTAINER_BITSET { 8 } else { 2 };
+                let rem = out.len() % align;
+                if rem != 0 {
+                    out.resize(out.len() + (align - rem), 0);
+                }
+                let rel_off = (out.len() - block_start) as u32;
+                let ch_base = block_start + ci * CHUNK_HEADER_BYTES;
+                out[ch_base..ch_base + 2].copy_from_slice(&key.to_le_bytes());
+                out[ch_base + 2] = chunk.kind;
+                out[ch_base + 3] = 0;
+                out[ch_base + 4..ch_base + 6].copy_from_slice(&chunk.param.to_le_bytes());
+                out[ch_base + 6..ch_base + 8].copy_from_slice(&0u16.to_le_bytes());
+                out[ch_base + 8..ch_base + 12].copy_from_slice(&rel_off.to_le_bytes());
+                out.extend_from_slice(&chunk.payload);
+            }
+        }
+
+        LabelIndex { bytes: out.into(), num_labels, node_count: self.node_count }
+    }
 }
 
 fn encode_chunk(lows: &[u16]) -> EncodedChunk {
@@ -739,5 +937,33 @@ mod tests {
         }
         assert!(!unverified.contains(1, 100));
         assert!(!unverified.contains(1, 65_535));
+    }
+
+    #[test]
+    fn streaming_label_index_matches_batch_build_byte_for_byte() {
+        let n = 150_000usize;
+        let mut labels = vec![0u8; n];
+        for (i, slot) in labels.iter_mut().enumerate().take(65_536) {
+            if i % 2 == 1 {
+                *slot = 2;
+            }
+        }
+        for slot in labels.iter_mut().take(140_000).skip(70_000) {
+            *slot = 1;
+        }
+        for &id in &[10usize, 1000, 65_535, 65_536, 99_999, 149_999] {
+            labels[id] = 3;
+        }
+
+        let batch = LabelIndex::build(&labels);
+        let mut streaming = StreamingLabelIndexBuilder::new();
+        for &l in &labels {
+            streaming.push(l);
+        }
+        let built = streaming.finish();
+        assert_eq!(built.as_bytes(), batch.as_bytes());
+
+        // Empty case.
+        assert!(StreamingLabelIndexBuilder::new().finish().is_empty());
     }
 }

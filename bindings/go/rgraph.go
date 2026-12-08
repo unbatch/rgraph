@@ -3,7 +3,7 @@
 // Features:
 //   - Zero C compiler required on Windows (CGO_ENABLED=0 via syscall.NewLazyDLL);
 //     standard dlopen loader on Linux/macOS (CGO_ENABLED=1, or compatible with purego).
-//   - Goroutine-safe concurrent queries backed by a sync.Pool of reusable Searcher arenas.
+//   - Goroutine-safe concurrent queries backed by a bounded channel pool of reusable Searcher arenas.
 //   - Cooperative context.Context cancellation wired directly to rgraph_cancel_trigger.
 package rgraph
 
@@ -13,16 +13,39 @@ import (
 	"errors"
 	"runtime"
 	"sync"
-	"sync/atomic"
 )
 
 // ErrClosed is returned when querying a Snapshot after Close has been called.
 var ErrClosed = errors.New("rgraph: snapshot is closed")
 
+// VerifyMode selects snapshot verification depth when opening an RGRAPH01 file.
+type VerifyMode uint8
+
+const (
+	// VerifyStructural validates structural invariants without section checksums (default).
+	VerifyStructural VerifyMode = 0
+	// VerifyFull validates all section checksums plus full structural integrity.
+	VerifyFull VerifyMode = 1
+	// VerifyHeaderOnly validates only header/directory checksum and section layout (<1ms trusted open).
+	VerifyHeaderOnly VerifyMode = 2
+)
+
+// OpenOptions configures snapshot verification, paged dense arena bounds, and searcher pool size.
+type OpenOptions struct {
+	// VerifyMode selects Structural (0, default), Full (1), or HeaderOnly (2) verification.
+	VerifyMode VerifyMode
+	// MaxDenseBytes caps per-searcher paged dense memory in bytes (0 = unbounded).
+	MaxDenseBytes uint64
+	// MaxSearchers caps the bounded channel pool size (<= 0 defaults to min(GOMAXPROCS(0), 8)).
+	MaxSearchers int
+}
+
 type ffiLib interface {
 	openSnapshot(path string, verify bool) (uintptr, error)
+	openSnapshotWithMode(path string, verifyMode uint8) (uintptr, error)
 	openSnapshotBytes(data []byte, verify bool) (uintptr, error)
 	warmSnapshot(snap uintptr)
+	warmHybridSnapshot(snap uintptr)
 	closeSnapshot(snap uintptr)
 	nodeCount(snap uintptr) uint32
 	edgeCount(snap uintptr) uint64
@@ -36,6 +59,11 @@ type ffiLib interface {
 	deltaClear(snap uintptr) error
 	searcherNew(nodeCount uint32) uintptr
 	searcherFree(sc uintptr)
+	searcherSetAllowDenseSpill(sc uintptr, allow bool)
+	searcherSetSparseMaxCap(sc uintptr, cap uintptr)
+	searcherSetMaxDenseBytes(sc uintptr, maxBytes uintptr)
+	searcherRelease(sc uintptr)
+	searcherResidentBytes(sc uintptr) uintptr
 	cancelNew() uintptr
 	cancelTrigger(tok uintptr)
 	cancelFree(tok uintptr)
@@ -522,37 +550,53 @@ type ComponentsResult struct {
 	Largest        []ComponentEntry `json:"largest"`
 }
 
-type pooledSearcher struct {
-	handle atomic.Uintptr
-}
-
-func (p *pooledSearcher) free(lib ffiLib) {
-	if h := p.handle.Swap(0); h != 0 {
-		lib.searcherFree(h)
+func defaultMaxSearchers() int {
+	n := runtime.GOMAXPROCS(0)
+	if n > 8 {
+		n = 8
 	}
+	if n < 1 {
+		n = 1
+	}
+	return n
 }
 
-// Snapshot wraps a loaded zero-copy RGRAPH01 snapshot and a goroutine-safe sync.Pool
+// Snapshot wraps a loaded zero-copy RGRAPH01 snapshot and a goroutine-safe bounded channel pool
 // of reusable Searcher arenas.
 type Snapshot struct {
-	lib       ffiLib
-	mu        sync.RWMutex
-	handle    uintptr
-	closed    bool
-	nodeCount uint32
-	edgeCount uint64
+	lib           ffiLib
+	mu            sync.RWMutex
+	handle        uintptr
+	closed        bool
+	nodeCount     uint32
+	edgeCount     uint64
+	maxDenseBytes uint64
 
-	searcherPool sync.Pool
+	searchers chan uintptr
 }
 
-func newSnapshot(lib ffiLib, handle uintptr) *Snapshot {
+func newSnapshot(lib ffiLib, handle uintptr, opts *OpenOptions) *Snapshot {
 	nc := lib.nodeCount(handle)
 	ec := lib.edgeCount(handle)
+	maxSearchers := defaultMaxSearchers()
+	var maxDenseBytes uint64
+	if opts != nil {
+		if opts.MaxSearchers > 0 {
+			maxSearchers = opts.MaxSearchers
+		}
+		maxDenseBytes = opts.MaxDenseBytes
+	}
+	ch := make(chan uintptr, maxSearchers)
+	for i := 0; i < maxSearchers; i++ {
+		ch <- 0
+	}
 	s := &Snapshot{
-		lib:       lib,
-		handle:    handle,
-		nodeCount: nc,
-		edgeCount: ec,
+		lib:           lib,
+		handle:        handle,
+		nodeCount:     nc,
+		edgeCount:     ec,
+		maxDenseBytes: maxDenseBytes,
+		searchers:     ch,
 	}
 	runtime.SetFinalizer(s, (*Snapshot).Close)
 	return s
@@ -568,7 +612,25 @@ func OpenSnapshot(path string, verify bool) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newSnapshot(lib, h), nil
+	return newSnapshot(lib, h, nil), nil
+}
+
+// OpenSnapshotWithOptions maps an RGRAPH01 snapshot file with explicit verification mode,
+// paged dense arena cap, and bounded searcher pool size.
+func OpenSnapshotWithOptions(path string, opts *OpenOptions) (*Snapshot, error) {
+	lib, err := loadDefaultLib()
+	if err != nil {
+		return nil, err
+	}
+	mode := VerifyStructural
+	if opts != nil {
+		mode = opts.VerifyMode
+	}
+	h, err := lib.openSnapshotWithMode(path, uint8(mode))
+	if err != nil {
+		return nil, err
+	}
+	return newSnapshot(lib, h, opts), nil
 }
 
 // OpenSnapshotBytes loads an RGRAPH01 snapshot from an in-memory byte slice.
@@ -581,7 +643,7 @@ func OpenSnapshotBytes(data []byte, verify bool) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newSnapshot(lib, h), nil
+	return newSnapshot(lib, h, nil), nil
 }
 
 // NodeCount returns the number of nodes in the snapshot.
@@ -601,6 +663,17 @@ func (s *Snapshot) Warm() error {
 	return nil
 }
 
+// WarmHybrid advises random access on large CSR arrays and prefaults only tiny index headers.
+func (s *Snapshot) WarmHybrid() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return ErrClosed
+	}
+	s.lib.warmHybridSnapshot(s.handle)
+	return nil
+}
+
 // Close releases all pooled Searcher arenas and closes the underlying snapshot handle.
 func (s *Snapshot) Close() error {
 	s.mu.Lock()
@@ -611,14 +684,14 @@ func (s *Snapshot) Close() error {
 	s.closed = true
 	runtime.SetFinalizer(s, nil)
 
-	for {
-		v := s.searcherPool.Get()
-		if v == nil {
-			break
+	if s.searchers != nil {
+		close(s.searchers)
+		for h := range s.searchers {
+			if h != 0 {
+				s.lib.searcherFree(h)
+			}
 		}
-		ps := v.(*pooledSearcher)
-		runtime.SetFinalizer(ps, nil)
-		ps.free(s.lib)
+		s.searchers = nil
 	}
 
 	s.lib.closeSnapshot(s.handle)
@@ -658,24 +731,44 @@ func (s *Snapshot) withCancel(ctx context.Context, fn func(cancel uintptr) (stri
 	return fn(tok)
 }
 
-func (s *Snapshot) withSearcher(fn func(sc uintptr) (string, error)) (string, error) {
-	var ps *pooledSearcher
-	if v := s.searcherPool.Get(); v != nil {
-		ps = v.(*pooledSearcher)
-	} else {
-		h := s.lib.searcherNew(s.nodeCount)
+func clampUintptr(v uint64) uintptr {
+	maxPtr := uint64(^uintptr(0))
+	if v > maxPtr {
+		return ^uintptr(0)
+	}
+	return uintptr(v)
+}
+
+func (s *Snapshot) withSearcher(ctx context.Context, fn func(sc uintptr) (string, error)) (string, error) {
+	var h uintptr
+	select {
+	case h = <-s.searchers:
+	default:
+		if ctx != nil && ctx.Done() != nil {
+			select {
+			case h = <-s.searchers:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		} else {
+			h = <-s.searchers
+		}
+	}
+	if h == 0 {
+		h = s.lib.searcherNew(s.nodeCount)
 		if h == 0 {
+			s.searchers <- 0
 			return "", errors.New("rgraph: failed to allocate native searcher")
 		}
-		ps = &pooledSearcher{}
-		ps.handle.Store(h)
-		lib := s.lib
-		runtime.SetFinalizer(ps, func(p *pooledSearcher) {
-			p.free(lib)
-		})
+		if s.maxDenseBytes > 0 {
+			s.lib.searcherSetMaxDenseBytes(h, clampUintptr(s.maxDenseBytes))
+		}
 	}
-	defer s.searcherPool.Put(ps)
-	return fn(ps.handle.Load())
+	defer func() {
+		s.lib.searcherRelease(h)
+		s.searchers <- h
+	}()
+	return fn(h)
 }
 
 // Info returns snapshot provenance, memory footprint, and embedded schema.
@@ -828,7 +921,7 @@ func (s *Snapshot) Pair(ctx context.Context, source, target uint32, opts *QueryO
 		return nil, ErrClosed
 	}
 	raw, err := s.withCancel(ctx, func(cancel uintptr) (string, error) {
-		return s.withSearcher(func(sc uintptr) (string, error) {
+		return s.withSearcher(ctx, func(sc uintptr) (string, error) {
 			return s.lib.pairJSON(s.handle, sc, source, target, optsJSON, cancel)
 		})
 	})
@@ -854,7 +947,7 @@ func (s *Snapshot) Yens(ctx context.Context, source, target, k uint32, opts *Que
 		return nil, ErrClosed
 	}
 	raw, err := s.withCancel(ctx, func(cancel uintptr) (string, error) {
-		return s.withSearcher(func(sc uintptr) (string, error) {
+		return s.withSearcher(ctx, func(sc uintptr) (string, error) {
 			return s.lib.yensJSON(s.handle, sc, source, target, k, optsJSON, cancel)
 		})
 	})
@@ -952,7 +1045,7 @@ func (s *Snapshot) Reach(ctx context.Context, source uint32, opts *QueryOptions)
 		return nil, ErrClosed
 	}
 	raw, err := s.withCancel(ctx, func(cancel uintptr) (string, error) {
-		return s.withSearcher(func(sc uintptr) (string, error) {
+		return s.withSearcher(ctx, func(sc uintptr) (string, error) {
 			return s.lib.reachJSON(s.handle, sc, source, optsJSON, cancel)
 		})
 	})
@@ -978,7 +1071,7 @@ func (s *Snapshot) Meet(ctx context.Context, seeds []uint32, opts *QueryOptions)
 		return nil, ErrClosed
 	}
 	raw, err := s.withCancel(ctx, func(cancel uintptr) (string, error) {
-		return s.withSearcher(func(sc uintptr) (string, error) {
+		return s.withSearcher(ctx, func(sc uintptr) (string, error) {
 			return s.lib.meetJSON(s.handle, sc, seeds, optsJSON, cancel)
 		})
 	})

@@ -252,61 +252,60 @@ fn cycle_dfs<F: HopFilter>(
     let u_is_source = u == ctx.seed && depth == 0;
     let has_cancel = ctx.cancel.is_enabled();
 
-    for arc in ctx.gv.arcs(u) {
+    ctx.gv.graph().for_each_arc(u, |v, code, arc| {
         out.relaxed += 1;
         if has_cancel && out.relaxed.trailing_zeros() >= 10 && ctx.cancel.is_cancelled() {
             out.cancelled = true;
             out.truncated = true;
-            return;
+            return false;
         }
         if out.relaxed >= ctx.max_budget {
             out.truncated = true;
-            return;
+            return false;
         }
-        let v = ctx.gv.arc_target(arc);
         if v == u {
-            continue;
+            return true;
         }
         let next_depth = depth + 1;
         let closing = v == ctx.seed;
+        let et = code & crate::graph::TYPE_MASK;
+        let fwd = (code & crate::graph::FORWARD) != 0;
         if closing {
             if next_depth < ctx.min_hops {
-                continue;
+                return true;
             }
             if next_depth == 2 {
                 // Reject immediate backtrack along the CSR mirror arc of the same physical edge
                 // (`fwd=true` then `fwd=false`, or vice versa). True directed round-trips
                 // (`A->B` and `B->A`) have `prev.forward == fwd` and are preserved.
                 let prev = &cur_hops[0];
-                let et = ctx.gv.arc_type(arc);
-                let fwd = ctx.gv.arc_forward(arc);
                 if prev.edge_type == et && prev.forward != fwd {
-                    continue;
+                    return true;
                 }
             }
         } else {
             if next_depth >= ctx.max_hops || visited.contains(&v) {
-                continue;
+                return true;
             }
             let rem_after = ctx.max_hops - next_depth;
             if !ctx.rev_truncated && rem_after <= ctx.rev_depth && ctx.rev_dist.get(&v).is_none_or(|&d| d > rem_after) {
-                continue;
+                return true;
             }
         }
 
-        let w = ctx.gv.arc_weight(u, arc);
+        let w = ctx.gv.arc_weight_decoded(u, v, code, arc);
         let nc = cost + w;
         if nc > ctx.cost_cap + CYCLE_EPS {
-            continue;
+            return true;
         }
         if !closing && nc + ctx.min_w > ctx.cost_cap + CYCLE_EPS {
-            continue;
+            return true;
         }
-        if !ctx.gv.hop_allowed(u, v, arc, u_is_source, closing) {
-            continue;
+        if !ctx.gv.hop_allowed_decoded(u, v, code, arc, u_is_source, closing) {
+            return true;
         }
 
-        let hop = Hop { from: u, to: v, edge_type: ctx.gv.arc_type(arc), forward: ctx.gv.arc_forward(arc) };
+        let hop = Hop { from: u, to: v, edge_type: et, forward: fwd };
         cur_nodes.push(v);
         cur_hops.push(hop);
 
@@ -320,9 +319,10 @@ fn cycle_dfs<F: HopFilter>(
 
         cur_hops.pop();
         cur_nodes.pop();
-        if out.cancelled || out.truncated {
-            return;
-        }
+        !(out.cancelled || out.truncated)
+    });
+    if out.cancelled || out.truncated {
+        return;
     }
     if let Some(delta) = ctx.gv.delta() {
         for darc in delta.delta_arcs(u) {
@@ -437,30 +437,36 @@ pub fn cycles<F: HopFilter>(
         if d >= rev_depth {
             continue;
         }
-        for arc in gv.arcs(v) {
+        gv.graph().for_each_arc(v, |u, code, arc| {
             relaxed += 1;
             if has_cancel && relaxed.trailing_zeros() >= 10 && cancel.is_cancelled() {
                 out.cancelled = true;
                 out.truncated = true;
-                out.relaxed = relaxed;
-                return out;
+                return false;
             }
             if relaxed >= rev_budget {
                 rev_truncated = true;
-                break 'bfs;
+                return false;
             }
-            let u = gv.arc_target(arc);
             if u == v || rev_dist.contains_key(&u) {
-                continue;
+                return true;
             }
             if u != seed && gv.is_hub(u) {
-                continue;
+                return true;
             }
-            if !gv.hop_allowed_reverse(v, u, arc, u == seed, v == seed) {
-                continue;
+            if !gv.hop_allowed_reverse_decoded(v, u, code, arc, u == seed, v == seed) {
+                return true;
             }
             rev_dist.insert(u, d + 1);
             queue.push_back((u, d + 1));
+            true
+        });
+        if out.cancelled {
+            out.relaxed = relaxed;
+            return out;
+        }
+        if rev_truncated {
+            break 'bfs;
         }
         if let Some(delta) = gv.delta() {
             for darc in delta.delta_arcs(v) {
@@ -607,12 +613,16 @@ pub fn ppr<F: HopFilter>(
         neighbors.clear();
         if allow_expand {
             let u_is_source = seed_set.contains(&u);
-            for arc in gv.arcs(u) {
-                let v = gv.arc_target(arc);
-                if v != u && gv.hop_allowed(u, v, arc, u_is_source, false) {
-                    neighbors.push(v);
-                }
-            }
+            gv.graph().for_each_arc_matching_codes(
+                u,
+                |code| gv.code_allowed(code),
+                |v, code, arc| {
+                    if v != u && gv.hop_allowed_decoded(u, v, code, arc, u_is_source, false) {
+                        neighbors.push(v);
+                    }
+                    true
+                },
+            );
             if let Some(delta) = gv.delta() {
                 for darc in delta.delta_arcs(u) {
                     let v = darc.target;

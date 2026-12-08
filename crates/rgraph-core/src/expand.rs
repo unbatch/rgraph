@@ -10,7 +10,7 @@
 //!   (unless the hub itself is the requested `source`), with [`Neighbourhood::hubs_held`]
 //!   reporting how many frontier hubs were held back.
 
-use crate::graph::{CancelToken, HopFilter, NodeId, View, arc_code};
+use crate::graph::{CancelToken, FORWARD, HopFilter, NodeId, TYPE_MASK, View, arc_code};
 use crate::hash::FastSet;
 use crate::schema::EdgeTypeId;
 
@@ -98,31 +98,35 @@ pub fn neighbourhood_with_cancel<F: HopFilter>(
                 continue;
             }
             let u_is_source = u == source;
-            for arc in gv.arcs(u) {
-                if has_cancel {
-                    checks += 1;
-                    if checks.trailing_zeros() >= 10 && cancel.is_cancelled() {
-                        out.cancelled = true;
-                        out.truncated = true;
-                        break;
+            gv.graph().for_each_arc_matching_codes(
+                u,
+                |code| gv.code_allowed(code),
+                |v, code, arc| {
+                    if has_cancel {
+                        checks += 1;
+                        if checks.trailing_zeros() >= 10 && cancel.is_cancelled() {
+                            out.cancelled = true;
+                            out.truncated = true;
+                            return false;
+                        }
                     }
-                }
-                let v = gv.arc_target(arc);
-                if v == u || seen.contains(&v) {
-                    continue;
-                }
-                if !gv.hop_allowed(u, v, arc, u_is_source, false) {
-                    continue;
-                }
-                if out.nodes.len() >= limit {
-                    out.truncated = true;
-                    break;
-                }
-                seen.insert(v);
-                out.nodes.push(v);
-                out.hops.push(hop);
-                next.push(v);
-            }
+                    if v == u || seen.contains(&v) {
+                        return true;
+                    }
+                    if !gv.hop_allowed_decoded(u, v, code, arc, u_is_source, false) {
+                        return true;
+                    }
+                    if out.nodes.len() >= limit {
+                        out.truncated = true;
+                        return false;
+                    }
+                    seen.insert(v);
+                    out.nodes.push(v);
+                    out.hops.push(hop);
+                    next.push(v);
+                    true
+                },
+            );
             if !out.truncated
                 && !out.cancelled
                 && let Some(delta) = gv.delta()
@@ -221,9 +225,8 @@ fn induced_edges<F: HopFilter>(
 
     // Order discovered nodes by ascending `(deg(u), u)` so each node `ordered[i]` only checks
     // partners in `ordered[i + 1..]` (skipping the highest-degree node completely).
-    let mut ordered: Vec<(usize, NodeId)> = nodes.iter().copied().map(|u| (gv.arcs(u).len(), u)).collect();
+    let mut ordered: Vec<(usize, NodeId)> = nodes.iter().copied().map(|u| (g.row_arc_count(u), u)).collect();
     ordered.sort_unstable();
-    let raw_adj = g.raw_adj();
 
     for i in 0..ordered.len() - 1 {
         let (du, u) = ordered[i];
@@ -237,31 +240,33 @@ fn induced_edges<F: HopFilter>(
                 if code_range.is_empty() {
                     continue;
                 }
+                let et = code & TYPE_MASK;
+                let forward = (code & FORWARD) != 0;
                 if code_range.len() <= partners.len() {
-                    for arc in code_range {
+                    g.for_each_arc_of_code(u, code, |v, arc| {
                         if has_cancel {
                             checks += 1;
                             if checks.trailing_zeros() >= 10 && cancel.is_cancelled() {
                                 *cancelled = true;
-                                return edges;
+                                return false;
                             }
                         }
-                        let v = raw_adj[arc];
-                        if u == v || !seen.contains(&v) || (du, u) >= (gv.arcs(v).len(), v) {
-                            continue;
+                        if u == v || !seen.contains(&v) || (du, u) >= (g.row_arc_count(v), v) {
+                            return true;
                         }
-                        if !gv.hop_allowed(u, v, arc, u == source, v == source)
-                            && !gv.hop_allowed_reverse(u, v, arc, v == source, u == source)
+                        if !gv.hop_allowed_decoded(u, v, code, arc, u == source, v == source)
+                            && !gv.hop_allowed_reverse_decoded(u, v, code, arc, v == source, u == source)
                         {
-                            continue;
+                            return true;
                         }
-                        let forward = gv.arc_forward(arc);
-                        let edge =
-                            if u < v { (u, v, gv.arc_type(arc), forward) } else { (v, u, gv.arc_type(arc), !forward) };
+                        let edge = if u < v { (u, v, et, forward) } else { (v, u, et, !forward) };
                         edges.push(edge);
+                        true
+                    });
+                    if *cancelled {
+                        return edges;
                     }
                 } else {
-                    let adj_slice = &raw_adj[code_range.clone()];
                     for &(_dv, v) in partners {
                         if has_cancel {
                             checks += 1;
@@ -270,47 +275,44 @@ fn induced_edges<F: HopFilter>(
                                 return edges;
                             }
                         }
-                        let pos = adj_slice.partition_point(|&target| target < v);
-                        let mut arc = code_range.start + pos;
-                        while arc < code_range.end && raw_adj[arc] == v {
-                            if gv.hop_allowed(u, v, arc, u == source, v == source)
-                                || gv.hop_allowed_reverse(u, v, arc, v == source, u == source)
+                        g.for_each_arc_matching_target(u, code, v, |arc| {
+                            if gv.hop_allowed_decoded(u, v, code, arc, u == source, v == source)
+                                || gv.hop_allowed_reverse_decoded(u, v, code, arc, v == source, u == source)
                             {
-                                let forward = gv.arc_forward(arc);
-                                let edge = if u < v {
-                                    (u, v, gv.arc_type(arc), forward)
-                                } else {
-                                    (v, u, gv.arc_type(arc), !forward)
-                                };
+                                let edge = if u < v { (u, v, et, forward) } else { (v, u, et, !forward) };
                                 edges.push(edge);
-                                break;
+                                return false;
                             }
-                            arc += 1;
-                        }
+                            true
+                        });
                     }
                 }
             }
         } else {
-            for arc in gv.arcs(u) {
+            g.for_each_arc(u, |v, code, arc| {
                 if has_cancel {
                     checks += 1;
                     if checks.trailing_zeros() >= 10 && cancel.is_cancelled() {
                         *cancelled = true;
-                        return edges;
+                        return false;
                     }
                 }
-                let v = raw_adj[arc];
-                if u == v || !seen.contains(&v) || (du, u) >= (gv.arcs(v).len(), v) {
-                    continue;
+                if u == v || !seen.contains(&v) || (du, u) >= (g.row_arc_count(v), v) {
+                    return true;
                 }
-                if !gv.hop_allowed(u, v, arc, u == source, v == source)
-                    && !gv.hop_allowed_reverse(u, v, arc, v == source, u == source)
+                if !gv.hop_allowed_decoded(u, v, code, arc, u == source, v == source)
+                    && !gv.hop_allowed_reverse_decoded(u, v, code, arc, v == source, u == source)
                 {
-                    continue;
+                    return true;
                 }
-                let forward = gv.arc_forward(arc);
-                let edge = if u < v { (u, v, gv.arc_type(arc), forward) } else { (v, u, gv.arc_type(arc), !forward) };
+                let et = code & TYPE_MASK;
+                let forward = (code & FORWARD) != 0;
+                let edge = if u < v { (u, v, et, forward) } else { (v, u, et, !forward) };
                 edges.push(edge);
+                true
+            });
+            if *cancelled {
+                return edges;
             }
         }
     }
@@ -347,10 +349,18 @@ fn has_unseen<F: HopFilter>(gv: View<'_, F>, frontier: &[NodeId], source: NodeId
         if !expandable(gv, u, source) {
             return false;
         }
-        let base = gv.arcs(u).any(|arc| {
-            let v = gv.arc_target(arc);
-            v != u && !seen.contains(&v) && gv.hop_allowed(u, v, arc, u == source, false)
-        });
+        let mut base = false;
+        gv.graph().for_each_arc_matching_codes(
+            u,
+            |code| gv.code_allowed(code),
+            |v, code, arc| {
+                if v != u && !seen.contains(&v) && gv.hop_allowed_decoded(u, v, code, arc, u == source, false) {
+                    base = true;
+                    return false;
+                }
+                true
+            },
+        );
         if base {
             return true;
         }

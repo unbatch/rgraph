@@ -536,32 +536,32 @@ fn for_each_edge<F: HopFilter>(
     mut emit: impl FnMut(NodeId, EdgeTypeId, bool, f64, Option<i64>),
 ) {
     let g = gv.graph();
-    for arc in gv.arcs(u) {
-        let v = g.arc_target(arc);
+    g.for_each_arc(u, |v, code, arc| {
         if v == u {
-            continue;
+            return true;
         }
         let v_is_terminal = v == target;
         if exact_last_hop && !v_is_terminal {
-            continue;
+            return true;
         }
-        let et = g.arc_type(arc);
+        let et = code & crate::graph::TYPE_MASK;
         if let Some(st) = stage
             && !st.allows(et, g.label(v))
         {
-            continue;
+            return true;
         }
         let ts = g.arc_timestamp(arc);
         if !temporal.allows_transition(prev_ts, ts) {
-            continue;
+            return true;
         }
-        if !gv.hop_allowed(u, v, arc, u_is_source, v_is_terminal) {
-            continue;
+        if !gv.hop_allowed_decoded(u, v, code, arc, u_is_source, v_is_terminal) {
+            return true;
         }
-        let fwd = g.arc_forward(arc);
-        let w = gv.arc_weight(u, arc);
+        let fwd = (code & crate::graph::FORWARD) != 0;
+        let w = gv.arc_weight_decoded(u, v, code, arc);
         emit(v, et, fwd, w, ts);
-    }
+        true
+    });
     if let Some(delta) = gv.delta() {
         for darc in delta.delta_arcs(u) {
             let v = darc.target;
@@ -875,17 +875,14 @@ fn hop_cost_exact<F: HopFilter>(
     v_is_terminal: bool,
 ) -> f64 {
     let g = gv.graph();
+    let want = crate::graph::arc_code(h.edge_type, h.forward);
     let mut best = f64::INFINITY;
-    for arc in g.arcs(h.from) {
-        if g.arc_target(arc) == h.to
-            && g.arc_type(arc) == h.edge_type
-            && g.arc_forward(arc) == h.forward
-            && g.arc_timestamp(arc) == ts
-            && gv.hop_allowed(h.from, h.to, arc, u_is_source, v_is_terminal)
-        {
-            best = best.min(gv.arc_weight(h.from, arc));
+    g.for_each_arc_matching_target(h.from, want, h.to, |arc| {
+        if g.arc_timestamp(arc) == ts && gv.hop_allowed_decoded(h.from, h.to, want, arc, u_is_source, v_is_terminal) {
+            best = best.min(gv.arc_weight_decoded(h.from, h.to, want, arc));
         }
-    }
+        true
+    });
     if let Some(delta) = gv.delta() {
         for darc in delta.delta_arcs(h.from) {
             if darc.target == h.to

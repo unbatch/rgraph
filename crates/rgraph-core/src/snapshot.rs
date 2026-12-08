@@ -39,6 +39,22 @@ impl Provenance {
     }
 }
 
+/// Page-fence stride for [`SectionKind::KeyRadixIndex`](crate::pack::SectionKind::KeyRadixIndex):
+/// 512 × 8-byte `u64` hashes = 4 KiB (1 NVMe/OS page per fence interval).
+pub(crate) const KEY_RADIX_STRIDE: usize = 512;
+
+/// Minimum node count before automatically emitting a page-fence `KeyRadixIndex` section.
+pub(crate) const KEY_RADIX_MIN_NODES: usize = 1024;
+
+/// Build a 4 KiB page-fence index storing every 512th entry of sorted `key_hashes`.
+#[must_use]
+pub(crate) fn build_key_radix(key_hashes: &[u64]) -> Vec<u64> {
+    if key_hashes.is_empty() {
+        return Vec::new();
+    }
+    key_hashes.iter().step_by(KEY_RADIX_STRIDE).copied().collect()
+}
+
 /// Everything the search engine needs at query time.
 ///
 /// All large arrays are zero-copy mapped regions so a packed `RGRAPH01` file is served straight from disk
@@ -57,6 +73,9 @@ pub struct Snapshot {
     /// touching `key_blob` until hash candidates match.
     key_hashes: Region<u64>,
     key_nodes: Region<NodeId>,
+    /// Optional 4 KiB page-fence index (`key_hashes[0, 512, 1024, ...]`) narrowing `resolve()` to
+    /// a single 512-entry page (`<= 1` `NVMe` I/O on cold page cache).
+    key_radix: Region<u64>,
     /// Display names packed in one contiguous blob (`name_off` length `n + 1`, empty if absent).
     name_blob: Region<u8>,
     name_off: Region<u64>,
@@ -223,6 +242,7 @@ impl Snapshot {
             key_off,
             key_hashes,
             key_nodes,
+            key_radix: Region::default(),
             name_blob,
             name_off,
             mapped_bytes,
@@ -234,6 +254,18 @@ impl Snapshot {
     pub(crate) fn with_label_index(mut self, label_index: LabelIndex) -> Self {
         self.label_index = label_index;
         self
+    }
+
+    pub(crate) fn with_key_radix(mut self, key_radix: Region<u64>) -> Self {
+        self.key_radix = key_radix;
+        self
+    }
+
+    /// Returns `true` when this snapshot carries a 4 KiB page-fence [`KeyRadixIndex`].
+    #[must_use]
+    #[inline]
+    pub fn has_key_radix(&self) -> bool {
+        !self.key_radix.is_empty()
     }
 
     /// Returns `true` when this snapshot carries a compressed Roaring/bitpacked [`LabelIndex`].
@@ -253,8 +285,7 @@ impl Snapshot {
     /// Build and attach a compressed [`LabelIndex`] in memory if not already present.
     pub fn build_label_index(&mut self) {
         if self.label_index.is_empty() {
-            let (_, _, _, _, _, label, _) = self.graph.raw_parts();
-            self.label_index = LabelIndex::build(label);
+            self.label_index = LabelIndex::build(self.graph.raw_label());
         }
     }
 
@@ -265,8 +296,7 @@ impl Snapshot {
         if !self.label_index.is_empty() {
             return self.label_index.label_count(label);
         }
-        let (_, _, _, _, _, labels, _) = self.graph.raw_parts();
-        labels.iter().filter(|&&l| l == label).count() as u32
+        self.graph.raw_label().iter().filter(|&&l| l == label).count() as u32
     }
 
     /// Zero-allocation ascending iterator over nodes with `label` when a compressed [`LabelIndex`]
@@ -279,6 +309,8 @@ impl Snapshot {
     /// Warm hot CSR arrays into page cache and advise `MADV_RANDOM` on cold sections.
     pub fn warm(&self) {
         self.graph.prefault();
+        self.key_radix.advise_willneed();
+        let _ = crate::region::prefault(&self.key_radix);
         self.key_hashes.advise_random();
         self.key_nodes.advise_random();
         self.key_blob.advise_random();
@@ -290,6 +322,62 @@ impl Snapshot {
         self.label_index.advise_random();
     }
 
+    /// Hybrid NVMe/RAM warmup for billion-edge deployments where the full CSR exceeds host RAM:
+    /// advises `MADV_RANDOM` on large CSR adjacency payloads and cold sections while prefaulting
+    /// only tiny index headers (`KeyRadixIndex` and `LabelIndex` directory).
+    ///
+    /// Use [`Self::warm_hybrid_with_options`] to also pin per-node arrays (`off`/`label`/`degree`)
+    /// when host RAM permits.
+    pub fn warm_hybrid(&self) {
+        self.warm_hybrid_with_options(false);
+    }
+
+    /// Configurable hybrid warmup: advises `MADV_RANDOM` on large CSR data and cold sections,
+    /// prefaults `KeyRadixIndex` and `LabelIndex` headers, and optionally prefaults per-node arrays
+    /// when `pin_node_arrays` is `true`.
+    pub fn warm_hybrid_with_options(&self, pin_node_arrays: bool) {
+        self.graph.advise_random_csr();
+        if pin_node_arrays {
+            self.graph.prefault_node_arrays();
+        } else {
+            self.graph.advise_random_node_arrays();
+        }
+        self.key_hashes.advise_random();
+        self.key_nodes.advise_random();
+        self.key_blob.advise_random();
+        self.key_off.advise_random();
+        self.name_blob.advise_random();
+        self.name_off.advise_random();
+        self.node_attrs.advise_random();
+        self.edge_attrs.advise_random();
+        self.label_index.advise_random();
+        // Prefault only tiny metadata/index sections (`KeyRadixIndex`, `LabelIndex` directory).
+        self.key_radix.advise_willneed();
+        let _ = crate::region::prefault(&self.key_radix);
+        self.label_index.prefault_header();
+    }
+
+    #[inline]
+    fn key_hash_range(&self, h: u64) -> (usize, usize) {
+        let lo = if self.key_radix.is_empty() {
+            self.key_hashes.partition_point(|&x| x < h)
+        } else {
+            let p = self.key_radix.partition_point(|&x| x < h);
+            if p == 0 {
+                0
+            } else {
+                let start = ((p - 1) * KEY_RADIX_STRIDE).min(self.key_hashes.len());
+                let end = (p * KEY_RADIX_STRIDE).min(self.key_hashes.len());
+                start + self.key_hashes[start..end].partition_point(|&x| x < h)
+            }
+        };
+        let mut hi = lo;
+        while hi < self.key_hashes.len() && self.key_hashes[hi] == h {
+            hi += 1;
+        }
+        (lo, hi)
+    }
+
     /// Resolve a node by its external UTF-8 key, optionally restricted to a specific [`LabelId`].
     #[must_use]
     pub fn resolve(&self, label: Option<LabelId>, key: &str) -> Option<NodeId> {
@@ -297,8 +385,7 @@ impl Snapshot {
             return None;
         }
         let h = fnv1a_64(key.as_bytes());
-        let lo = self.key_hashes.partition_point(|&x| x < h);
-        let hi = lo + self.key_hashes[lo..].partition_point(|&x| x == h);
+        let (lo, hi) = self.key_hash_range(h);
         for i in lo..hi {
             let node = self.key_nodes[i];
             if let Some(req_label) = label
@@ -321,8 +408,7 @@ impl Snapshot {
             return out;
         }
         let h = fnv1a_64(key.as_bytes());
-        let lo = self.key_hashes.partition_point(|&x| x < h);
-        let hi = lo + self.key_hashes[lo..].partition_point(|&x| x == h);
+        let (lo, hi) = self.key_hash_range(h);
         for i in lo..hi {
             let node = self.key_nodes[i];
             if self.key_of(node) == key {
@@ -717,6 +803,7 @@ impl Snapshot {
             + self.key_off.byte_len()
             + self.key_hashes.byte_len()
             + self.key_nodes.byte_len()
+            + self.key_radix.byte_len()
             + self.name_blob.byte_len()
             + self.name_off.byte_len()
             + self.node_attrs.array_bytes()
@@ -731,11 +818,22 @@ impl Snapshot {
             + self.key_off.owned_bytes()
             + self.key_hashes.owned_bytes()
             + self.key_nodes.owned_bytes()
+            + self.key_radix.owned_bytes()
             + self.name_blob.owned_bytes()
             + self.name_off.owned_bytes()
             + self.node_attrs.owned_bytes()
             + self.edge_attrs.owned_bytes()
             + self.label_index.owned_bytes()
+    }
+
+    #[must_use]
+    pub(crate) fn raw_key_radix(&self) -> &[u64] {
+        &self.key_radix
+    }
+
+    #[must_use]
+    pub(crate) fn clone_key_radix(&self) -> Region<u64> {
+        self.key_radix.clone()
     }
 
     #[allow(clippy::type_complexity)]

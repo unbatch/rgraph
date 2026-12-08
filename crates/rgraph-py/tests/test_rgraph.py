@@ -352,4 +352,43 @@ def test_v04_parity_predicate_temporal_hop_template_and_delta() -> None:
         )
 
 
+def test_milestone_1c_verify_mode_warm_hybrid_and_searcher_controls(tmp_path):
+    snap = rgraph.from_arrow(
+        {"key": ["a", "b", "c"], "label": ["Person", "Person", "Person"]},
+        {"src": ["a", "b"], "dst": ["b", "c"], "type": ["KNOWS", "KNOWS"]},
+    )
+    path = tmp_path / "m1c.rgraph"
+    snap.save(str(path))
+    raw = snap.to_bytes()
+
+    for mode in ("structural", "full", "header_only"):
+        s_disk = rgraph.Snapshot.open(str(path), verify_mode=mode, max_dense_bytes=1024 * 1024)
+        s_disk.warm_hybrid()
+        assert s_disk.pair("a", "c")["found"] is True
+        s_disk.clear_searchers()
+
+        s_mem = rgraph.Snapshot.from_bytes(raw, verify_mode=mode, max_dense_bytes=1024 * 1024)
+        s_mem.warm_hybrid()
+        assert s_mem.pair("a", "c")["found"] is True
+        s_mem.clear_searchers()
+
+    with pytest.raises(ValueError):
+        rgraph.Snapshot.open(str(path), verify_mode="invalid")
+    with pytest.raises(ValueError):
+        rgraph.Snapshot.open(str(path), verify=True, verify_mode="header_only")
+    with pytest.raises(ValueError):
+        rgraph.Snapshot.from_bytes(raw, verify_mode="invalid")
+    with pytest.raises(TypeError):
+        rgraph.Snapshot.open(str(path), max_dense_bytes=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        rgraph.Snapshot.open(str(path), max_dense_bytes=-1)
+    with pytest.raises(TypeError):
+        rgraph.Snapshot.from_bytes(raw, max_dense_bytes=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        rgraph.Snapshot.from_bytes(raw, max_dense_bytes=-16)
+    s_zero = rgraph.Snapshot.open(str(path), max_dense_bytes=0)
+    assert s_zero.pair("a", "c")["found"] is True
+    s_zero.clear_searchers()
+
+
 

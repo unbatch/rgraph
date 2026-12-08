@@ -738,8 +738,6 @@ impl ProfileAccelerator {
         let need_exempt_in = has_exempt_rules && !bidirectional_eligible;
         let limited_mask = rules.limited_mask;
         let exempt_endpoints = rules.exempt_endpoints;
-        let etype = g.raw_etype();
-        let adj = g.raw_adj();
 
         let count_range = |node_start: usize, node_end: usize| -> (u64, u64, u64) {
             let mut normal = 0u64;
@@ -748,19 +746,14 @@ impl ProfileAccelerator {
             for u_idx in node_start..node_end {
                 let u = u_idx as NodeId;
                 let u_deg = g.degree(u);
-                for arc in g.arcs(u) {
-                    let v = adj[arc];
-                    if v == u {
-                        continue;
-                    }
-                    let code = etype[arc];
-                    if !gv.code_allowed(code) {
-                        continue;
+                g.for_each_arc(u, |v, code, arc| {
+                    if v == u || !gv.code_allowed(code) {
+                        return true;
                     }
                     let t = code & TYPE_MASK;
                     let is_fwd = (code & FORWARD) != 0;
                     if !F::IS_NOOP && !filter.allow_hop(g, u, v, arc, t, is_fwd) {
-                        continue;
+                        return true;
                     }
                     if limited_mask != 0 && (limited_mask & (1u64 << t)) != 0 {
                         let lim = rules.limit[t as usize];
@@ -773,11 +766,12 @@ impl ProfileAccelerator {
                                     exempt_in += 1;
                                 }
                             }
-                            continue;
+                            return true;
                         }
                     }
                     normal += 1;
-                }
+                    true
+                });
             }
             (normal, exempt_out, exempt_in)
         };
@@ -953,8 +947,6 @@ impl ProfileAccelerator {
         let mut hub_bits = vec![0u64; num_words];
         let mut counts = vec![0u32; n];
         let mut exempt_counts = if has_exempt_rules { vec![0u32; n] } else { Vec::new() };
-        let etype = g.raw_etype();
-        let adj = g.raw_adj();
         let hub_threshold = profile.hub_threshold;
         let limited_mask = rules.limited_mask;
         let exempt_endpoints = rules.exempt_endpoints;
@@ -976,20 +968,14 @@ impl ProfileAccelerator {
                 }
                 let mut cnt = 0u32;
                 let mut ecnt = 0u32;
-                let range = g.arcs(u);
-                for arc in range {
-                    let v = adj[arc];
-                    if v == u {
-                        continue;
-                    }
-                    let code = etype[arc];
-                    if !gv.code_allowed(code) {
-                        continue;
+                g.for_each_arc(u, |v, code, arc| {
+                    if v == u || !gv.code_allowed(code) {
+                        return true;
                     }
                     let t = code & TYPE_MASK;
                     let is_fwd = (code & FORWARD) != 0;
                     if !F::IS_NOOP && !filter.allow_hop(g, u, v, arc, t, is_fwd) {
-                        continue;
+                        return true;
                     }
                     if limited_mask != 0 && (limited_mask & (1u64 << t)) != 0 {
                         let lim = rules.limit[t as usize];
@@ -1002,11 +988,12 @@ impl ProfileAccelerator {
                                     local_exempt_in += 1;
                                 }
                             }
-                            continue;
+                            return true;
                         }
                     }
                     cnt += 1;
-                }
+                    true
+                });
                 cnt_slice[local] = cnt;
                 if has_exempt_rules {
                     ecnt_slice[local] = ecnt;
@@ -1052,7 +1039,25 @@ impl ProfileAccelerator {
             unreachable!()
         };
 
-        // Prefix sum offsets.
+        // Sum totals and enforce budget BEFORE allocating `off_u64` / `exempt_off_u64`
+        // (avoids a 16+ B/node offset spike before budget rejection).
+        let total_arcs_u64: u64 = counts.iter().map(|&c| u64::from(c)).sum();
+        let total_exempt_u64: u64 =
+            if has_exempt_rules { exempt_counts.iter().map(|&c| u64::from(c)).sum() } else { 0 };
+        let (Ok(total_arcs), Ok(total_exempt), Ok(total_exempt_in_usize)) =
+            (usize::try_from(total_arcs_u64), usize::try_from(total_exempt_u64), usize::try_from(total_exempt_in))
+        else {
+            return None;
+        };
+
+        if let Some(limit) = max_bytes {
+            let projected = Self::projected_resident_bytes(n, total_arcs, total_exempt, total_exempt_in_usize);
+            if projected > limit {
+                return None;
+            }
+        }
+
+        // Prefix sum offsets (allocated only after budget check passes).
         let mut off_u64 = Vec::with_capacity(n + 1);
         let mut acc = 0u64;
         off_u64.push(0);
@@ -1061,36 +1066,20 @@ impl ProfileAccelerator {
             off_u64.push(acc);
         }
         drop(counts);
-        let total_arcs = acc as usize;
 
-        let (exempt_off_u64, total_exempt) = if has_exempt_rules {
-            let mut e_acc = 0u64;
+        let exempt_off_u64 = if total_exempt > 0 {
+            let mut eoff = Vec::with_capacity(n + 1);
+            let mut cur = 0u64;
+            eoff.push(0);
             for &c in &exempt_counts {
-                e_acc += u64::from(c);
+                cur += u64::from(c);
+                eoff.push(cur);
             }
-            if e_acc > 0 {
-                let mut eoff = Vec::with_capacity(n + 1);
-                let mut cur = 0u64;
-                eoff.push(0);
-                for &c in &exempt_counts {
-                    cur += u64::from(c);
-                    eoff.push(cur);
-                }
-                (eoff, cur as usize)
-            } else {
-                (Vec::new(), 0)
-            }
+            eoff
         } else {
-            (Vec::new(), 0)
+            Vec::new()
         };
         drop(exempt_counts);
-
-        if let Some(limit) = max_bytes {
-            let projected = Self::projected_resident_bytes(n, total_arcs, total_exempt, total_exempt_in as usize);
-            if projected > limit {
-                return None;
-            }
-        }
 
         let mut arcs = vec![ProjArc::ZERO; total_arcs];
         let mut exempt_arcs = vec![ProjArc::ZERO; total_exempt];
@@ -1117,26 +1106,21 @@ impl ProfileAccelerator {
                 let erow_start = if has_exempt_out { (eoff_ref[u_idx] - exempt_base) as usize } else { 0 };
                 let mut epos = erow_start;
 
-                for arc in g.arcs(u) {
-                    let v = adj[arc];
-                    if v == u {
-                        continue;
-                    }
-                    let code = etype[arc];
-                    if !gv.code_allowed(code) {
-                        continue;
+                g.for_each_arc(u, |v, code, arc| {
+                    if v == u || !gv.code_allowed(code) {
+                        return true;
                     }
                     let t = code & TYPE_MASK;
                     let is_fwd = (code & FORWARD) != 0;
                     if !F::IS_NOOP && !filter.allow_hop(g, u, v, arc, t, is_fwd) {
-                        continue;
+                        return true;
                     }
                     if limited_mask != 0 && (limited_mask & (1u64 << t)) != 0 {
                         let lim = rules.limit[t as usize];
                         let obj_deg = if is_fwd { g.degree(v) } else { u_deg };
                         if obj_deg > lim {
                             if exempt_endpoints {
-                                let w = f64_to_f32_floor(gv.arc_weight(u, arc));
+                                let w = f64_to_f32_floor(gv.arc_weight_decoded(u, v, code, arc));
                                 if !is_fwd {
                                     local_min = local_min.min(w);
                                     exempt_chunk[epos] = ProjArc { target: v, weight: w };
@@ -1146,14 +1130,15 @@ impl ProfileAccelerator {
                                     local_exempt_in.entry(v).or_default().push(ProjArc { target: u, weight: w });
                                 }
                             }
-                            continue;
+                            return true;
                         }
                     }
-                    let w = f64_to_f32_floor(gv.arc_weight(u, arc));
+                    let w = f64_to_f32_floor(gv.arc_weight_decoded(u, v, code, arc));
                     local_min = local_min.min(w);
                     arcs_chunk[pos] = ProjArc { target: v, weight: w };
                     pos += 1;
-                }
+                    true
+                });
 
                 sort_proj_row(&mut arcs_chunk[row_start..pos]);
                 if has_exempt_out {
@@ -2319,7 +2304,6 @@ impl ProfileAccelerator {
         let last = nodes.len() - 1;
         let mut hops = Vec::with_capacity(last);
         let mut total_cost = 0.0f64;
-        let adj = base_graph.raw_adj();
         let dir_mask = base_graph.directed_mask();
         let (rev_allowed, fwd_allowed) = match self.direction {
             Direction::Undirected => (self.allowed_types, self.allowed_types),
@@ -2336,42 +2320,40 @@ impl ProfileAccelerator {
             let v_is_terminal = i + 1 == last;
             let mut best: Option<(f64, EdgeTypeId, bool)> = None;
 
-            let range = gv.arcs(u);
-            if base_graph.is_sorted_csr() && range.len() >= 64 {
+            let row_len = base_graph.row_arc_count(u);
+            if base_graph.is_sorted_csr() && row_len >= 64 {
                 for (is_fwd, mut mask) in [(false, rev_allowed), (true, fwd_allowed)] {
                     while mask != 0 {
                         let t = mask.trailing_zeros() as EdgeTypeId;
                         mask &= mask - 1;
                         let code = arc_code(t, is_fwd);
-                        let code_range = base_graph.arcs_of_code(u, code);
-                        let pos = adj[code_range.clone()].partition_point(|&dst| dst < v);
-                        let mut arc = code_range.start + pos;
-                        while arc < code_range.end && adj[arc] == v {
-                            if gv.hop_allowed(u, v, arc, u_is_source, v_is_terminal) {
-                                let w = gv.arc_weight(u, arc);
+                        base_graph.for_each_arc_matching_target(u, code, v, |arc| {
+                            if gv.hop_allowed_decoded(u, v, code, arc, u_is_source, v_is_terminal) {
+                                let w = gv.arc_weight_decoded(u, v, code, arc);
                                 if best.is_none_or(|(bw, _, _)| w < bw) {
                                     best = Some((w, t, is_fwd));
                                 }
                             }
-                            arc += 1;
-                        }
+                            true
+                        });
                     }
                 }
             } else {
-                for arc in range {
-                    if adj[arc] != v {
-                        continue;
+                base_graph.for_each_arc(u, |dst, code, arc| {
+                    if dst != v {
+                        return true;
                     }
-                    if !gv.hop_allowed(u, v, arc, u_is_source, v_is_terminal) {
-                        continue;
+                    if !gv.hop_allowed_decoded(u, v, code, arc, u_is_source, v_is_terminal) {
+                        return true;
                     }
-                    let w = gv.arc_weight(u, arc);
-                    let t = gv.arc_type(arc);
-                    let fwd = gv.arc_forward(arc);
+                    let w = gv.arc_weight_decoded(u, v, code, arc);
+                    let t = code & TYPE_MASK;
+                    let fwd = (code & FORWARD) != 0;
                     if best.is_none_or(|(bw, _, _)| w < bw) {
                         best = Some((w, t, fwd));
                     }
-                }
+                    true
+                });
             }
 
             let (w, edge_type, forward) = best?;

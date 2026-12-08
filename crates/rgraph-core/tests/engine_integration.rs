@@ -756,3 +756,380 @@ fn open_snapshot_from_vec_and_strict_json_validation() {
     assert!(engine.enumerate(0, 1, false, &bad, rgraph_core::CancelToken::none()).is_err());
     assert!(engine.cycles(0, &bad, rgraph_core::CancelToken::none()).is_err());
 }
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn compressed_csr_matches_flat_bit_for_bit_across_all_kernels_and_features() {
+    use rgraph_core::attrs::{AttrValue, EdgeAttrsBuilder, NodeAttrsBuilder};
+    use rgraph_core::components;
+    use rgraph_core::graph::{NoopHopFilter, build_csr_with_named_hot_cols};
+    use rgraph_core::hot_cols::{
+        EdgePredicate, HotColBound, HotColScope, NamedEdgeHotInput, NamedHotCol, NamedHotPredicate,
+    };
+    use rgraph_core::pack::{
+        OpenOptions, VerifyMode, compress_snapshot_file, decompress_snapshot_file, open_snapshot_with_options,
+        refresh_snapshot_edges, write_snapshot,
+    };
+    use rgraph_core::schema::{Direction, EndpointPenalty, Profile, Schema};
+    use rgraph_core::snapshot::{Provenance, Snapshot};
+    use rgraph_core::temporal::{HopStage, HopTemplate, TemporalBounds};
+    use rgraph_core::{
+        AccelScratch, CancelToken, CyclesQuery, DeltaEdge, DeltaOverlay, EnumerateQuery, ExpandQuery, MeetQuery,
+        PairQuery, PprQuery, ProfileAccelerator, QueryEngine, QuerySpec, ReachQuery, Searcher, YenQuery,
+    };
+    use std::collections::BTreeMap;
+
+    // Build a rich 1200-node graph with:
+    // - mega-hub (node 0 connected to 1100 nodes via e_wire, triggering skip tables >= 1024)
+    // - multigraph parallel edges (delta == 0)
+    // - explicit arc weights, timestamps, amounts, node hot codes/scores, node & arc NamedHotCols
+    // - alpha > 0.0, penalized label, EndpointPenalty::Target and EndpointPenalty::Both
+    // - KeyRadixIndex (>= 1024 nodes) and LabelIndex
+    let n = 1200usize;
+    let mut schema = Schema::new(0.45);
+    schema.tie_break_eps = 1e-6;
+    let l_acc = schema.add_label("Account", false).unwrap();
+    let l_hub = schema.add_label("HubOrg", true).unwrap();
+    let e_wire = schema.add_edge_type("WIRE", 1.0, true).unwrap();
+    let e_owns = schema.add_edge_type("OWNS", 1.5, true).unwrap();
+    let e_link = schema.add_edge_type("LINK", 1.2, false).unwrap();
+    schema.edge_types[e_owns as usize].endpoint_penalty = EndpointPenalty::Target;
+    schema.edge_types[e_link as usize].endpoint_penalty = EndpointPenalty::Both;
+    schema.edge_types[e_wire as usize].reverse_weight = Some(1.35);
+    schema.profiles.push(Profile {
+        name: "default".into(),
+        allowed_types: schema.all_edge_types_mask(),
+        direction: Direction::Undirected,
+        max_hops: 5,
+        default_cost_cap: 30.0,
+        hub_threshold: 500,
+        mass_limits: BTreeMap::new(),
+        exempt_endpoints: true,
+    });
+
+    let mut labels = vec![l_acc; n];
+    labels[0] = l_hub;
+    for i in (10..n).step_by(25) {
+        labels[i] = l_hub;
+    }
+
+    let mut edges: Vec<(u32, u32, u8, Option<f32>)> = Vec::new();
+    let mut ts: Vec<i64> = Vec::new();
+    let mut amt: Vec<f64> = Vec::new();
+    let mut cur_col: Vec<u32> = Vec::new();
+
+    let mut push_edge = |u: u32, v: u32, et: u8, w: Option<f32>, t: i64, a: f64, c: u32| {
+        edges.push((u, v, et, w));
+        ts.push(t);
+        amt.push(a);
+        cur_col.push(c);
+    };
+
+    // Mega-hub node 0 -> nodes 1..=1100 with a few parallel edges right on skip boundaries (256, 512).
+    for v in 1..=1100u32 {
+        let w = if v % 7 == 0 { Some(0.5 + (v % 5) as f32 * 0.25) } else { None };
+        push_edge(0, v, e_wire, w, 1_000 + i64::from(v), 100.0 + f64::from(v), if v % 2 == 0 { 840 } else { 978 });
+        if v == 256 || v == 512 || v == 5 {
+            // Multigraph parallel edge (delta == 0 in compressed run!)
+            push_edge(0, v, e_wire, Some(0.4), 2_000 + i64::from(v), 500.0, 840);
+        }
+    }
+    // Rich local subgraph on nodes 1..40 for paths, cycles, Yen's, temporal chains, patterns, meet, ppr.
+    for i in 1..30u32 {
+        push_edge(i, i + 1, e_wire, Some(0.8), 100 + i64::from(i) * 10, 250.0, 840);
+        push_edge(i, i + 1, e_owns, None, 105 + i64::from(i) * 10, 400.0, 978);
+        if i + 2 <= 30 {
+            push_edge(i, i + 2, e_link, Some(1.1), 110 + i64::from(i) * 10, 600.0, 840);
+        }
+        if i % 4 == 0 {
+            push_edge(i + 1, i - 1, e_wire, Some(0.9), 200 + i64::from(i) * 10, 300.0, 840);
+        }
+    }
+    // Disconnected cluster on 1150..1170 to exercise components.
+    for i in 1150..1165u32 {
+        push_edge(i, i + 1, e_link, None, 500, 50.0, 978);
+    }
+
+    let node_codes: Vec<u32> = (0..n as u32).map(|i| (i % 5) + 1).collect();
+    let node_scores: Vec<f32> = (0..n as u32).map(|i| (i % 10) as f32 * 0.1).collect();
+    let named_edges = vec![NamedEdgeHotInput::U32 { name: "currency".into(), values: cur_col }];
+    let named_nodes = vec![NamedHotCol::node_i64("tier", (0..n).map(|i| i64::from((i % 4) as u32)).collect())];
+
+    let graph = build_csr_with_named_hot_cols(
+        &schema,
+        n,
+        labels,
+        &edges,
+        None,
+        Some(&ts),
+        Some(&amt),
+        Some(node_codes),
+        Some(node_scores),
+        &named_edges,
+        named_nodes,
+    );
+
+    let mut nb = NodeAttrsBuilder::new();
+    nb.push(1, "country", &AttrValue::String("US".into()));
+    nb.push(10, "country", &AttrValue::String("DE".into()));
+    let mut eb = EdgeAttrsBuilder::new();
+    eb.push(1, 2, e_wire, "channel", &AttrValue::String("SWIFT".into()));
+
+    let keys: Vec<String> = (0..n).map(|i| format!("acct-{i:04}")).collect();
+    let names: Vec<String> = (0..n).map(|i| format!("Account {i}")).collect();
+    let prov = Provenance {
+        node_count: n as u32,
+        edge_count: edges.len() as u64,
+        created_at: 1_700_000_000,
+        dataset: "parity".into(),
+    };
+    let flat_orig = Snapshot::from_parts(schema, prov, graph, nb.finish(), eb.finish(), &keys, &names);
+
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let flat_path = dir.join(format!("rgraph_parity_flat_{pid}.rgraph"));
+    let comp_path = dir.join(format!("rgraph_parity_comp_{pid}.rgraph"));
+    let decomp_path = dir.join(format!("rgraph_parity_decomp_{pid}.rgraph"));
+
+    write_snapshot(&flat_orig, &flat_path).expect("write flat");
+    compress_snapshot_file(&flat_path, &comp_path).expect("compress");
+    decompress_snapshot_file(&comp_path, &decomp_path).expect("decompress");
+
+    let flat = open_snapshot_with_options(&flat_path, OpenOptions { verify: VerifyMode::Full }).expect("open flat");
+    let comp_full =
+        open_snapshot_with_options(&comp_path, OpenOptions { verify: VerifyMode::Full }).expect("open comp full");
+    let comp_ho =
+        open_snapshot_with_options(&comp_path, OpenOptions { verify: VerifyMode::HeaderOnly }).expect("open comp ho");
+    let decomp =
+        open_snapshot_with_options(&decomp_path, OpenOptions { verify: VerifyMode::Full }).expect("open decomp");
+
+    assert!(!flat.graph.is_compressed_csr());
+    assert!(comp_full.graph.is_compressed_csr());
+    assert!(comp_ho.graph.is_compressed_csr());
+    assert!(!decomp.graph.is_compressed_csr());
+    assert!(comp_full.has_key_radix());
+    assert!(comp_ho.has_key_radix());
+    assert_eq!(flat.graph.arc_count(), comp_full.graph.arc_count());
+    assert_eq!(flat.graph.arc_count(), decomp.graph.arc_count());
+    assert_eq!(flat.graph.min_explicit_weight().to_bits(), comp_ho.graph.min_explicit_weight().to_bits());
+
+    // Build identical DeltaOverlay (one added bridge + one tombstone) to test delta path on both.
+    let mut delta = DeltaOverlay::new();
+    delta
+        .add_edge(DeltaEdge {
+            from: 1,
+            to: 20,
+            edge_type: e_wire,
+            weight: Some(0.6),
+            timestamp: Some(150),
+            amount: Some(777.0),
+        })
+        .unwrap();
+    delta.delete_edge(2, 3, e_wire).unwrap();
+
+    let all_types = flat.schema.all_edge_types_mask();
+    let allowed_cur = [840u32];
+    let named_preds =
+        [NamedHotPredicate { name: "currency", scope: HotColScope::Arc, bound: HotColBound::U32In(&allowed_cur) }];
+    let pred = EdgePredicate::new().with_min_amount(100.0).with_named(&named_preds);
+
+    let path_sig = |p: &Option<rgraph_core::Path>| -> Option<(Vec<u32>, u64)> {
+        p.as_ref().map(|x| (x.nodes.clone(), x.cost.to_bits()))
+    };
+
+    for comp in [&comp_full, &comp_ho] {
+        // 1. PairQuery (sparse, forced paged dense, Potential, EdgePredicate, DeltaOverlay) across directions.
+        for dir_mode in [Direction::Undirected, Direction::Outgoing, Direction::Incoming, Direction::Schema] {
+            let vf = flat.graph.view(all_types, 500, dir_mode);
+            let vc = comp.graph.view(all_types, 500, dir_mode);
+            let mut sc_f = Searcher::new(n);
+            let mut sc_c = Searcher::new(n);
+
+            let (pf, _) = PairQuery::new(1, 15).max_hops(6).cost_cap(40.0).use_potential(false).run(&mut sc_f, vf);
+            let (pc, _) = PairQuery::new(1, 15).max_hops(6).cost_cap(40.0).use_potential(false).run(&mut sc_c, vc);
+            assert_eq!(path_sig(&pf), path_sig(&pc), "PairQuery sparse mismatch for {dir_mode:?}");
+
+            // Force paged dense mode.
+            sc_f.set_sparse_max_cap(0);
+            sc_c.set_sparse_max_cap(0);
+            let (pf_d, _) = PairQuery::new(1, 15).max_hops(6).cost_cap(40.0).use_potential(false).run(&mut sc_f, vf);
+            let (pc_d, _) = PairQuery::new(1, 15).max_hops(6).cost_cap(40.0).use_potential(false).run(&mut sc_c, vc);
+            assert_eq!(path_sig(&pf_d), path_sig(&pc_d), "PairQuery dense mismatch for {dir_mode:?}");
+            assert_eq!(path_sig(&pf), path_sig(&pf_d), "sparse vs paged dense mismatch for {dir_mode:?}");
+
+            // With Potential + A*.
+            let (pf_a, _) = PairQuery::new(1, 15).max_hops(6).cost_cap(40.0).use_potential(true).run(&mut sc_f, vf);
+            let (pc_a, _) = PairQuery::new(1, 15).max_hops(6).cost_cap(40.0).use_potential(true).run(&mut sc_c, vc);
+            assert_eq!(path_sig(&pf_a), path_sig(&pc_a), "PairQuery A* mismatch for {dir_mode:?}");
+
+            // With EdgePredicate + DeltaOverlay.
+            let vfd = flat.graph.view(all_types, 500, dir_mode).with_delta(&delta).with_filter(pred);
+            let vcd = comp.graph.view(all_types, 500, dir_mode).with_delta(&delta).with_filter(pred);
+            let (pfd, _) = PairQuery::new(1, 22).max_hops(6).cost_cap(40.0).run(&mut sc_f, vfd);
+            let (pcd, _) = PairQuery::new(1, 22).max_hops(6).cost_cap(40.0).run(&mut sc_c, vcd);
+            assert_eq!(path_sig(&pfd), path_sig(&pcd), "PairQuery delta+pred mismatch for {dir_mode:?}");
+        }
+
+        // 2. YenQuery (with delta).
+        let vf = flat.graph.view(all_types, 500, Direction::Outgoing).with_delta(&delta);
+        let vc = comp.graph.view(all_types, 500, Direction::Outgoing).with_delta(&delta);
+        let mut sc_f = Searcher::new(n);
+        let mut sc_c = Searcher::new(n);
+        let (yf, _) = YenQuery::new(1, 10, 5).max_hops(6).cost_cap(30.0).run(&mut sc_f, vf);
+        let (yc, _) = YenQuery::new(1, 10, 5).max_hops(6).cost_cap(30.0).run(&mut sc_c, vc);
+        assert!(!yf.is_empty(), "YenQuery should find paths");
+        assert_eq!(yf.len(), yc.len(), "YenQuery len mismatch");
+        for (a, b) in yf.iter().zip(&yc) {
+            assert_eq!(a.path.nodes, b.path.nodes, "YenQuery path mismatch");
+            assert_eq!(a.path.cost.to_bits(), b.path.cost.to_bits(), "YenQuery cost mismatch");
+        }
+
+        // 3. EnumerateQuery (shortest AND pattern).
+        let ef_s = EnumerateQuery::new(1, 7).max_hops(5).shortest_only(true).limit(20).run(vf);
+        let ec_s = EnumerateQuery::new(1, 7).max_hops(5).shortest_only(true).limit(20).run(vc);
+        assert_eq!(
+            ef_s.paths.iter().map(|p| (&p.nodes, p.cost.to_bits())).collect::<Vec<_>>(),
+            ec_s.paths.iter().map(|p| (&p.nodes, p.cost.to_bits())).collect::<Vec<_>>(),
+            "Enumerate shortest mismatch"
+        );
+        let ef_p = EnumerateQuery::new(1, 6).min_hops(2).max_hops(4).shortest_only(false).limit(30).run(vf);
+        let ec_p = EnumerateQuery::new(1, 6).min_hops(2).max_hops(4).shortest_only(false).limit(30).run(vc);
+        assert_eq!(
+            ef_p.paths.iter().map(|p| (&p.nodes, p.cost.to_bits())).collect::<Vec<_>>(),
+            ec_p.paths.iter().map(|p| (&p.nodes, p.cost.to_bits())).collect::<Vec<_>>(),
+            "Enumerate pattern mismatch"
+        );
+
+        // 4. ExpandQuery (mega-hub node 0 exercising skip table + normal node 3).
+        for seed in [0u32, 3] {
+            let ex_f =
+                ExpandQuery::new(seed).depth(2).limit(60).run(flat.graph.view(all_types, 2000, Direction::Undirected));
+            let ex_c =
+                ExpandQuery::new(seed).depth(2).limit(60).run(comp.graph.view(all_types, 2000, Direction::Undirected));
+            assert_eq!(ex_f.nodes, ex_c.nodes, "Expand nodes mismatch for seed {seed}");
+            assert_eq!(ex_f.edges, ex_c.edges, "Expand edges mismatch for seed {seed}");
+            assert_eq!(ex_f.hubs_held, ex_c.hubs_held, "Expand hubs_held mismatch for seed {seed}");
+        }
+
+        // 5. ReachQuery, 6. MeetQuery, 7. CyclesQuery, 8. PprQuery.
+        let rf = ReachQuery::new(1).max_hops(4).cost_cap(10.0).limit(50).run(&mut sc_f, vf);
+        let rc = ReachQuery::new(1).max_hops(4).cost_cap(10.0).limit(50).run(&mut sc_c, vc);
+        assert_eq!(
+            rf.entries.iter().map(|e| (e.node, e.hops, e.cost.to_bits())).collect::<Vec<_>>(),
+            rc.entries.iter().map(|e| (e.node, e.hops, e.cost.to_bits())).collect::<Vec<_>>(),
+            "ReachQuery mismatch"
+        );
+
+        let mf = MeetQuery::new(&[1, 10])
+            .max_hops(5)
+            .cost_cap(15.0)
+            .limit(20)
+            .run(&mut sc_f, flat.graph.view(all_types, 500, Direction::Undirected));
+        let mc = MeetQuery::new(&[1, 10])
+            .max_hops(5)
+            .cost_cap(15.0)
+            .limit(20)
+            .run(&mut sc_c, comp.graph.view(all_types, 500, Direction::Undirected));
+        assert_eq!(
+            mf.bridges.iter().map(|b| (b.node, b.total_cost.to_bits())).collect::<Vec<_>>(),
+            mc.bridges.iter().map(|b| (b.node, b.total_cost.to_bits())).collect::<Vec<_>>(),
+            "MeetQuery mismatch"
+        );
+
+        let cyf = CyclesQuery::new(4).min_hops(2).max_hops(5).limit(20).run(vf);
+        let cyc = CyclesQuery::new(4).min_hops(2).max_hops(5).limit(20).run(vc);
+        assert_eq!(
+            cyf.cycles.iter().map(|c| (&c.nodes, c.cost.to_bits())).collect::<Vec<_>>(),
+            cyc.cycles.iter().map(|c| (&c.nodes, c.cost.to_bits())).collect::<Vec<_>>(),
+            "CyclesQuery mismatch"
+        );
+
+        let pf_ppr = PprQuery::new(&[1, 5]).alpha(0.15).eps(1e-4).limit(20).run(vf);
+        let pc_ppr = PprQuery::new(&[1, 5]).alpha(0.15).eps(1e-4).limit(20).run(vc);
+        assert_eq!(pf_ppr.scores.len(), pc_ppr.scores.len());
+        for (a, b) in pf_ppr.scores.iter().zip(&pc_ppr.scores) {
+            assert_eq!(a.0, b.0, "Ppr node mismatch");
+            assert!((a.1 - b.1).abs() < 1e-12, "Ppr score mismatch");
+        }
+
+        // 9. components::compute AND 4*N compute_summary.
+        let comp_f = components::compute(flat.graph.view(all_types, u32::MAX, Direction::Undirected));
+        let comp_c = components::compute(comp.graph.view(all_types, u32::MAX, Direction::Undirected));
+        assert_eq!(comp_f.count(), comp_c.count());
+        assert_eq!(comp_f.isolated(), comp_c.isolated());
+        assert_eq!(comp_f.largest(10), comp_c.largest(10));
+        let sum_f = components::compute_summary(&flat.graph, Some(all_types), 10);
+        let sum_c = components::compute_summary(&comp.graph, Some(all_types), 10);
+        assert_eq!(sum_f, sum_c, "compute_summary Flat vs Compressed mismatch");
+        assert_eq!(sum_c.count, comp_c.count());
+        assert_eq!(sum_c.isolated, comp_c.isolated());
+        assert_eq!(sum_c.largest, comp_c.largest(10));
+
+        // 10. Temporal (chronological + HopTemplate via PairQuery).
+        let tbounds = TemporalBounds::monotonic().with_min_ts(100).with_max_ts(500).with_max_gap(100);
+        let (tf, _) = PairQuery::new(1, 8).max_hops(6).cost_cap(30.0).temporal(tbounds).run(&mut sc_f, vf);
+        let (tc, _) = PairQuery::new(1, 8).max_hops(6).cost_cap(30.0).temporal(tbounds).run(&mut sc_c, vc);
+        assert!(tf.is_some(), "Temporal shortest_path should find a path");
+        assert_eq!(path_sig(&tf), path_sig(&tc), "Temporal shortest_path mismatch");
+
+        let tpl = HopTemplate {
+            stages: vec![
+                HopStage::new(1u64 << e_wire, rgraph_core::ALL_LABELS),
+                HopStage::new(1u64 << e_owns, rgraph_core::ALL_LABELS),
+            ],
+        };
+        let (tpf, _) = PairQuery::new(1, 3).max_hops(2).cost_cap(30.0).hop_template(&tpl).run(&mut sc_f, vf);
+        let (tpc, _) = PairQuery::new(1, 3).max_hops(2).cost_cap(30.0).hop_template(&tpl).run(&mut sc_c, vc);
+        assert!(tpf.is_some(), "HopTemplate shortest_path should find a path");
+        assert_eq!(path_sig(&tpf), path_sig(&tpc), "HopTemplate shortest_path mismatch");
+
+        // 11. ProfileAccelerator: pre-allocation budget rejection + full parity on Compressed CSR!
+        let prof = &flat.schema.profiles[0];
+        assert!(
+            ProfileAccelerator::try_build_with_budget(&comp.graph, prof, NoopHopFilter, 64, 1).is_none(),
+            "tight budget must reject cleanly before large allocs"
+        );
+        let acc_f = ProfileAccelerator::build(&flat.graph, prof);
+        let acc_c = ProfileAccelerator::build(&comp.graph, prof);
+        let mut ascr_f = AccelScratch::new();
+        let mut ascr_c = AccelScratch::new();
+        let (apf, _) = acc_f.pair(&flat.graph, &mut ascr_f, 1, 11, 40.0, 6);
+        let (apc, _) = acc_c.pair(&comp.graph, &mut ascr_c, 1, 11, 40.0, 6);
+        assert!(apf.is_some(), "ProfileAccelerator pair should find a path");
+        assert_eq!(path_sig(&apf), path_sig(&apc), "ProfileAccelerator pair mismatch");
+        let acf = acc_f.cross(&flat.graph, &[1, 2], &[11, 12], 40.0, 6, 1);
+        let acc_res = acc_c.cross(&comp.graph, &[1, 2], &[11, 12], 40.0, 6, 1);
+        assert!(!acf.is_empty(), "ProfileAccelerator cross should find paths");
+        assert_eq!(
+            acf.iter().map(|(u, v, p)| (*u, *v, &p.nodes, p.cost.to_bits())).collect::<Vec<_>>(),
+            acc_res.iter().map(|(u, v, p)| (*u, *v, &p.nodes, p.cost.to_bits())).collect::<Vec<_>>(),
+            "ProfileAccelerator cross mismatch"
+        );
+
+        // 12. QueryEngine end-to-end JSON dispatch.
+        let eng_f = QueryEngine::new(&flat).with_delta(&delta);
+        let eng_c = QueryEngine::new(comp).with_delta(&delta);
+        let spec = QuerySpec::from_json(Some(r#"{"direction":"outgoing","maxHops":6,"costCap":30.0}"#)).unwrap();
+        let (ef_pair, _) = eng_f.pair(&mut sc_f, 1, 11, &spec, CancelToken::none()).unwrap();
+        let (ec_pair, _) = eng_c.pair(&mut sc_c, 1, 11, &spec, CancelToken::none()).unwrap();
+        let ef_p = ef_pair.expect("QueryEngine flat pair");
+        let ec_p = ec_pair.expect("QueryEngine comp pair");
+        assert_eq!(ef_p.nodes.len(), ec_p.nodes.len());
+        assert_eq!(ef_p.cost.to_bits(), ec_p.cost.to_bits());
+
+        // 13. refresh_snapshot_edges on Compressed snapshot preserves untouched arcs & hot cols.
+        let refreshed =
+            refresh_snapshot_edges(comp, 1u64 << e_owns, &[(1, 3, e_owns, Some(2.0))], EdgeAttrsBuilder::new());
+        let wire_arc = refreshed.graph.find_arc_exact(0, 256, e_wire, true).expect("wire arc preserved after refresh");
+        assert_eq!(refreshed.graph.arc_hot_u32("currency", wire_arc), Some(840));
+        assert!(refreshed.has_key_radix());
+    }
+
+    drop(flat);
+    drop(comp_full);
+    drop(comp_ho);
+    drop(decomp);
+    for p in [flat_path, comp_path, decomp_path] {
+        let _ = std::fs::remove_file(p);
+    }
+}

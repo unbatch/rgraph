@@ -23,6 +23,7 @@ use rgraph_core::search::Searcher;
 pub enum AcquireError {
     Timeout,
     Closed,
+    DenseDisabled,
 }
 
 /// Failure to acquire a per-client or global batch concurrency slot.
@@ -32,14 +33,19 @@ pub enum SlotRefusal {
     BatchLimit,
 }
 
+/// Sentinel stored in `SinglePool::sparse_max_cap_override` when no override has been configured.
+const NO_SPARSE_CAP_OVERRIDE: usize = usize::MAX;
+
 #[derive(Debug)]
 struct SinglePool {
     sem: Arc<Semaphore>,
     pool: Arc<Mutex<Vec<Searcher>>>,
     total: usize,
     allow_dense_spill: bool,
-    /// Optional override for `Searcher::set_sparse_max_cap` (0 = default `SPARSE_MAX_CAP`).
+    /// Optional override for `Searcher::set_sparse_max_cap` (`NO_SPARSE_CAP_OVERRIDE` = default).
     sparse_max_cap_override: Arc<AtomicUsize>,
+    /// Optional byte ceiling for `Searcher::set_max_dense_bytes` (`usize::MAX` = unbounded).
+    max_dense_bytes: Arc<AtomicUsize>,
 }
 
 impl SinglePool {
@@ -56,7 +62,8 @@ impl SinglePool {
             pool: Arc::new(Mutex::new(arenas)),
             total: permits,
             allow_dense_spill,
-            sparse_max_cap_override: Arc::new(AtomicUsize::new(0)),
+            sparse_max_cap_override: Arc::new(AtomicUsize::new(NO_SPARSE_CAP_OVERRIDE)),
+            max_dense_bytes: Arc::new(AtomicUsize::new(usize::MAX)),
         }
     }
 
@@ -72,6 +79,7 @@ impl SinglePool {
         };
         let allow_spill = self.allow_dense_spill;
         let cap_override = self.sparse_max_cap_override.load(Ordering::Relaxed);
+        let max_dense = self.max_dense_bytes.load(Ordering::Relaxed);
         let mut searcher = match maybe_searcher {
             Some(s) if s.capacity() >= min_nodes => s,
             other => {
@@ -87,8 +95,11 @@ impl SinglePool {
             }
         };
         searcher.set_allow_dense_spill(allow_spill);
-        if cap_override > 0 {
+        if cap_override != NO_SPARSE_CAP_OVERRIDE {
             searcher.set_sparse_max_cap(cap_override);
+        }
+        if allow_spill {
+            searcher.set_max_dense_bytes(max_dense);
         }
         Ok(Lease { searcher: Some(searcher), pool: Arc::clone(&self.pool), _permit: permit })
     }
@@ -104,12 +115,16 @@ impl SinglePool {
             return;
         }
         let cap_override = self.sparse_max_cap_override.load(Ordering::Relaxed);
+        let max_dense = self.max_dense_bytes.load(Ordering::Relaxed);
         guard.clear();
         for _ in 0..idle {
             let mut s = Searcher::new(node_count);
             s.set_allow_dense_spill(self.allow_dense_spill);
-            if cap_override > 0 {
+            if cap_override != NO_SPARSE_CAP_OVERRIDE {
                 s.set_sparse_max_cap(cap_override);
+            }
+            if self.allow_dense_spill {
+                s.set_max_dense_bytes(max_dense);
             }
             guard.push(s);
         }
@@ -123,6 +138,14 @@ impl SinglePool {
         }
     }
 
+    fn set_max_dense_bytes(&self, max_bytes: usize) {
+        self.max_dense_bytes.store(max_bytes, Ordering::Relaxed);
+        let mut guard = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        for s in guard.iter_mut() {
+            s.set_max_dense_bytes(max_bytes);
+        }
+    }
+
     fn total(&self) -> usize {
         self.total
     }
@@ -132,11 +155,11 @@ impl SinglePool {
     }
 }
 
-/// Split pool of reusable sparse-only and dense-capable [`Searcher`] arenas.
+/// Split pool of reusable sparse-only and optional dense-capable [`Searcher`] arenas.
 #[derive(Debug)]
 pub struct Arenas {
     sparse: SinglePool,
-    dense: SinglePool,
+    dense: Option<SinglePool>,
 }
 
 impl Arenas {
@@ -150,12 +173,11 @@ impl Arenas {
     }
 
     /// Allocate a split arena pool with explicit `sparse_permits` and `dense_permits`.
+    /// Passing `dense_permits = 0` disables the dense spill pool (for memory-constrained hosts).
     #[must_use]
     pub fn new_split(sparse_permits: usize, dense_permits: usize, node_count: usize) -> Self {
-        Self {
-            sparse: SinglePool::new(sparse_permits.max(1), node_count, false),
-            dense: SinglePool::new(dense_permits.max(1), node_count, true),
-        }
+        let dense = (dense_permits > 0).then(|| SinglePool::new(dense_permits, node_count, true));
+        Self { sparse: SinglePool::new(sparse_permits.max(1), node_count, false), dense }
     }
 
     /// Borrow a sparse-only L2-resident arena (`allow_dense_spill = false`), waiting up to
@@ -165,9 +187,13 @@ impl Arenas {
     }
 
     /// Borrow a full dense-capable arena (`allow_dense_spill = true`), waiting up to `timeout`
-    /// and ensuring capacity `>= min_nodes`.
+    /// and ensuring capacity `>= min_nodes`. Returns [`AcquireError::DenseDisabled`] when
+    /// `dense_permits = 0`.
     pub async fn acquire_dense(&self, timeout: Duration, min_nodes: usize) -> Result<Lease, AcquireError> {
-        self.dense.acquire(timeout, min_nodes).await
+        match &self.dense {
+            Some(pool) => pool.acquire(timeout, min_nodes).await,
+            None => Err(AcquireError::DenseDisabled),
+        }
     }
 
     /// Borrow a dense-capable arena (alias for [`Self::acquire_dense`]).
@@ -179,25 +205,37 @@ impl Arenas {
     /// inside `spawn_blocking` during snapshot reload so future queries do not pay resize latency).
     pub fn resize_to(&self, node_count: usize) {
         self.sparse.resize_to(node_count);
-        self.dense.resize_to(node_count);
+        if let Some(ref dense) = self.dense {
+            dense.resize_to(node_count);
+        }
     }
 
-    /// Override the sparse table spill threshold on sparse arenas (useful for testing dense spill
-    /// promotion on smaller graphs).
+    /// Override the sparse table spill threshold on sparse and dense arenas (useful for tuning
+    /// sparse-only hosts or exercising paged dense spill promotion on smaller graphs).
     pub fn set_sparse_max_cap(&self, cap: usize) {
         self.sparse.set_sparse_max_cap(cap);
+        if let Some(ref dense) = self.dense {
+            dense.set_sparse_max_cap(cap);
+        }
+    }
+
+    /// Bound per-arena paged dense memory (`Searcher::set_max_dense_bytes`) across all dense arenas.
+    pub fn set_max_dense_bytes(&self, max_bytes: usize) {
+        if let Some(ref dense) = self.dense {
+            dense.set_max_dense_bytes(max_bytes);
+        }
     }
 
     /// Total capacity across both sparse and dense pools (matches `in_use()`).
     #[must_use]
     pub fn total(&self) -> usize {
-        self.sparse.total() + self.dense.total()
+        self.sparse.total() + self.dense.as_ref().map_or(0, SinglePool::total)
     }
 
     /// Total arenas currently leased across both sparse and dense pools.
     #[must_use]
     pub fn in_use(&self) -> usize {
-        self.sparse.in_use() + self.dense.in_use()
+        self.sparse.in_use() + self.dense.as_ref().map_or(0, SinglePool::in_use)
     }
 
     #[must_use]
@@ -212,12 +250,12 @@ impl Arenas {
 
     #[must_use]
     pub fn dense_total(&self) -> usize {
-        self.dense.total()
+        self.dense.as_ref().map_or(0, SinglePool::total)
     }
 
     #[must_use]
     pub fn dense_in_use(&self) -> usize {
-        self.dense.in_use()
+        self.dense.as_ref().map_or(0, SinglePool::in_use)
     }
 }
 
@@ -337,5 +375,50 @@ mod tests {
         assert_eq!(pool.in_use(), 0);
         assert_eq!(pool.sparse_in_use(), 0);
         assert_eq!(pool.dense_in_use(), 0);
+    }
+
+    #[tokio::test]
+    async fn dense_permits_zero_returns_dense_disabled_and_max_dense_bytes_applies() {
+        let pool = Arenas::new_split(4, 0, 10_000);
+        assert_eq!(pool.sparse_total(), 4);
+        assert_eq!(pool.dense_total(), 0);
+        assert_eq!(pool.total(), 4);
+
+        let sp = pool.acquire_sparse(Duration::from_millis(50), 10_000).await.expect("sparse ok");
+        assert!(!sp.allow_dense_spill());
+        drop(sp);
+
+        let err = pool.acquire_dense(Duration::from_millis(50), 10_000).await.expect_err("dense disabled");
+        assert_eq!(err, AcquireError::DenseDisabled);
+        pool.resize_to(20_000);
+        assert_eq!(pool.dense_in_use(), 0);
+
+        // Verify `set_max_dense_bytes` propagates to acquired dense arenas.
+        let capped = Arenas::new_split(2, 1, 10_000);
+        capped.set_max_dense_bytes(64 << 10);
+        let d = capped.acquire_dense(Duration::from_millis(50), 10_000).await.expect("dense lease");
+        assert_eq!(d.max_dense_bytes(), 64 << 10);
+        drop(d);
+
+        // Verify `set_sparse_max_cap(0)` survives `resize_to()` and dynamic resize on `acquire()`.
+        capped.set_sparse_max_cap(0);
+        capped.resize_to(12_000);
+        let mut sp2 = capped.acquire_sparse(Duration::from_millis(50), 15_000).await.expect("resized sparse");
+        assert_eq!(sp2.capacity(), 15_000);
+        assert!(!sp2.allow_dense_spill());
+        let mut s = rgraph_core::schema::Schema::new(0.0);
+        let lbl = s.add_label("N", false).unwrap();
+        let et = s.add_edge_type("E", 1.0, false).unwrap();
+        let g = rgraph_core::graph::build_csr(&s, 4, vec![lbl; 4], &[(0, 1, et, None), (1, 2, et, None)], None);
+        let st = sp2.run_to(
+            g.view(1, u32::MAX, rgraph_core::schema::Direction::Undirected),
+            0,
+            2,
+            10.0,
+            4,
+            rgraph_core::search::Mask::default(),
+        );
+        assert!(st.spilled_blocked, "sparse_max_cap=0 must persist across resize and trigger spill_blocked");
+        drop(sp2);
     }
 }

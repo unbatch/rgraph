@@ -16,6 +16,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use crate::csr_codec::{self, RowRuns};
 use crate::delta::{DeltaArc, DeltaOverlay};
 use crate::hot_cols::{
     HotColData, HotColScope, MISSING_AMOUNT, MISSING_TIMESTAMP, NamedEdgeHotInput, NamedHotCol, UNSET_NODE_CODE,
@@ -298,6 +299,13 @@ impl CsrOff {
         }
     }
 
+    pub(crate) fn advise_random(&self) {
+        match self {
+            Self::U32(r) => r.advise_random(),
+            Self::U64(r) => r.advise_random(),
+        }
+    }
+
     pub(crate) fn prefault(&self) {
         match self {
             Self::U32(r) => {
@@ -326,12 +334,17 @@ impl CsrOff {
     }
 }
 
+/// Underlying CSR topology storage: uncompressed flat arrays or StreamVByte-4 compressed rows.
+#[derive(Debug)]
+pub(crate) enum CsrStorage {
+    Flat { off: CsrOff, adj: Region<NodeId>, etype: Region<u8> },
+    Compressed { byte_off: CsrOff, data: Region<u8>, arc_off: Option<CsrOff>, arc_count: usize },
+}
+
 /// Immutable CSR graph + per-node metadata and weight tables.
 #[derive(Debug)]
 pub struct Graph {
-    off: CsrOff,
-    adj: Region<NodeId>,
-    etype: Region<u8>,
+    csr: CsrStorage,
     /// Optional per-arc explicit weight (`f32`). Empty when weights come purely from the schema.
     arc_weights: Region<f32>,
     /// Optional CSR-aligned per-arc Unix timestamp (`i64`, `i64::MIN` sentinel when missing).
@@ -342,8 +355,11 @@ pub struct Graph {
     degree: Region<u32>,
     /// Node label index (`LabelId`).
     label: Region<u8>,
-    /// Precomputed `alpha * ln(1 + degree)` for penalized labels, `0.0` otherwise.
+    /// Optional precomputed `alpha * ln(1 + degree)` for penalized labels (`0.0` otherwise).
+    /// May be empty (`elem_len == 0`), in which case penalties are computed on the fly when `alpha > 0.0`.
     penalty: Region<f32>,
+    /// 256-bit mask of penalized [`LabelId`]s from the schema (for on-the-fly penalty computation).
+    penalized_label_mask: [u64; 4],
     /// Optional node-aligned hot category/jurisdiction code (`u32`, `0` = unset).
     node_hot_codes: Region<u32>,
     /// Optional node-aligned hot risk/relevance score (`f32`, `f32::NAN` = unset).
@@ -470,7 +486,9 @@ impl Graph {
         label: Vec<u8>,
     ) -> Self {
         let csr_off = CsrOff::from_u64_vec(off);
-        let penalty = if degree.is_empty() {
+        let penalty = if schema.degree_penalty_alpha <= 0.0 || !schema.labels.iter().any(|l| l.penalized) {
+            Vec::new()
+        } else if degree.is_empty() {
             Self::compute_penalties_from_off(schema, &csr_off, &label)
         } else {
             Self::compute_penalties(schema, &degree, &label)
@@ -527,8 +545,8 @@ impl Graph {
         if label.len() != n {
             return Err(bad("label must cover every node"));
         }
-        if penalty.len() != n {
-            return Err(bad("penalty must cover every node"));
+        if !penalty.is_empty() && penalty.len() != n {
+            return Err(bad("penalty must be empty or cover every node"));
         }
         if schema.edge_types.len() > MAX_EDGE_TYPES {
             return Err(bad("schema exceeds MAX_EDGE_TYPES"));
@@ -620,7 +638,6 @@ impl Graph {
     /// Assemble a graph from adaptive [`CsrOff`] and heap or memory-mapped [`Region`]s,
     /// including optional CSR-aligned and node-aligned hot columns.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn from_csr_parts_with_hot_cols(
         schema: &Schema,
         off: CsrOff,
@@ -636,24 +653,75 @@ impl Graph {
         node_hot_scores: Region<f32>,
         sorted_csr: bool,
     ) -> Self {
-        assert!(!off.is_empty(), "CSR offsets must have at least 1 element");
-        let n = off.len() - 1;
-        assert_eq!(adj.len(), etype.len(), "adj and etype must be parallel");
+        Self::from_storage_parts(
+            schema,
+            CsrStorage::Flat { off, adj, etype },
+            arc_weights,
+            arc_timestamps,
+            arc_amounts,
+            degree,
+            label,
+            penalty,
+            node_hot_codes,
+            node_hot_scores,
+            sorted_csr,
+            None,
+        )
+    }
+
+    /// Assemble a graph from [`CsrStorage`] (`Flat` or `Compressed`), optional hot columns,
+    /// and an optional `precomputed_min_explicit_weight` (skipping the `arc_weights` scan on
+    /// trusted `VerifyMode::HeaderOnly` loads).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn from_storage_parts(
+        schema: &Schema,
+        csr: CsrStorage,
+        arc_weights: Region<f32>,
+        arc_timestamps: Region<i64>,
+        arc_amounts: Region<f64>,
+        degree: Region<u32>,
+        label: Region<u8>,
+        penalty: Region<f32>,
+        node_hot_codes: Region<u32>,
+        node_hot_scores: Region<f32>,
+        sorted_csr: bool,
+        precomputed_min_explicit_weight: Option<f64>,
+    ) -> Self {
+        let (n, total_arcs) = match &csr {
+            CsrStorage::Flat { off, adj, etype } => {
+                assert!(!off.is_empty(), "CSR offsets must have at least 1 element");
+                let n = off.len() - 1;
+                assert_eq!(adj.len(), etype.len(), "adj and etype must be parallel");
+                assert_eq!(off.get(n) as usize, adj.len(), "off[n] must equal arc count");
+                (n, adj.len())
+            }
+            CsrStorage::Compressed { byte_off, data, arc_off, arc_count } => {
+                assert!(!byte_off.is_empty(), "compressed CSR byte offsets must have at least 1 element");
+                let n = byte_off.len() - 1;
+                assert_eq!(byte_off.get(n) as usize, data.len(), "byte_off[n] must equal comp_data len");
+                if let Some(ao) = arc_off {
+                    assert_eq!(ao.len(), n + 1, "arc_off must have length node_count + 1");
+                    assert_eq!(ao.get(n) as usize, *arc_count, "arc_off[n] must equal arc_count");
+                }
+                (n, *arc_count)
+            }
+        };
         assert!(
-            arc_weights.is_empty() || arc_weights.len() == adj.len(),
-            "arc_weights must be empty or parallel to adj"
+            arc_weights.is_empty() || arc_weights.len() == total_arcs,
+            "arc_weights must be empty or parallel to arcs"
         );
         assert!(
-            arc_timestamps.is_empty() || arc_timestamps.len() == adj.len(),
-            "arc_timestamps must be empty or parallel to adj"
+            arc_timestamps.is_empty() || arc_timestamps.len() == total_arcs,
+            "arc_timestamps must be empty or parallel to arcs"
         );
         assert!(
-            arc_amounts.is_empty() || arc_amounts.len() == adj.len(),
-            "arc_amounts must be empty or parallel to adj"
+            arc_amounts.is_empty() || arc_amounts.len() == total_arcs,
+            "arc_amounts must be empty or parallel to arcs"
         );
         assert!(degree.is_empty() || degree.len() == n, "degree must be empty or cover every node");
         assert_eq!(label.len(), n, "label must cover every node");
-        assert_eq!(penalty.len(), n, "penalty must cover every node");
+        assert!(penalty.is_empty() || penalty.len() == n, "penalty must be empty or cover every node");
         assert!(
             node_hot_codes.is_empty() || node_hot_codes.len() == n,
             "node_hot_codes must be empty or cover every node"
@@ -662,7 +730,6 @@ impl Graph {
             node_hot_scores.is_empty() || node_hot_scores.len() == n,
             "node_hot_scores must be empty or cover every node"
         );
-        assert_eq!(off.get(n) as usize, adj.len(), "off[n] must equal arc count");
 
         let mut fwd_base = [1.0f64; MAX_EDGE_TYPES];
         let mut rev_base = [1.0f64; MAX_EDGE_TYPES];
@@ -670,6 +737,12 @@ impl Graph {
         let mut directed_mask = 0u64;
         let mut endpoint_pen_target_mask = 0u64;
         let mut endpoint_pen_both_mask = 0u64;
+        let mut penalized_label_mask = [0u64; 4];
+        for l in &schema.labels {
+            if l.penalized {
+                penalized_label_mask[(l.id >> 6) as usize] |= 1u64 << (l.id & 63);
+            }
+        }
         let [rev_eff, fwd_eff] = &mut eff_base;
         for (t, (rev_slot, fwd_slot)) in rev_eff.iter_mut().zip(fwd_eff.iter_mut()).enumerate() {
             let eps = (t as f64 + 1.0) * schema.tie_break_eps;
@@ -702,7 +775,9 @@ impl Graph {
             }
         }
 
-        let min_explicit_weight = if arc_weights.is_empty() {
+        let min_explicit_weight = if let Some(pre) = precomputed_min_explicit_weight {
+            pre
+        } else if arc_weights.is_empty() {
             f64::INFINITY
         } else {
             #[cfg(not(target_family = "wasm"))]
@@ -748,15 +823,14 @@ impl Graph {
             && (schema.labels.iter().any(|l| l.penalized) || endpoint_pen_any_mask != 0);
 
         Self {
-            off,
-            adj,
-            etype,
+            csr,
             arc_weights,
             arc_timestamps,
             arc_amounts,
             degree,
             label,
             penalty,
+            penalized_label_mask,
             node_hot_codes,
             node_hot_scores,
             named_hot_cols: Vec::new(),
@@ -782,7 +856,7 @@ impl Graph {
         let alpha = schema.degree_penalty_alpha;
         let n = label.len();
         if alpha <= 0.0 || !schema.labels.iter().any(|l| l.penalized) {
-            return vec![0.0; n];
+            return Vec::new();
         }
         (0..n as NodeId)
             .map(|u| {
@@ -849,9 +923,20 @@ impl Graph {
 
     /// Touch every page of hot CSR arrays sequentially (in parallel across arrays) before serving queries.
     pub fn prefault(&self) {
-        self.off.advise_willneed();
-        self.adj.advise_willneed();
-        self.etype.advise_willneed();
+        match &self.csr {
+            CsrStorage::Flat { off, adj, etype } => {
+                off.advise_willneed();
+                adj.advise_willneed();
+                etype.advise_willneed();
+            }
+            CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                byte_off.advise_willneed();
+                data.advise_willneed();
+                if let Some(ao) = arc_off {
+                    ao.advise_willneed();
+                }
+            }
+        }
         self.arc_weights.advise_willneed();
         self.arc_timestamps.advise_willneed();
         self.arc_amounts.advise_willneed();
@@ -865,12 +950,27 @@ impl Graph {
         }
         #[cfg(not(target_family = "wasm"))]
         std::thread::scope(|s| {
-            s.spawn(|| self.off.prefault());
-            s.spawn(|| {
-                crate::region::prefault(&self.adj);
+            s.spawn(|| match &self.csr {
+                CsrStorage::Flat { off, .. } => off.prefault(),
+                CsrStorage::Compressed { byte_off, arc_off, .. } => {
+                    byte_off.prefault();
+                    if let Some(ao) = arc_off {
+                        ao.prefault();
+                    }
+                }
+            });
+            s.spawn(|| match &self.csr {
+                CsrStorage::Flat { adj, .. } => {
+                    crate::region::prefault(adj);
+                }
+                CsrStorage::Compressed { data, .. } => {
+                    crate::region::prefault(data);
+                }
             });
             s.spawn(|| {
-                crate::region::prefault(&self.etype);
+                if let CsrStorage::Flat { etype, .. } = &self.csr {
+                    crate::region::prefault(etype);
+                }
                 crate::region::prefault(&self.arc_weights);
                 crate::region::prefault(&self.arc_timestamps);
                 crate::region::prefault(&self.arc_amounts);
@@ -888,9 +988,20 @@ impl Graph {
         });
         #[cfg(target_family = "wasm")]
         {
-            self.off.prefault();
-            crate::region::prefault(&self.adj);
-            crate::region::prefault(&self.etype);
+            match &self.csr {
+                CsrStorage::Flat { off, adj, etype } => {
+                    off.prefault();
+                    crate::region::prefault(adj);
+                    crate::region::prefault(etype);
+                }
+                CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                    byte_off.prefault();
+                    if let Some(ao) = arc_off {
+                        ao.prefault();
+                    }
+                    crate::region::prefault(data);
+                }
+            }
             crate::region::prefault(&self.arc_weights);
             crate::region::prefault(&self.arc_timestamps);
             crate::region::prefault(&self.arc_amounts);
@@ -905,16 +1016,109 @@ impl Graph {
         }
     }
 
+    /// Advise the OS kernel (`MADV_RANDOM`) on large CSR edge/arc payload sections so NVMe-backed
+    /// hybrid deployments avoid wasteful sequential readahead amplification.
+    pub fn advise_random_csr(&self) {
+        match &self.csr {
+            CsrStorage::Flat { adj, etype, .. } => {
+                adj.advise_random();
+                etype.advise_random();
+            }
+            CsrStorage::Compressed { data, .. } => {
+                data.advise_random();
+            }
+        }
+        self.arc_weights.advise_random();
+        self.arc_timestamps.advise_random();
+        self.arc_amounts.advise_random();
+        for col in &self.named_hot_cols {
+            if col.scope == HotColScope::Arc {
+                col.data.advise_random();
+            }
+        }
+    }
+
+    /// Prefault compact per-node metadata arrays (`csr.off`/`byte_off`, `label`, `degree`, `penalty`,
+    /// and node-scoped hot columns) without touching large CSR adjacency payloads.
+    pub fn prefault_node_arrays(&self) {
+        match &self.csr {
+            CsrStorage::Flat { off, .. } => {
+                off.advise_willneed();
+                off.prefault();
+            }
+            CsrStorage::Compressed { byte_off, arc_off, .. } => {
+                byte_off.advise_willneed();
+                byte_off.prefault();
+                if let Some(ao) = arc_off {
+                    ao.advise_willneed();
+                    ao.prefault();
+                }
+            }
+        }
+        self.degree.advise_willneed();
+        self.label.advise_willneed();
+        self.penalty.advise_willneed();
+        self.node_hot_codes.advise_willneed();
+        self.node_hot_scores.advise_willneed();
+        crate::region::prefault(&self.degree);
+        crate::region::prefault(&self.label);
+        crate::region::prefault(&self.penalty);
+        crate::region::prefault(&self.node_hot_codes);
+        crate::region::prefault(&self.node_hot_scores);
+        for col in &self.named_hot_cols {
+            if col.scope == HotColScope::Node {
+                col.data.advise_willneed();
+                col.data.prefault();
+            }
+        }
+    }
+
+    /// Advise `MADV_RANDOM` on per-node arrays (used by `warm_hybrid` when not pinning node arrays).
+    pub(crate) fn advise_random_node_arrays(&self) {
+        match &self.csr {
+            CsrStorage::Flat { off, .. } => off.advise_random(),
+            CsrStorage::Compressed { byte_off, arc_off, .. } => {
+                byte_off.advise_random();
+                if let Some(ao) = arc_off {
+                    ao.advise_random();
+                }
+            }
+        }
+        self.degree.advise_random();
+        self.label.advise_random();
+        self.penalty.advise_random();
+        self.node_hot_codes.advise_random();
+        self.node_hot_scores.advise_random();
+        for col in &self.named_hot_cols {
+            if col.scope == HotColScope::Node {
+                col.data.advise_random();
+            }
+        }
+    }
+
     #[must_use]
     #[inline]
     pub fn node_count(&self) -> usize {
-        self.off.len() - 1
+        match &self.csr {
+            CsrStorage::Flat { off, .. } => off.len() - 1,
+            CsrStorage::Compressed { byte_off, .. } => byte_off.len() - 1,
+        }
     }
 
     #[must_use]
     #[inline]
     pub fn arc_count(&self) -> usize {
-        self.adj.len()
+        match &self.csr {
+            CsrStorage::Flat { adj, .. } => adj.len(),
+            CsrStorage::Compressed { arc_count, .. } => *arc_count,
+        }
+    }
+
+    /// Returns `true` when this graph is backed by StreamVByte-4 compressed CSR rows.
+    #[must_use]
+    #[inline]
+    pub fn is_compressed_csr(&self) -> bool {
+        matches!(self.csr, CsrStorage::Compressed { .. })
     }
 
     #[must_use]
@@ -991,7 +1195,7 @@ impl Graph {
     #[must_use]
     #[inline]
     pub(crate) fn business_penalty_of(&self, u: NodeId) -> f32 {
-        let p = self.penalty[u as usize];
+        let p = self.penalty(u);
         if p > 0.0 { p } else { self.penalty_of_degree(self.degree(u)) }
     }
 
@@ -1011,7 +1215,7 @@ impl Graph {
         u_biz_pen: f32,
     ) -> f32 {
         let _ = u;
-        let v_pen = self.penalty[v as usize];
+        let v_pen = self.penalty(v);
         let mut pen = u_pen.max(v_pen);
         let bit = 1u64 << t;
         if (self.endpoint_pen_any_mask & bit) != 0 {
@@ -1041,9 +1245,13 @@ impl Graph {
 
     #[must_use]
     pub fn array_bytes(&self) -> usize {
-        self.off.byte_len()
-            + self.adj.byte_len()
-            + self.etype.byte_len()
+        let csr_bytes = match &self.csr {
+            CsrStorage::Flat { off, adj, etype } => off.byte_len() + adj.byte_len() + etype.byte_len(),
+            CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                byte_off.byte_len() + data.byte_len() + arc_off.as_ref().map_or(0, CsrOff::byte_len)
+            }
+        };
+        csr_bytes
             + self.arc_weights.byte_len()
             + self.arc_timestamps.byte_len()
             + self.arc_amounts.byte_len()
@@ -1057,9 +1265,13 @@ impl Graph {
 
     #[must_use]
     pub fn owned_bytes(&self) -> usize {
-        self.off.owned_bytes()
-            + self.adj.owned_bytes()
-            + self.etype.owned_bytes()
+        let csr_bytes = match &self.csr {
+            CsrStorage::Flat { off, adj, etype } => off.owned_bytes() + adj.owned_bytes() + etype.owned_bytes(),
+            CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                byte_off.owned_bytes() + data.owned_bytes() + arc_off.as_ref().map_or(0, CsrOff::owned_bytes)
+            }
+        };
+        csr_bytes
             + self.arc_weights.owned_bytes()
             + self.arc_timestamps.owned_bytes()
             + self.arc_amounts.owned_bytes()
@@ -1074,7 +1286,26 @@ impl Graph {
     #[must_use]
     #[inline]
     pub fn arcs(&self, u: NodeId) -> std::ops::Range<usize> {
-        self.off.arcs(u)
+        match &self.csr {
+            CsrStorage::Flat { off, .. } | CsrStorage::Compressed { arc_off: Some(off), .. } => off.arcs(u),
+            CsrStorage::Compressed { arc_off: None, .. } => 0..0,
+        }
+    }
+
+    /// Number of stored CSR arcs in `u`'s adjacency row in `O(1)` for both flat and compressed CSR.
+    #[must_use]
+    #[inline]
+    pub(crate) fn row_arc_count(&self, u: NodeId) -> usize {
+        match &self.csr {
+            CsrStorage::Flat { off, .. } | CsrStorage::Compressed { arc_off: Some(off), .. } => off.degree(u) as usize,
+            CsrStorage::Compressed { arc_off: None, .. } => {
+                if self.degree.is_empty() {
+                    0
+                } else {
+                    self.degree[u as usize] as usize
+                }
+            }
+        }
     }
 
     /// Return the sub-range of `u`'s CSR arcs matching `etype_code` via `O(log deg)` binary search.
@@ -1085,32 +1316,65 @@ impl Graph {
     #[must_use]
     #[inline]
     pub fn arcs_of_code(&self, u: NodeId, etype_code: u8) -> std::ops::Range<usize> {
-        let range = self.arcs(u);
-        if !self.sorted_csr {
-            return range;
+        match &self.csr {
+            CsrStorage::Flat { off, etype, .. } => {
+                let range = off.arcs(u);
+                if !self.sorted_csr {
+                    return range;
+                }
+                let slice = &etype[range.clone()];
+                let lo = slice.partition_point(|&c| c < etype_code);
+                let hi = lo + slice[lo..].partition_point(|&c| c == etype_code);
+                (range.start + lo)..(range.start + hi)
+            }
+            CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                let r = byte_off.arcs(u);
+                let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
+                for run in RowRuns::new(&data[r]) {
+                    if run.code == etype_code {
+                        let start = arc_base + run.arc_offset;
+                        return start..(start + run.run_len);
+                    }
+                    if run.code > etype_code {
+                        break;
+                    }
+                }
+                0..0
+            }
         }
-        let slice = &self.etype[range.clone()];
-        let lo = slice.partition_point(|&c| c < etype_code);
-        let hi = lo + slice[lo..].partition_point(|&c| c == etype_code);
-        (range.start + lo)..(range.start + hi)
     }
 
     #[must_use]
     #[inline]
     pub fn arc_target(&self, arc: usize) -> NodeId {
-        self.adj[arc]
+        match &self.csr {
+            CsrStorage::Flat { adj, .. } => adj[arc],
+            CsrStorage::Compressed { .. } => {
+                panic!("direct random arc_target indexing is only supported on flat CSR")
+            }
+        }
     }
 
     #[must_use]
     #[inline]
     pub fn arc_type(&self, arc: usize) -> EdgeTypeId {
-        self.etype[arc] & TYPE_MASK
+        match &self.csr {
+            CsrStorage::Flat { etype, .. } => etype[arc] & TYPE_MASK,
+            CsrStorage::Compressed { .. } => {
+                panic!("direct random arc_type indexing is only supported on flat CSR")
+            }
+        }
     }
 
     #[must_use]
     #[inline]
     pub fn arc_forward(&self, arc: usize) -> bool {
-        self.etype[arc] & FORWARD != 0
+        match &self.csr {
+            CsrStorage::Flat { etype, .. } => etype[arc] & FORWARD != 0,
+            CsrStorage::Compressed { .. } => {
+                panic!("direct random arc_forward indexing is only supported on flat CSR")
+            }
+        }
     }
 
     #[must_use]
@@ -1198,7 +1462,7 @@ impl Graph {
     /// Attach or clear CSR-aligned arc timestamps (`arc_count` entries, or empty to clear).
     pub fn set_arc_timestamps(&mut self, timestamps: Vec<i64>) {
         assert!(
-            timestamps.is_empty() || timestamps.len() == self.adj.len(),
+            timestamps.is_empty() || timestamps.len() == self.arc_count(),
             "arc_timestamps must be empty or match arc_count"
         );
         self.arc_timestamps = timestamps.into();
@@ -1206,7 +1470,10 @@ impl Graph {
 
     /// Attach or clear CSR-aligned arc amounts (`arc_count` entries, or empty to clear).
     pub fn set_arc_amounts(&mut self, amounts: Vec<f64>) {
-        assert!(amounts.is_empty() || amounts.len() == self.adj.len(), "arc_amounts must be empty or match arc_count");
+        assert!(
+            amounts.is_empty() || amounts.len() == self.arc_count(),
+            "arc_amounts must be empty or match arc_count"
+        );
         self.arc_amounts = amounts.into();
     }
 
@@ -1340,7 +1607,13 @@ impl Graph {
     #[must_use]
     #[inline]
     pub fn degree(&self, u: NodeId) -> u32 {
-        if self.degree.is_empty() { self.off.degree(u) } else { self.degree[u as usize] }
+        if !self.degree.is_empty() {
+            return self.degree[u as usize];
+        }
+        match &self.csr {
+            CsrStorage::Flat { off, .. } | CsrStorage::Compressed { arc_off: Some(off), .. } => off.degree(u),
+            CsrStorage::Compressed { arc_off: None, .. } => 0,
+        }
     }
 
     #[must_use]
@@ -1352,7 +1625,18 @@ impl Graph {
     #[must_use]
     #[inline]
     pub fn penalty(&self, u: NodeId) -> f32 {
-        self.penalty[u as usize]
+        if !self.penalty.is_empty() {
+            self.penalty[u as usize]
+        } else if self.degree_penalty_alpha > 0.0 {
+            let lbl = self.label[u as usize];
+            if (self.penalized_label_mask[(lbl >> 6) as usize] & (1u64 << (lbl & 63))) != 0 {
+                self.penalty_of_degree(self.degree(u))
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
     }
 
     #[must_use]
@@ -1362,25 +1646,20 @@ impl Graph {
         if forward { self.fwd_base[idx] } else { self.rev_base[idx] }
     }
 
-    /// Effective traversal weight of `arc` starting from `u`.
-    ///
-    /// `weight(u -> v) = base + hop_penalty(u, v, t, is_fwd) + (edge_type + 1) * tie_break_eps`
-    /// where `base` is the explicit per-arc weight if present, else the schema's base weight.
+    /// Effective traversal weight of a decoded arc `(u -> v)` with packed `code` and global `arc` id.
     #[must_use]
     #[inline]
-    pub fn arc_weight(&self, u: NodeId, arc: usize) -> f64 {
-        let v = self.adj[arc];
-        let code = self.etype[arc];
+    pub(crate) fn arc_weight_decoded(&self, u: NodeId, v: NodeId, code: u8, arc: usize) -> f64 {
         let t = (code & TYPE_MASK) as usize;
         let is_fwd_from_u = (code & FORWARD) != 0;
         let is_fwd = usize::from(is_fwd_from_u);
         let pen = if self.has_penalties {
-            let u_pen = self.penalty[u as usize];
+            let u_pen = self.penalty(u);
             if (self.endpoint_pen_any_mask & (1u64 << t)) != 0 {
                 let u_biz = if u_pen > 0.0 { u_pen } else { self.penalty_of_degree(self.degree(u)) };
                 f64::from(self.hop_penalty(u, v, t, is_fwd_from_u, u_pen, u_biz))
             } else {
-                f64::from(u_pen.max(self.penalty[v as usize]))
+                f64::from(u_pen.max(self.penalty(v)))
             }
         } else {
             0.0
@@ -1397,30 +1676,235 @@ impl Graph {
         }
     }
 
+    /// Effective traversal weight of `arc` starting from `u`.
+    ///
+    /// `weight(u -> v) = base + hop_penalty(u, v, t, is_fwd) + (edge_type + 1) * tie_break_eps`
+    /// where `base` is the explicit per-arc weight if present, else the schema's base weight.
+    #[must_use]
+    #[inline]
+    pub fn arc_weight(&self, u: NodeId, arc: usize) -> f64 {
+        match &self.csr {
+            CsrStorage::Flat { adj, etype, .. } => self.arc_weight_decoded(u, adj[arc], etype[arc], arc),
+            CsrStorage::Compressed { .. } => {
+                panic!("direct random arc_weight indexing is only supported on flat CSR")
+            }
+        }
+    }
+
     /// Find an arc `(u -> v)` matching `edge_type` and exact stored direction flag `forward`.
     ///
-    /// Uses `O(log deg)` binary search when [`Graph::is_sorted_csr`] is `true`, falling back
-    /// to a linear scan on legacy unsorted snapshots.
+    /// Uses `O(log deg)` binary search on sorted flat CSR and skip-table probing on compressed CSR,
+    /// falling back to a linear scan on legacy unsorted snapshots.
     #[must_use]
     pub fn find_arc_exact(&self, u: NodeId, v: NodeId, edge_type: EdgeTypeId, forward: bool) -> Option<usize> {
         let want = arc_code(edge_type, forward);
-        if self.sorted_csr {
-            let code_range = self.arcs_of_code(u, want);
-            let adj_slice = &self.adj[code_range.clone()];
-            let pos = adj_slice.partition_point(|&target| target < v);
-            let idx = code_range.start + pos;
-            if idx < code_range.end && self.adj[idx] == v {
-                return Some(idx);
+        match &self.csr {
+            CsrStorage::Flat { off, adj, etype } => {
+                if self.sorted_csr {
+                    let code_range = self.arcs_of_code(u, want);
+                    let adj_slice = &adj[code_range.clone()];
+                    let pos = adj_slice.partition_point(|&target| target < v);
+                    let idx = code_range.start + pos;
+                    if idx < code_range.end && adj[idx] == v {
+                        return Some(idx);
+                    }
+                    return None;
+                }
+                off.arcs(u).find(|&a| adj[a] == v && etype[a] == want)
             }
-            return None;
+            CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                let r = byte_off.arcs(u);
+                let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
+                for run in RowRuns::new(&data[r]) {
+                    if run.code == want {
+                        let rel = csr_codec::find_in_run(run.skip_table, run.delta_payload, run.run_len, v)?;
+                        return Some(arc_base + run.arc_offset + rel);
+                    }
+                    if run.code > want {
+                        break;
+                    }
+                }
+                None
+            }
         }
-        self.arcs(u).find(|&a| self.adj[a] == v && self.etype[a] == want)
     }
 
-    /// Raw CSR slices for snapshot packing.
+    /// Visit every stored arc `(target, etype_code, arc_id)` leaving `u` for both flat and
+    /// compressed CSR graphs. Stops early if `f` returns `false`.
+    #[inline]
+    pub(crate) fn for_each_arc(&self, u: NodeId, f: impl FnMut(NodeId, u8, usize) -> bool) {
+        self.for_each_arc_matching_codes(u, |_| true, f);
+    }
+
+    /// Visit stored arcs leaving `u` whose `code` satisfies `code_ok(code)`.
+    /// On compressed CSR, skips disallowed `(etype, dir)` runs in `O(1)` via `payload_bytes`.
+    #[inline]
+    pub(crate) fn for_each_arc_matching_codes(
+        &self,
+        u: NodeId,
+        mut code_ok: impl FnMut(u8) -> bool,
+        mut f: impl FnMut(NodeId, u8, usize) -> bool,
+    ) {
+        match &self.csr {
+            CsrStorage::Flat { off, adj, etype } => {
+                let r = off.arcs(u);
+                for arc in r {
+                    let code = etype[arc];
+                    if code_ok(code) && !f(adj[arc], code, arc) {
+                        return;
+                    }
+                }
+            }
+            CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                let r = byte_off.arcs(u);
+                let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
+                for run in RowRuns::new(&data[r]) {
+                    if !code_ok(run.code) {
+                        continue;
+                    }
+                    let mut keep = true;
+                    let run_base = arc_base + run.arc_offset;
+                    csr_codec::decode_run_batches(run.delta_payload, run.run_len, |batch, rel_start| {
+                        for (k, &v) in batch.iter().enumerate() {
+                            if !f(v, run.code, run_base + rel_start + k) {
+                                keep = false;
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    if !keep {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Visit every stored arc `(target, arc_id)` leaving `u` matching exact `code` (`etype | dir`).
+    /// On compressed CSR, skips non-matching runs in `O(1)`. Stops early if `f` returns `false`.
+    #[inline]
+    pub(crate) fn for_each_arc_of_code(&self, u: NodeId, code: u8, mut f: impl FnMut(NodeId, usize) -> bool) {
+        match &self.csr {
+            CsrStorage::Flat { adj, etype, .. } => {
+                let range = self.arcs_of_code(u, code);
+                if self.sorted_csr {
+                    for arc in range {
+                        if !f(adj[arc], arc) {
+                            return;
+                        }
+                    }
+                } else {
+                    for arc in range {
+                        if etype[arc] == code && !f(adj[arc], arc) {
+                            return;
+                        }
+                    }
+                }
+            }
+            CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                let r = byte_off.arcs(u);
+                let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
+                for run in RowRuns::new(&data[r]) {
+                    if run.code == code {
+                        let run_base = arc_base + run.arc_offset;
+                        csr_codec::decode_run_batches(run.delta_payload, run.run_len, |batch, rel_start| {
+                            for (k, &v) in batch.iter().enumerate() {
+                                if !f(v, run_base + rel_start + k) {
+                                    return false;
+                                }
+                            }
+                            true
+                        });
+                        return;
+                    }
+                    if run.code > code {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Visit every stored arc `arc_id` leaving `u` with exact `(code, target)` (handles multigraph
+    /// parallel edges). Uses binary search on flat sorted CSR and skip-table probing on compressed CSR.
+    #[inline]
+    pub(crate) fn for_each_arc_matching_target(
+        &self,
+        u: NodeId,
+        code: u8,
+        target: NodeId,
+        mut f: impl FnMut(usize) -> bool,
+    ) {
+        match &self.csr {
+            CsrStorage::Flat { off, adj, etype } => {
+                if self.sorted_csr {
+                    let code_range = self.arcs_of_code(u, code);
+                    let adj_slice = &adj[code_range.clone()];
+                    let pos = adj_slice.partition_point(|&dst| dst < target);
+                    let mut arc = code_range.start + pos;
+                    while arc < code_range.end && adj[arc] == target {
+                        if !f(arc) {
+                            return;
+                        }
+                        arc += 1;
+                    }
+                } else {
+                    for arc in off.arcs(u) {
+                        if adj[arc] == target && etype[arc] == code && !f(arc) {
+                            return;
+                        }
+                    }
+                }
+            }
+            CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                let r = byte_off.arcs(u);
+                let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
+                for run in RowRuns::new(&data[r]) {
+                    if run.code == code {
+                        let run_base = arc_base + run.arc_offset;
+                        csr_codec::for_each_match_in_run(
+                            run.skip_table,
+                            run.delta_payload,
+                            run.run_len,
+                            target,
+                            |rel| f(run_base + rel),
+                        );
+                        return;
+                    }
+                    if run.code > code {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Access the underlying CSR storage for hoisted hot-loop dispatch.
+    #[must_use]
+    #[inline]
+    pub(crate) fn csr_storage(&self) -> &CsrStorage {
+        &self.csr
+    }
+
+    /// Raw node-aligned slices and arc weights for snapshot packing.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn raw_parts(&self) -> (&CsrOff, &[NodeId], &[u8], &[f32], &[u32], &[u8], &[f32]) {
-        (&self.off, &self.adj, &self.etype, &self.arc_weights, &self.degree, &self.label, &self.penalty)
+    pub(crate) fn raw_node_and_weight_parts(&self) -> (&[f32], &[u32], &[u8], &[f32]) {
+        (&self.arc_weights, &self.degree, &self.label, &self.penalty)
+    }
+
+    /// Raw node label slice (`len == node_count`).
+    #[must_use]
+    #[inline]
+    pub(crate) fn raw_label(&self) -> &[u8] {
+        &self.label
+    }
+
+    /// Raw explicit degree slice (empty when identical to CSR degree).
+    #[must_use]
+    #[inline]
+    pub(crate) fn raw_degree(&self) -> &[u32] {
+        &self.degree
     }
 
     /// Raw optional hot-column slices for snapshot packing.
@@ -1454,12 +1938,6 @@ impl Graph {
 
     #[must_use]
     #[inline]
-    pub(crate) fn raw_penalty(&self) -> &[f32] {
-        &self.penalty
-    }
-
-    #[must_use]
-    #[inline]
     pub(crate) fn directed_mask(&self) -> u64 {
         self.directed_mask
     }
@@ -1467,13 +1945,19 @@ impl Graph {
     #[must_use]
     #[inline]
     pub(crate) fn raw_adj(&self) -> &[NodeId] {
-        &self.adj
+        match &self.csr {
+            CsrStorage::Flat { adj, .. } => adj,
+            CsrStorage::Compressed { .. } => &[],
+        }
     }
 
     #[must_use]
     #[inline]
     pub(crate) fn raw_etype(&self) -> &[u8] {
-        &self.etype
+        match &self.csr {
+            CsrStorage::Flat { etype, .. } => etype,
+            CsrStorage::Compressed { .. } => &[],
+        }
     }
 }
 
@@ -1693,6 +2177,12 @@ impl<'a, F: HopFilter> View<'a, F> {
 
     #[must_use]
     #[inline]
+    pub(crate) fn row_arc_count(&self, u: NodeId) -> usize {
+        self.g.row_arc_count(u)
+    }
+
+    #[must_use]
+    #[inline]
     pub fn arc_target(&self, arc: usize) -> NodeId {
         self.g.arc_target(arc)
     }
@@ -1742,7 +2232,7 @@ impl<'a, F: HopFilter> View<'a, F> {
     #[must_use]
     #[inline]
     pub fn arc_allowed(&self, arc: usize) -> bool {
-        self.code_allowed(self.g.etype[arc])
+        self.code_allowed(self.g.raw_etype()[arc])
     }
 
     /// Enforce per-hop label mask, mass-context-node rules, and custom [`HopFilter`] assuming
@@ -1783,6 +2273,26 @@ impl<'a, F: HopFilter> View<'a, F> {
         self.filter.allow_hop(self.g, u, v, arc, t, is_fwd)
     }
 
+    /// Enforce per-hop mass-context-node rules and custom [`HopFilter`] on a decoded hop `(u -> v)`.
+    #[must_use]
+    #[inline]
+    pub(crate) fn hop_allowed_decoded(
+        &self,
+        u: NodeId,
+        v: NodeId,
+        code: u8,
+        arc: usize,
+        u_is_source: bool,
+        v_is_terminal: bool,
+    ) -> bool {
+        if !self.code_allowed(code) {
+            return false;
+        }
+        let t = code & TYPE_MASK;
+        let is_fwd = (code & FORWARD) != 0;
+        self.hop_rules_and_filter_allowed(u, v, arc, t, is_fwd, u_is_source, v_is_terminal)
+    }
+
     /// Enforce per-hop mass-context-node rules and custom [`HopFilter`] on a candidate hop `u -> v`.
     ///
     /// - `u_is_source`: `true` if `u` is the query source.
@@ -1790,13 +2300,7 @@ impl<'a, F: HopFilter> View<'a, F> {
     #[must_use]
     #[inline]
     pub fn hop_allowed(&self, u: NodeId, v: NodeId, arc: usize, u_is_source: bool, v_is_terminal: bool) -> bool {
-        let code = self.g.etype[arc];
-        if !self.code_allowed(code) {
-            return false;
-        }
-        let t = code & TYPE_MASK;
-        let is_fwd = (code & FORWARD) != 0;
-        self.hop_rules_and_filter_allowed(u, v, arc, t, is_fwd, u_is_source, v_is_terminal)
+        self.hop_allowed_decoded(u, v, self.g.raw_etype()[arc], arc, u_is_source, v_is_terminal)
     }
 
     /// Check whether node `v` passes label and node-level [`HopFilter`] predicates for weakly
@@ -1807,15 +2311,10 @@ impl<'a, F: HopFilter> View<'a, F> {
         (!self.has_label_filter() || self.is_label_allowed(self.g.label(v))) && self.filter.allow_node(self.g, v)
     }
 
-    /// Check whether base CSR arc `u -> v` participates in weakly connected components.
-    ///
-    /// Consistently ignores traversal direction and `mass_limits` relay rules regardless of whether
-    /// a label mask or [`HopFilter`] is attached, while enforcing edge-type masks, delta tombstones,
-    /// symmetric node predicates on `v`, and arc-level [`HopFilter`] predicates.
+    /// Check whether a decoded base CSR arc `u -> v` participates in weakly connected components.
     #[must_use]
     #[inline]
-    pub(crate) fn component_arc_allowed(&self, u: NodeId, v: NodeId, arc: usize) -> bool {
-        let code = self.g.etype[arc];
+    pub(crate) fn component_arc_allowed_decoded(&self, u: NodeId, v: NodeId, code: u8, arc: usize) -> bool {
         let t = code & TYPE_MASK;
         if (self.allowed_types & (1u64 << t)) == 0 {
             return false;
@@ -1846,19 +2345,19 @@ impl<'a, F: HopFilter> View<'a, F> {
         self.filter.allow_delta_hop(self.g, u, darc.target, t, darc.is_forward(), darc.timestamp, darc.amount)
     }
 
-    /// Check whether traversing `u -> v` (the reverse of stored `arc_vu` located at `v`) is
-    /// allowed by this view's edge mask, direction, mass-node rules, and custom [`HopFilter`].
+    /// Check whether traversing `u -> v` (the reverse of decoded stored arc `(v -> u)` with
+    /// `code_vu` and `arc_vu`) is allowed by this view (works on both flat and compressed CSR).
     #[must_use]
     #[inline]
-    pub fn hop_allowed_reverse(
+    pub(crate) fn hop_allowed_reverse_decoded(
         &self,
         v: NodeId,
         u: NodeId,
+        code_vu: u8,
         arc_vu: usize,
         u_is_source: bool,
         v_is_terminal: bool,
     ) -> bool {
-        let code_vu = self.g.etype[arc_vu];
         let code_uv = code_vu ^ FORWARD;
         if !self.code_allowed(code_uv) {
             return false;
@@ -1920,24 +2419,31 @@ impl<'a, F: HopFilter> View<'a, F> {
                 }
                 self.filter.allow_hop(self.g, u, v, fwd_arc, t, is_fwd_uv)
             };
-            if self.g.sorted_csr {
-                let code_range = self.g.arcs_of_code(u, want);
-                let adj_slice = &self.g.adj[code_range.clone()];
-                let pos = adj_slice.partition_point(|&target| target < v);
-                let mut fwd_arc = code_range.start + pos;
-                while fwd_arc < code_range.end && self.g.adj[fwd_arc] == v {
-                    if matches_arc(fwd_arc) {
-                        return true;
-                    }
-                    fwd_arc += 1;
+            let mut found = false;
+            self.g.for_each_arc_matching_target(u, want, v, |fwd_arc| {
+                if matches_arc(fwd_arc) {
+                    found = true;
+                    return false;
                 }
-                false
-            } else {
-                self.g
-                    .arcs(u)
-                    .any(|fwd_arc| self.g.adj[fwd_arc] == v && self.g.etype[fwd_arc] == want && matches_arc(fwd_arc))
-            }
+                true
+            });
+            found
         }
+    }
+
+    /// Check whether traversing `u -> v` (the reverse of stored `arc_vu` located at `v`) is
+    /// allowed by this view's edge mask, direction, mass-node rules, and custom [`HopFilter`].
+    #[must_use]
+    #[inline]
+    pub fn hop_allowed_reverse(
+        &self,
+        v: NodeId,
+        u: NodeId,
+        arc_vu: usize,
+        u_is_source: bool,
+        v_is_terminal: bool,
+    ) -> bool {
+        self.hop_allowed_reverse_decoded(v, u, self.g.raw_etype()[arc_vu], arc_vu, u_is_source, v_is_terminal)
     }
 
     /// Effective weight of `arc` from `u`.
@@ -1947,24 +2453,29 @@ impl<'a, F: HopFilter> View<'a, F> {
         self.g.arc_weight(u, arc)
     }
 
-    /// Compute the weight of the **reverse** traversal (walking `v -> u` when stored arc is `u -> v`),
-    /// needed by reverse A* potential on directed/asymmetric graphs.
+    /// Effective weight of a decoded arc `(u -> v)` with `code` and `arc` id.
     #[must_use]
     #[inline]
-    pub fn reverse_arc_weight(&self, u: NodeId, arc: usize) -> f64 {
-        let v = self.g.adj[arc];
-        let code = self.g.etype[arc];
+    pub(crate) fn arc_weight_decoded(&self, u: NodeId, v: NodeId, code: u8, arc: usize) -> f64 {
+        self.g.arc_weight_decoded(u, v, code, arc)
+    }
+
+    /// Compute the weight of the **reverse** traversal (walking `v -> u` when decoded stored arc is
+    /// `u -> v` with `code` and `arc`).
+    #[must_use]
+    #[inline]
+    pub(crate) fn reverse_arc_weight_decoded(&self, u: NodeId, v: NodeId, code: u8, arc: usize) -> f64 {
         let t = (code & TYPE_MASK) as usize;
         let is_fwd_from_u = (code & FORWARD) != 0;
         // Original traversal u <- v uses the opposite direction flag of arc (u -> v).
         let orig_fwd = usize::from(!is_fwd_from_u);
         let pen = if self.g.has_penalties {
-            let u_pen = self.g.penalty[u as usize];
+            let u_pen = self.g.penalty(u);
             if (self.g.endpoint_pen_any_mask & (1u64 << t)) != 0 {
                 let u_biz = if u_pen > 0.0 { u_pen } else { self.g.penalty_of_degree(self.g.degree(u)) };
                 f64::from(self.g.hop_penalty(u, v, t, is_fwd_from_u, u_pen, u_biz))
             } else {
-                f64::from(u_pen.max(self.g.penalty[v as usize]))
+                f64::from(u_pen.max(self.g.penalty(v)))
             }
         } else {
             0.0
@@ -1979,6 +2490,14 @@ impl<'a, F: HopFilter> View<'a, F> {
                 f64::from(w) + pen + (t as f64 + 1.0) * self.g.tie_break_eps
             }
         }
+    }
+
+    /// Compute the weight of the **reverse** traversal (walking `v -> u` when stored arc is `u -> v`),
+    /// needed by reverse A* potential on directed/asymmetric graphs.
+    #[must_use]
+    #[inline]
+    pub fn reverse_arc_weight(&self, u: NodeId, arc: usize) -> f64 {
+        self.reverse_arc_weight_decoded(u, self.g.raw_adj()[arc], self.g.raw_etype()[arc], arc)
     }
 
     /// Check whether a [`DeltaArc`] leaving `u` is permitted by this view's edge mask, direction,
@@ -2060,12 +2579,12 @@ impl<'a, F: HopFilter> View<'a, F> {
         let is_fwd_from_u = arc.is_forward();
         let fwd = usize::from(is_fwd_from_u);
         let pen = if self.g.has_penalties {
-            let u_pen = self.g.penalty[u as usize];
+            let u_pen = self.g.penalty(u);
             if (self.g.endpoint_pen_any_mask & (1u64 << t)) != 0 {
                 let u_biz = if u_pen > 0.0 { u_pen } else { self.g.penalty_of_degree(self.g.degree(u)) };
                 f64::from(self.g.hop_penalty(u, v, t, is_fwd_from_u, u_pen, u_biz))
             } else {
-                f64::from(u_pen.max(self.g.penalty[v as usize]))
+                f64::from(u_pen.max(self.g.penalty(v)))
             }
         } else {
             0.0
@@ -2085,12 +2604,12 @@ impl<'a, F: HopFilter> View<'a, F> {
         let is_fwd_from_u = arc.is_forward();
         let orig_fwd = usize::from(!is_fwd_from_u);
         let pen = if self.g.has_penalties {
-            let u_pen = self.g.penalty[u as usize];
+            let u_pen = self.g.penalty(u);
             if (self.g.endpoint_pen_any_mask & (1u64 << t)) != 0 {
                 let u_biz = if u_pen > 0.0 { u_pen } else { self.g.penalty_of_degree(self.g.degree(u)) };
                 f64::from(self.g.hop_penalty(u, v, t, is_fwd_from_u, u_pen, u_biz))
             } else {
-                f64::from(u_pen.max(self.g.penalty[v as usize]))
+                f64::from(u_pen.max(self.g.penalty(v)))
             }
         } else {
             0.0
@@ -2215,7 +2734,9 @@ pub fn build_csr_with_hot_cols(
     // Omit the redundant `degree` array when degrees match CSR arc counts (saves 4 B/node = 400 MiB at 100M).
     let degree = explicit_degrees.unwrap_or_default();
     let csr_off = CsrOff::from_u64_vec(off);
-    let penalty = if degree.is_empty() {
+    let penalty = if schema.degree_penalty_alpha <= 0.0 || !schema.labels.iter().any(|l| l.penalized) {
+        Vec::new()
+    } else if degree.is_empty() {
         Graph::compute_penalties_from_off(schema, &csr_off, &labels)
     } else {
         Graph::compute_penalties(schema, &degree, &labels)
@@ -2611,7 +3132,9 @@ pub fn build_csr_with_named_hot_cols(
 
     let degree = explicit_degrees.unwrap_or_default();
     let csr_off = CsrOff::from_u64_vec(off);
-    let penalty = if degree.is_empty() {
+    let penalty = if schema.degree_penalty_alpha <= 0.0 || !schema.labels.iter().any(|l| l.penalized) {
+        Vec::new()
+    } else if degree.is_empty() {
         Graph::compute_penalties_from_off(schema, &csr_off, &labels)
     } else {
         Graph::compute_penalties(schema, &degree, &labels)

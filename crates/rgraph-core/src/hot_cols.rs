@@ -174,6 +174,15 @@ impl HotColData {
         }
     }
 
+    pub fn advise_random(&self) {
+        match self {
+            Self::I64(r) => r.advise_random(),
+            Self::U32(r) => r.advise_random(),
+            Self::F32(r) => r.advise_random(),
+            Self::F64(r) => r.advise_random(),
+        }
+    }
+
     pub fn prefault(&self) {
         match self {
             Self::I64(r) => {

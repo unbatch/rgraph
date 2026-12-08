@@ -1282,3 +1282,387 @@ fn cli_named_predicates_shorthand_and_json_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn encode_multi_member_gz(chunks: &[&[u8]]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let mut out = Vec::new();
+    for chunk in chunks {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(chunk).unwrap();
+        out.extend_from_slice(&enc.finish().unwrap());
+    }
+    out
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_dense_u32_no_header_multi_member_gz_dir_shards_and_edges_only_external() {
+    let dir = temp_dir("m1b_sharded_gz");
+    let nodes_dir = dir.join("nodes_shards");
+    let edges_dir = dir.join("edges_shards");
+    fs::create_dir_all(&nodes_dir).unwrap();
+    fs::create_dir_all(&edges_dir).unwrap();
+
+    // Multi-member .gz shards (each file contains TWO concatenated gzip members!) in lexicographical dir order.
+    // Intentionally omit trailing newline on shard 0 to verify ChainedShardReader synthetic newline injection!
+    fs::write(
+        nodes_dir.join("part-00000.tsv.gz"),
+        encode_multi_member_gz(&[b"0\tcom.alpha\n1\torg.beta\n", b"2\tnet.gamma"]),
+    )
+    .unwrap();
+    fs::write(nodes_dir.join("part-00001.tsv.gz"), encode_multi_member_gz(&[b"3\tio.delta\n", b"4\tedu.epsilon\n"]))
+        .unwrap();
+
+    fs::write(edges_dir.join("part-00000.tsv.gz"), encode_multi_member_gz(&[b"0\t1\n1\t2\n", b"2\t3"])).unwrap();
+    fs::write(edges_dir.join("part-00001.tsv.gz"), encode_multi_member_gz(&[b"3\t4\n", b"4\t0\n"])).unwrap();
+
+    let snap_path = dir.join("cc_dense.rgraph");
+    let imp = Command::new(rgraph_bin())
+        .args([
+            "import",
+            "--external",
+            "--compress-csr",
+            "--threads",
+            "2",
+            "--no-header",
+            "--id-mode",
+            "dense-u32",
+            "--nodes",
+            nodes_dir.to_str().unwrap(),
+            "--edges",
+            edges_dir.to_str().unwrap(),
+            "--out",
+            snap_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run sharded dense import");
+    assert!(imp.status.success(), "dense sharded import failed: {}", String::from_utf8_lossy(&imp.stderr));
+
+    // Inspect text and JSON must show compressedCsr = true and 5 nodes / 5 edges.
+    let insp = Command::new(rgraph_bin()).args(["inspect", snap_path.to_str().unwrap(), "--verify"]).output().unwrap();
+    assert!(insp.status.success(), "inspect failed: {}", String::from_utf8_lossy(&insp.stderr));
+    let insp_txt = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_txt.contains("Nodes           : 5"), "{insp_txt}");
+    assert!(insp_txt.contains("Edges           : 5"), "{insp_txt}");
+    assert!(insp_txt.contains("Compressed CSR  : true"), "{insp_txt}");
+
+    let insp_json =
+        Command::new(rgraph_bin()).args(["inspect", snap_path.to_str().unwrap(), "--json"]).output().unwrap();
+    assert!(insp_json.status.success());
+    let jtxt = String::from_utf8_lossy(&insp_json.stdout);
+    assert!(jtxt.contains("\"compressedCsr\":true"), "{jtxt}");
+
+    // Query path across nodes from shard 0 to shard 1.
+    let path_out = Command::new(rgraph_bin())
+        .args(["path", snap_path.to_str().unwrap(), "com.alpha", "edu.epsilon", "--direction", "outgoing", "--json"])
+        .output()
+        .unwrap();
+    assert!(path_out.status.success(), "stderr: {}", String::from_utf8_lossy(&path_out.stderr));
+    let ptxt = String::from_utf8_lossy(&path_out.stdout);
+    assert!(ptxt.contains("\"found\":true"), "{ptxt}");
+    assert!(ptxt.contains("\"hops\":4"), "{ptxt}");
+
+    // Also test repeatable --nodes / --edges with CSV headers (header on shard 1 must be skipped!)
+    // AND edges-only --external!
+    let n0 = dir.join("n0.csv.gz");
+    let n1 = dir.join("n1.csv");
+    let e0 = dir.join("e0.csv");
+    let e1 = dir.join("e1.csv.gz");
+    fs::write(&n0, encode_multi_member_gz(&[b"key,label\na1,Acc\n", b"a2,Acc\n"])).unwrap();
+    fs::write(&n1, "key,label\na3,Acc\na4,Acc\n").unwrap();
+    fs::write(&e0, "src,dst,type\na1,a2,WIRE\n").unwrap();
+    fs::write(&e1, encode_multi_member_gz(&[b"src,dst,type\na2,a3,WIRE\n", b"a3,a4,WIRE\n"])).unwrap();
+
+    let rep_snap = dir.join("repeatable.rgraph");
+    let imp_rep = Command::new(rgraph_bin())
+        .args([
+            "import",
+            "--external",
+            "--nodes",
+            n0.to_str().unwrap(),
+            "--nodes",
+            n1.to_str().unwrap(),
+            "--edges",
+            e0.to_str().unwrap(),
+            "--edges",
+            e1.to_str().unwrap(),
+            "--out",
+            rep_snap.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(imp_rep.status.success(), "repeatable import failed: {}", String::from_utf8_lossy(&imp_rep.stderr));
+    let rep_insp = Command::new(rgraph_bin())
+        .args(["inspect", rep_snap.to_str().unwrap(), "--verify", "--json"])
+        .output()
+        .unwrap();
+    assert!(rep_insp.status.success());
+    let rep_json = String::from_utf8_lossy(&rep_insp.stdout);
+    assert!(rep_json.contains("\"nodeCount\":4"), "{rep_json}");
+    assert!(rep_json.contains("\"edgeCount\":3"), "{rep_json}");
+
+    // Edges-only --external (no --nodes) with repeatable sharded edges + --compress-csr!
+    let eo_snap = dir.join("eo_ext.rgraph");
+    let imp_eo = Command::new(rgraph_bin())
+        .args([
+            "import",
+            "--external",
+            "--compress-csr",
+            "--edges",
+            e0.to_str().unwrap(),
+            "--edges",
+            e1.to_str().unwrap(),
+            "--out",
+            eo_snap.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(imp_eo.status.success(), "edges-only external failed: {}", String::from_utf8_lossy(&imp_eo.stderr));
+    let eo_path = Command::new(rgraph_bin())
+        .args(["path", eo_snap.to_str().unwrap(), "a1", "a4", "--direction", "outgoing", "--json"])
+        .output()
+        .unwrap();
+    assert!(eo_path.status.success(), "stderr: {}", String::from_utf8_lossy(&eo_path.stderr));
+    assert!(String::from_utf8_lossy(&eo_path.stdout).contains("\"hops\":3"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_compress_decompress_inspect_and_trusted_open_end_to_end() {
+    let dir = temp_dir("m1b_compress_trusted");
+    let flat_snap = dir.join("flat.rgraph");
+    let comp_snap = dir.join("comp.rgraph");
+    let decomp_snap = dir.join("decomp.rgraph");
+
+    let gen_cmd = Command::new(rgraph_bin())
+        .args(["generate", "--nodes", "200", "--avg-degree", "8", "--seed", "99", "--out", flat_snap.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(gen_cmd.status.success(), "generate failed: {}", String::from_utf8_lossy(&gen_cmd.stderr));
+
+    // 1. same_existing_path guard rejects in-place compress & decompress with exit 2.
+    let same_c = Command::new(rgraph_bin())
+        .args(["compress", flat_snap.to_str().unwrap(), flat_snap.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(same_c.status.code(), Some(2), "expected exit 2 for in-place compress");
+
+    // 2. rgraph compress --json produces valid compressed snapshot.
+    let comp = Command::new(rgraph_bin())
+        .args(["compress", flat_snap.to_str().unwrap(), comp_snap.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(comp.status.success(), "compress failed: {}", String::from_utf8_lossy(&comp.stderr));
+    let comp_json = String::from_utf8_lossy(&comp.stdout);
+    assert!(comp_json.contains("\"action\":\"compress\""), "{comp_json}");
+    assert!(comp_json.contains("\"inputBytes\":"), "{comp_json}");
+    assert!(comp_json.contains("\"outputBytes\":"), "{comp_json}");
+    assert!(comp_json.contains("\"ratio\":"), "{comp_json}");
+
+    // 3. inspect confirms compressedCsr = true (text and json) and verifies checksums.
+    let insp_c = Command::new(rgraph_bin())
+        .args(["inspect", comp_snap.to_str().unwrap(), "--verify", "--json"])
+        .output()
+        .unwrap();
+    assert!(insp_c.status.success(), "inspect comp failed: {}", String::from_utf8_lossy(&insp_c.stderr));
+    assert!(String::from_utf8_lossy(&insp_c.stdout).contains("\"compressedCsr\":true"));
+
+    // 4. rgraph decompress restores flat CSR cleanly (and rejects in-place).
+    let same_d = Command::new(rgraph_bin())
+        .args(["decompress", comp_snap.to_str().unwrap(), comp_snap.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(same_d.status.code(), Some(2), "expected exit 2 for in-place decompress");
+
+    let decomp = Command::new(rgraph_bin())
+        .args(["decompress", comp_snap.to_str().unwrap(), decomp_snap.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(decomp.status.success(), "decompress failed: {}", String::from_utf8_lossy(&decomp.stderr));
+    assert!(String::from_utf8_lossy(&decomp.stdout).contains("Decompressed"));
+
+    let insp_d = Command::new(rgraph_bin())
+        .args(["inspect", decomp_snap.to_str().unwrap(), "--verify", "--json"])
+        .output()
+        .unwrap();
+    assert!(insp_d.status.success());
+    assert!(String::from_utf8_lossy(&insp_d.stdout).contains("\"compressedCsr\":false"));
+
+    // 5. --trusted-open flag and RGRAPH_TRUSTED_OPEN=1 env var work across query/inspect/bench subcommands,
+    //    and --verify enforces Full verification.
+    for cmd_args in [
+        vec!["inspect", comp_snap.to_str().unwrap(), "--trusted-open"],
+        vec!["node", comp_snap.to_str().unwrap(), "#0", "--trusted-open"],
+        vec!["find", comp_snap.to_str().unwrap(), "--top-degree", "--limit", "5", "--trusted-open"],
+        vec!["path", comp_snap.to_str().unwrap(), "#0", "#10", "--trusted-open", "--json"],
+        vec!["yens", comp_snap.to_str().unwrap(), "#0", "#10", "-k", "2", "--trusted-open"],
+        vec!["expand", comp_snap.to_str().unwrap(), "#0", "--depth", "1", "--trusted-open"],
+        vec!["components", comp_snap.to_str().unwrap(), "--trusted-open"],
+        vec!["bench", comp_snap.to_str().unwrap(), "--queries", "5", "-k", "2", "--trusted-open"],
+        vec!["path", comp_snap.to_str().unwrap(), "#0", "#10", "--verify", "--json"],
+    ] {
+        let out = Command::new(rgraph_bin()).args(&cmd_args).output().unwrap();
+        assert!(out.status.success(), "cmd {cmd_args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    // RGRAPH_TRUSTED_OPEN=1 env var test.
+    let env_out = Command::new(rgraph_bin())
+        .env("RGRAPH_TRUSTED_OPEN", "1")
+        .args(["path", comp_snap.to_str().unwrap(), "#0", "#10", "--json"])
+        .output()
+        .unwrap();
+    assert!(env_out.status.success(), "RGRAPH_TRUSTED_OPEN=1 failed: {}", String::from_utf8_lossy(&env_out.stderr));
+
+    // Verify `--verify` genuinely checks section checksums while `--trusted-open` skips section scan:
+    // flip 1 byte in a cold payload byte (inside `names.blob` or `keys.blob` near EOF, outside header).
+    let tampered = dir.join("tampered.rgraph");
+    let mut raw = fs::read(&comp_snap).unwrap();
+    let last_nonzero = raw.iter().rposition(|&b| b != 0).unwrap();
+    raw[last_nonzero] ^= 0x01;
+    fs::write(&tampered, &raw).unwrap();
+    let verify_fail =
+        Command::new(rgraph_bin()).args(["node", tampered.to_str().unwrap(), "#0", "--verify"]).output().unwrap();
+    assert!(!verify_fail.status.success(), "expected --verify to reject tampered payload");
+    let trusted_ok =
+        Command::new(rgraph_bin()).args(["node", tampered.to_str().unwrap(), "#0", "--trusted-open"]).output().unwrap();
+    assert!(
+        trusted_ok.status.success(),
+        "expected --trusted-open to skip payload checksum scan: {}",
+        String::from_utf8_lossy(&trusted_ok.stderr)
+    );
+
+    // In-memory import with --compress-csr also works end-to-end.
+    let e_csv = dir.join("e.csv");
+    let mem_comp = dir.join("mem_comp.rgraph");
+    fs::write(&e_csv, "src,dst\nx,y\ny,z\n").unwrap();
+    let imp_mc = Command::new(rgraph_bin())
+        .args(["import", "--edges", e_csv.to_str().unwrap(), "--compress-csr", "--out", mem_comp.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(imp_mc.status.success(), "in-mem --compress-csr failed: {}", String::from_utf8_lossy(&imp_mc.stderr));
+    let mem_comp_insp = Command::new(rgraph_bin())
+        .args(["inspect", mem_comp.to_str().unwrap(), "--verify", "--json"])
+        .output()
+        .unwrap();
+    assert!(mem_comp_insp.status.success());
+    assert!(String::from_utf8_lossy(&mem_comp_insp.stdout).contains("\"compressedCsr\":true"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_chained_shard_empty_first_shard_mid_shard_bom_and_dense_jsonl() {
+    let dir = temp_dir("m1b_shard_edge_cases");
+
+    // 1. Empty 0-byte first shard must NOT cause shard 1's CSV header to be skipped!
+    let nodes_dir = dir.join("nodes_empty0");
+    let edges_dir = dir.join("edges_empty0");
+    fs::create_dir_all(&nodes_dir).unwrap();
+    fs::create_dir_all(&edges_dir).unwrap();
+    fs::write(nodes_dir.join("00_empty.csv"), "").unwrap();
+    fs::write(nodes_dir.join("01_first.csv"), "key,label\na1,Acc\na2,Acc\n").unwrap();
+    fs::write(nodes_dir.join("02_second.csv"), "key,label\na3,Acc\n").unwrap();
+    fs::write(edges_dir.join("00_empty.csv"), "").unwrap();
+    fs::write(edges_dir.join("01_first.csv"), "src,dst,type\na1,a2,WIRE\n").unwrap();
+    fs::write(edges_dir.join("02_second.csv"), "src,dst,type\na2,a3,WIRE\n").unwrap();
+
+    let snap_empty0 = dir.join("empty0.rgraph");
+    let imp0 = Command::new(rgraph_bin())
+        .args([
+            "import",
+            "--external",
+            "--nodes",
+            nodes_dir.to_str().unwrap(),
+            "--edges",
+            edges_dir.to_str().unwrap(),
+            "--out",
+            snap_empty0.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(imp0.status.success(), "empty first shard import failed: {}", String::from_utf8_lossy(&imp0.stderr));
+    let insp0 = Command::new(rgraph_bin())
+        .args(["inspect", snap_empty0.to_str().unwrap(), "--verify", "--json"])
+        .output()
+        .unwrap();
+    assert!(insp0.status.success());
+    let j0 = String::from_utf8_lossy(&insp0.stdout);
+    assert!(j0.contains("\"nodeCount\":3") && j0.contains("\"edgeCount\":2"), "{j0}");
+
+    // 2. Mid-shard UTF-8 BOM on shard 1 with --no-header --id-mode dense-u32 (gzipped!) must parse cleanly.
+    let bom_n0 = dir.join("bom_n0.tsv.gz");
+    let bom_n1 = dir.join("bom_n1.tsv.gz");
+    let bom_edges = dir.join("bom_edges.tsv");
+    fs::write(&bom_n0, encode_multi_member_gz(&[b"\xEF\xBB\xBF0\thost0\n1\thost1\n"])).unwrap();
+    fs::write(&bom_n1, encode_multi_member_gz(&[b"\xEF\xBB\xBF2\thost2\n"])).unwrap();
+    fs::write(&bom_edges, "0\t1\n1\t2\n").unwrap();
+    let snap_bom = dir.join("bom_dense.rgraph");
+    let imp_bom = Command::new(rgraph_bin())
+        .args([
+            "import",
+            "--external",
+            "--no-header",
+            "--id-mode",
+            "dense-u32",
+            "--nodes",
+            bom_n0.to_str().unwrap(),
+            "--nodes",
+            bom_n1.to_str().unwrap(),
+            "--edges",
+            bom_edges.to_str().unwrap(),
+            "--out",
+            snap_bom.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        imp_bom.status.success(),
+        "mid-shard BOM dense import failed: {}",
+        String::from_utf8_lossy(&imp_bom.stderr)
+    );
+
+    // 3. Edges-only JSONL with --id-mode dense-u32 works in both in-memory and --external modes.
+    let eo_jl = dir.join("eo_dense.jsonl");
+    fs::write(&eo_jl, "{\"src\":0,\"dst\":4}\n{\"src\":4,\"dst\":2}\n").unwrap();
+    for (flag, name) in [(false, "eo_jl_mem.rgraph"), (true, "eo_jl_ext.rgraph")] {
+        let out_p = dir.join(name);
+        let mut args = vec![
+            "import",
+            "--id-mode",
+            "dense-u32",
+            "--edges",
+            eo_jl.to_str().unwrap(),
+            "--out",
+            out_p.to_str().unwrap(),
+        ];
+        if flag {
+            args.push("--external");
+        }
+        let res = Command::new(rgraph_bin()).args(&args).output().unwrap();
+        assert!(
+            res.status.success(),
+            "dense jsonl eo (external={flag}) failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let insp = Command::new(rgraph_bin())
+            .args(["inspect", out_p.to_str().unwrap(), "--verify", "--json"])
+            .output()
+            .unwrap();
+        assert!(insp.status.success());
+        let jt = String::from_utf8_lossy(&insp.stdout);
+        assert!(jt.contains("\"nodeCount\":5") && jt.contains("\"edgeCount\":2"), "{jt}");
+    }
+
+    // 4. Query subcommand --help lists --trusted-open and --verify.
+    for sub in ["path", "yens", "components"] {
+        let h = Command::new(rgraph_bin()).args([sub, "--help"]).output().unwrap();
+        let ht = String::from_utf8_lossy(&h.stdout);
+        assert!(ht.contains("--trusted-open") && ht.contains("--verify"), "{sub} help missing verify flags: {ht}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

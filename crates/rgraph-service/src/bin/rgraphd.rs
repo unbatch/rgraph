@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rgraph_service::{Config, GraphConfig, State, bind, is_valid_graph_name, serve};
+use rgraph_service::{Config, GraphConfig, ReloadStrategy, State, StorageMode, bind, is_valid_graph_name, serve};
 
 const USAGE: &str = "\
 USAGE:
@@ -26,7 +26,12 @@ OPTIONS (zero-config mode, or overrides on top of TOML):
   --accelerate-max-mb <mb> Optional RAM budget in MiB for profile accelerators; 0 disables (env: RGRAPHD_ACCELERATE_MAX_MB)
   --permits <n>            Dense search arena permits (env: RGRAPHD_PERMITS)
   --sparse-permits <n>     High-concurrency sparse arena permits (env: RGRAPHD_SPARSE_PERMITS)
-  --dense-permits <n>      Bounded dense spill arena permits (env: RGRAPHD_DENSE_PERMITS)
+  --dense-permits <n>      Bounded dense spill arena permits; 0 disables dense (env: RGRAPHD_DENSE_PERMITS)
+  --sparse-max-cap <n>     Sparse arena table slot ceiling >= 16 (env: RGRAPHD_SPARSE_MAX_CAP)
+  --dense-arena-max-mb <mb> Per-arena paged dense RAM cap in MiB (env: RGRAPHD_DENSE_ARENA_MAX_MB)
+  --trusted-open           Open snapshots with HeaderOnly verification (<1ms) (env: RGRAPHD_TRUSTED_OPEN)
+  --storage-mode <mode>    Snapshot residency: ram (default) | hybrid (env: RGRAPHD_STORAGE_MODE)
+  --reload-strategy <mode> Reload strategy: double_buffer (default) | evict_then_warm (env: RGRAPHD_RELOAD_STRATEGY)
   --max-results-mb <mb>    Aggregate cross-job result budget in MiB (env: RGRAPHD_MAX_RESULTS_MB)
   --memory-limit-mb <mb>   Explicit process memory limit in MiB (env: RGRAPHD_MEMORY_LIMIT_MB)
   --manifest-url <url>     Remote or file:// manifest.json URL for snapshot sync (env: RGRAPHD_MANIFEST_URL)
@@ -144,7 +149,33 @@ where
         _ => None,
     };
     let mut dense_permits_override: Option<usize> = match env("RGRAPHD_DENSE_PERMITS") {
-        Some(s) if !s.is_empty() => Some(parse_pos_usize(&s, "RGRAPHD_DENSE_PERMITS")?),
+        Some(s) if !s.is_empty() => {
+            Some(s.parse::<usize>().map_err(|e| format!("invalid RGRAPHD_DENSE_PERMITS '{s}': {e}"))?)
+        }
+        _ => None,
+    };
+    let mut sparse_max_cap_override: Option<usize> = match env("RGRAPHD_SPARSE_MAX_CAP") {
+        Some(s) if !s.is_empty() => {
+            let cap = s.parse::<usize>().map_err(|e| format!("invalid RGRAPHD_SPARSE_MAX_CAP '{s}': {e}"))?;
+            if cap < 16 {
+                return Err("RGRAPHD_SPARSE_MAX_CAP must be >= 16".to_string());
+            }
+            Some(cap)
+        }
+        _ => None,
+    };
+    let mut dense_arena_max_mb_override: Option<u64> = match env("RGRAPHD_DENSE_ARENA_MAX_MB") {
+        Some(s) if !s.is_empty() => Some(parse_pos_u64(&s, "RGRAPHD_DENSE_ARENA_MAX_MB")?),
+        _ => None,
+    };
+    let mut trusted_open_override =
+        env("RGRAPHD_TRUSTED_OPEN").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut storage_mode_override: Option<StorageMode> = match env("RGRAPHD_STORAGE_MODE") {
+        Some(s) if !s.is_empty() => Some(StorageMode::parse(&s)?),
+        _ => None,
+    };
+    let mut reload_strategy_override: Option<ReloadStrategy> = match env("RGRAPHD_RELOAD_STRATEGY") {
+        Some(s) if !s.is_empty() => Some(ReloadStrategy::parse(&s)?),
         _ => None,
     };
     let mut manifest_url_override: Option<String> = env("RGRAPHD_MANIFEST_URL").filter(|s| !s.is_empty());
@@ -199,8 +230,34 @@ where
             }
             "--dense-permits" => {
                 i += 1;
-                let s = args.get(i).ok_or("--dense-permits requires a positive integer")?;
-                dense_permits_override = Some(parse_pos_usize(s, "--dense-permits")?);
+                let s = args.get(i).ok_or("--dense-permits requires a non-negative integer")?;
+                dense_permits_override =
+                    Some(s.parse::<usize>().map_err(|e| format!("invalid --dense-permits '{s}': {e}"))?);
+            }
+            "--sparse-max-cap" => {
+                i += 1;
+                let s = args.get(i).ok_or("--sparse-max-cap requires an integer >= 16")?;
+                let cap = s.parse::<usize>().map_err(|e| format!("invalid --sparse-max-cap '{s}': {e}"))?;
+                if cap < 16 {
+                    return Err("--sparse-max-cap must be >= 16".to_string());
+                }
+                sparse_max_cap_override = Some(cap);
+            }
+            "--dense-arena-max-mb" => {
+                i += 1;
+                let s = args.get(i).ok_or("--dense-arena-max-mb requires a positive integer")?;
+                dense_arena_max_mb_override = Some(parse_pos_u64(s, "--dense-arena-max-mb")?);
+            }
+            "--trusted-open" => trusted_open_override = true,
+            "--storage-mode" => {
+                i += 1;
+                let s = args.get(i).ok_or("--storage-mode requires 'ram' or 'hybrid'")?;
+                storage_mode_override = Some(StorageMode::parse(s)?);
+            }
+            "--reload-strategy" => {
+                i += 1;
+                let s = args.get(i).ok_or("--reload-strategy requires 'double_buffer' or 'evict_then_warm'")?;
+                reload_strategy_override = Some(ReloadStrategy::parse(s)?);
             }
             "--max-results-mb" => {
                 i += 1;
@@ -285,6 +342,8 @@ where
                     max_hot_bytes: cfg.max_hot_bytes,
                     manifest_url: cfg.manifest_url.clone(),
                     sync_interval: cfg.sync_interval,
+                    trusted_open: cfg.trusted_open,
+                    storage_mode: cfg.storage_mode,
                 });
         }
     }
@@ -303,6 +362,8 @@ where
                         max_hot_bytes: cfg.max_hot_bytes,
                         manifest_url: cfg.manifest_url.clone(),
                         sync_interval: cfg.sync_interval,
+                        trusted_open: cfg.trusted_open,
+                        storage_mode: cfg.storage_mode,
                     },
                 );
             }
@@ -311,6 +372,8 @@ where
             let mut gc = GraphConfig::new(gname.clone(), gpath);
             gc.default_profile.clone_from(&cfg.default_profile);
             gc.accelerate_profiles.clone_from(&cfg.accelerate_profiles);
+            gc.trusted_open = cfg.trusted_open;
+            gc.storage_mode = cfg.storage_mode;
             cfg.graphs.insert(gname, gc);
         }
     }
@@ -361,7 +424,30 @@ where
     }
     if let Some(dp) = dense_permits_override {
         cfg.dense_permits = Some(dp);
-        cfg.permits = dp;
+        if dp > 0 {
+            cfg.permits = dp;
+        }
+    }
+    if let Some(cap) = sparse_max_cap_override {
+        cfg.sparse_max_cap = Some(cap);
+    }
+    if let Some(mb) = dense_arena_max_mb_override {
+        cfg.dense_arena_max_bytes = Some(mb.saturating_mul(1 << 20));
+    }
+    if trusted_open_override {
+        cfg.trusted_open = true;
+        for g in cfg.graphs.values_mut() {
+            g.trusted_open = true;
+        }
+    }
+    if let Some(mode) = storage_mode_override {
+        cfg.storage_mode = mode;
+        for g in cfg.graphs.values_mut() {
+            g.storage_mode = mode;
+        }
+    }
+    if let Some(strat) = reload_strategy_override {
+        cfg.reload_strategy = strat;
     }
     if let Some(mb) = max_results_mb {
         cfg.set_max_results_bytes(mb.saturating_mul(1 << 20));
@@ -543,5 +629,49 @@ mod tests {
         assert_eq!(mcfg.accelerate_profiles, vec!["default".to_string(), "fast".to_string()]);
         assert_eq!(mcfg.graphs["icij"].accelerate_profiles, vec!["default".to_string(), "fast".to_string()]);
         assert_eq!(mcfg.graphs["ted"].accelerate_profiles, vec!["default".to_string(), "fast".to_string()]);
+    }
+
+    #[test]
+    fn parses_milestone_1c_cli_and_env_controls() {
+        let env_cfg = configure_from(&[], |key| match key {
+            "RGRAPHD_SNAPSHOT" => Some("big.rgraph".to_string()),
+            "RGRAPHD_ALLOW_ANONYMOUS" | "RGRAPHD_TRUSTED_OPEN" => Some("1".to_string()),
+            "RGRAPHD_STORAGE_MODE" => Some("hybrid".to_string()),
+            "RGRAPHD_RELOAD_STRATEGY" => Some("evict_then_warm".to_string()),
+            "RGRAPHD_DENSE_PERMITS" => Some("0".to_string()),
+            "RGRAPHD_SPARSE_MAX_CAP" => Some("32768".to_string()),
+            "RGRAPHD_DENSE_ARENA_MAX_MB" => Some("128".to_string()),
+            _ => None,
+        })
+        .expect("env milestone 1c config");
+        assert!(env_cfg.trusted_open);
+        assert_eq!(env_cfg.storage_mode, StorageMode::Hybrid);
+        assert_eq!(env_cfg.reload_strategy, ReloadStrategy::EvictThenWarm);
+        assert_eq!(env_cfg.effective_dense_permits(), 0);
+        assert_eq!(env_cfg.sparse_max_cap, Some(32768));
+        assert_eq!(env_cfg.dense_arena_max_bytes, Some(128 << 20));
+
+        let cli_args: Vec<String> = [
+            "--graph=g1=g1.rgraph",
+            "--allow-anonymous",
+            "--trusted-open",
+            "--storage-mode=hybrid",
+            "--reload-strategy=evict_then_warm",
+            "--dense-permits=0",
+            "--sparse-max-cap=16384",
+            "--dense-arena-max-mb=64",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let cli_cfg = configure_from(&cli_args, |_| None).expect("cli milestone 1c config");
+        assert!(cli_cfg.trusted_open);
+        assert!(cli_cfg.graphs["g1"].trusted_open);
+        assert_eq!(cli_cfg.storage_mode, StorageMode::Hybrid);
+        assert_eq!(cli_cfg.graphs["g1"].storage_mode, StorageMode::Hybrid);
+        assert_eq!(cli_cfg.reload_strategy, ReloadStrategy::EvictThenWarm);
+        assert_eq!(cli_cfg.effective_dense_permits(), 0);
+        assert_eq!(cli_cfg.sparse_max_cap, Some(16384));
+        assert_eq!(cli_cfg.dense_arena_max_bytes, Some(64 << 20));
     }
 }

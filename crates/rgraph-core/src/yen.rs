@@ -387,16 +387,14 @@ fn hop_cost<F: HopFilter>(gv: View<'_, F>, h: &Hop, u_is_source: bool, v_is_term
         };
         return g.eff_base()[usize::from(h.forward)][h.edge_type as usize] + pen;
     }
+    let want = crate::graph::arc_code(h.edge_type, h.forward);
     let mut best = f64::INFINITY;
-    for arc in g.arcs(h.from) {
-        if g.arc_target(arc) == h.to
-            && g.arc_type(arc) == h.edge_type
-            && g.arc_forward(arc) == h.forward
-            && gv.hop_allowed(h.from, h.to, arc, u_is_source, v_is_terminal)
-        {
-            best = best.min(gv.arc_weight(h.from, arc));
+    g.for_each_arc_matching_target(h.from, want, h.to, |arc| {
+        if gv.hop_allowed_decoded(h.from, h.to, want, arc, u_is_source, v_is_terminal) {
+            best = best.min(gv.arc_weight_decoded(h.from, h.to, want, arc));
         }
-    }
+        true
+    });
     if let Some(delta) = gv.delta() {
         for darc in delta.delta_arcs(h.from) {
             if darc.target == h.to
@@ -412,7 +410,7 @@ fn hop_cost<F: HopFilter>(gv: View<'_, F>, h: &Hop, u_is_source: bool, v_is_term
         return best;
     }
     if let Some(arc) = g.find_arc_exact(h.from, h.to, h.edge_type, h.forward) {
-        return gv.arc_weight(h.from, arc);
+        return gv.arc_weight_decoded(h.from, h.to, want, arc);
     }
     g.base_weight(h.edge_type, h.forward)
 }

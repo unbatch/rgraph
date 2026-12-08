@@ -745,3 +745,92 @@ async fn sync_security_blocks_file_ssrf_gzip_bomb_and_redacts_secrets() {
     drop(bomb_state);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn sync_supports_evict_then_warm_and_hybrid_mode() {
+    use rgraph_service::{ReloadStrategy, StorageMode};
+
+    let dir = std::env::temp_dir().join(format!("rgraph_sync_m1c_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let snap_dir = dir.join("snaps");
+    fs::create_dir_all(&snap_dir).expect("mkdir snaps");
+
+    let snap_v0 = generate_synthetic(&SynthConfig {
+        node_count: 20,
+        avg_degree: 3.0,
+        hub_count: 0,
+        seed: 11,
+        include_attrs: false,
+        dataset: "v0-hyb".into(),
+        schema: None,
+    });
+    let snap_v1 = generate_synthetic(&SynthConfig {
+        node_count: 30,
+        avg_degree: 3.0,
+        hub_count: 0,
+        seed: 22,
+        include_attrs: false,
+        dataset: "v1-hyb".into(),
+        schema: None,
+    });
+    let v0_path = snap_dir.join("v0.rgraph");
+    write_snapshot(&snap_v0, &v0_path).expect("write v0");
+    let v1_src_path = dir.join("v1.src.rgraph");
+    write_snapshot(&snap_v1, &v1_src_path).expect("write v1");
+    let v1_raw = fs::read(&v1_src_path).expect("read v1");
+    let v1_gz = gzip_bytes(&v1_raw);
+    let manifest = build_manifest_json("v1-hyb", "v1.rgraph", &v1_raw, "v1.rgraph.gz", &v1_gz);
+
+    let mut files = HashMap::new();
+    files.insert("manifest.json".to_string(), manifest);
+    files.insert("v1.rgraph.gz".to_string(), v1_gz);
+    let r2_state = Arc::new(MockR2State { files: RwLock::new(files), artifact_downloads: AtomicUsize::new(0) });
+    let r2_app = Router::new().route("/bundle/{name}", get(mock_r2_get)).with_state(Arc::clone(&r2_state));
+    let r2_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock r2");
+    let r2_addr = r2_listener.local_addr().unwrap();
+    let r2_server = tokio::spawn(async move {
+        let _ = axum::serve(r2_listener, r2_app).await;
+    });
+
+    let admin_tok = "sync_m1c_admin_token_012345";
+    let mut cfg = Config::new(
+        "127.0.0.1:0".parse().unwrap(),
+        v0_path,
+        vec![Client {
+            name: "ops".into(),
+            token: admin_tok.into(),
+            admin: true,
+            max_searches: Some(4),
+            interactive: true,
+            allowed_graphs: None,
+        }],
+    );
+    cfg.snapshot_dir = snap_dir.clone();
+    cfg.allow_private_sync_urls = true;
+    cfg.trusted_open = true;
+    cfg.storage_mode = StorageMode::Hybrid;
+    cfg.reload_strategy = ReloadStrategy::EvictThenWarm;
+    cfg.dense_permits = Some(0);
+    cfg.manifest_url = Some(format!("http://{r2_addr}/bundle/manifest.json"));
+
+    let state = State::load(cfg).expect("load hybrid evict_then_warm sync state");
+    let listener = bind(&state).await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn({
+        let s = Arc::clone(&state);
+        async move {
+            let _ = serve(s, listener).await;
+        }
+    });
+
+    let r = send_http(addr, "POST", "/admin/sync", Some(admin_tok), Some("{}")).await;
+    assert_eq!(r.status, 200, "sync failed: {}", r.body);
+    let j: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(j["reloaded"], true, "{j}");
+    assert_eq!(j["snapshot"]["dataset"], "v1-hyb", "{j}");
+
+    srv.abort();
+    r2_server.abort();
+    drop(state);
+    let _ = fs::remove_dir_all(&dir);
+}

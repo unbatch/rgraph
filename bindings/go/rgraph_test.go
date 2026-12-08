@@ -637,3 +637,76 @@ func TestV04ParityPredicateTemporalHopTemplateAndDelta(t *testing.T) {
 		t.Fatalf("expected error when both HopTemplate and HopTemplateSpec are set")
 	}
 }
+
+func TestOpenOptionsHybridAndBoundedSearcherPool(t *testing.T) {
+	snapPath := buildTestSnapshot(t)
+	ctx := context.Background()
+
+	// 1. Open with HeaderOnly verification, bounded MaxSearchers=2, and explicit MaxDenseBytes.
+	snap, err := rgraph.OpenSnapshotWithOptions(snapPath, &rgraph.OpenOptions{
+		VerifyMode:    rgraph.VerifyHeaderOnly,
+		MaxDenseBytes: 1 << 20,
+		MaxSearchers:  2,
+	})
+	if err != nil {
+		t.Fatalf("OpenSnapshotWithOptions(HeaderOnly): %v", err)
+	}
+	defer func() {
+		if err := snap.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+
+	if err := snap.WarmHybrid(); err != nil {
+		t.Fatalf("WarmHybrid: %v", err)
+	}
+	if snap.NodeCount() != 8 || snap.EdgeCount() != 9 {
+		t.Fatalf("unexpected dimensions: nodes=%d edges=%d", snap.NodeCount(), snap.EdgeCount())
+	}
+
+	alice, ok, err := snap.ResolveRef("Person:p_alice")
+	if err != nil || !ok {
+		t.Fatalf("ResolveRef(p_alice): ok=%v err=%v", ok, err)
+	}
+	carol, ok, err := snap.ResolveRef("p_carol")
+	if err != nil || !ok {
+		t.Fatalf("ResolveRef(p_carol): ok=%v err=%v", ok, err)
+	}
+
+	// 2. High contention (16 goroutines > MaxSearchers=2) must serialize cleanly through the
+	//    bounded channel pool and release searchers on every call without deadlock.
+	const workers = 16
+	const iters = 15
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				res, err := snap.Pair(ctx, alice, carol, nil)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if !res.Found || res.Path == nil || res.Path.Hops != 3 {
+					errCh <- errors.New("unexpected pair result under bounded pool")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent query failed under bounded searcher pool: %v", err)
+	}
+
+	// 3. Invalid verify mode returns an error cleanly.
+	if bad, err := rgraph.OpenSnapshotWithOptions(snapPath, &rgraph.OpenOptions{
+		VerifyMode: rgraph.VerifyMode(99),
+	}); err == nil {
+		_ = bad.Close()
+		t.Fatalf("expected error for invalid VerifyMode")
+	}
+}

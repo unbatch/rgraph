@@ -24,10 +24,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
+use serde::Deserialize;
 use tokio::net::TcpListener;
 
 use rgraph_core::accel::{AccelScratch, ProfileAccelerator};
@@ -35,8 +36,8 @@ use rgraph_core::delta::{DeltaOverlay, DeltaStats};
 use rgraph_core::engine::ResolvedQuery;
 use rgraph_core::graph::NodeId;
 use rgraph_core::hot_cols::EdgePredicate;
-use rgraph_core::pack::open_snapshot;
-use rgraph_core::schema::{Direction, Profile};
+use rgraph_core::pack::{OpenOptions, VerifyMode, inspect_snapshot, open_snapshot_with_options};
+use rgraph_core::schema::{Direction, Profile, Schema};
 use rgraph_core::snapshot::Snapshot;
 use rgraph_core::temporal::{HopTemplate, TemporalBounds};
 
@@ -121,6 +122,67 @@ pub fn is_valid_graph_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Snapshot memory residency strategy for a dataset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageMode {
+    /// Keep all hot CSR sections resident in RAM (prefaulted via [`Snapshot::warm`]).
+    #[default]
+    Ram,
+    /// Hybrid NVMe/RAM mode: let the OS page CSR adjacency/node arrays on demand and prefault
+    /// only tiny index metadata via [`Snapshot::warm_hybrid`], reserving `>= 25%` of RAM for OS
+    /// page cache.
+    Hybrid,
+}
+
+impl StorageMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ram => "ram",
+            Self::Hybrid => "hybrid",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ram" => Ok(Self::Ram),
+            "hybrid" => Ok(Self::Hybrid),
+            other => Err(format!("invalid storage_mode '{other}' (expected 'ram' or 'hybrid')")),
+        }
+    }
+}
+
+/// Snapshot hot-reload memory strategy across `/admin/reload` and background manifest sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadStrategy {
+    /// Warm the new snapshot while the old snapshot remains resident (`2x` peak hot RAM during swap).
+    #[default]
+    DoubleBuffer,
+    /// Check non-doubling budget, swap first, evict the old snapshot's page cache and drop it,
+    /// then warm the newly active snapshot (`1x` peak hot RAM for memory-tight hosts).
+    EvictThenWarm,
+}
+
+impl ReloadStrategy {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DoubleBuffer => "double_buffer",
+            Self::EvictThenWarm => "evict_then_warm",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "double_buffer" => Ok(Self::DoubleBuffer),
+            "evict_then_warm" => Ok(Self::EvictThenWarm),
+            other => Err(format!("invalid reload_strategy '{other}' (expected 'double_buffer' or 'evict_then_warm')")),
+        }
+    }
+}
+
 /// Per-dataset runtime configuration entry (`[graphs.<name>]` in `rgraphd.toml` or `--graph`).
 #[derive(Debug, Clone)]
 pub struct GraphConfig {
@@ -132,6 +194,10 @@ pub struct GraphConfig {
     pub max_hot_bytes: Option<u64>,
     pub manifest_url: Option<String>,
     pub sync_interval: Option<Duration>,
+    /// When `true`, open immutable snapshots with [`VerifyMode::HeaderOnly`] (`<1 ms` startup).
+    pub trusted_open: bool,
+    /// Memory residency mode (`ram` vs `hybrid` `NVMe` paging).
+    pub storage_mode: StorageMode,
 }
 
 impl GraphConfig {
@@ -151,6 +217,8 @@ impl GraphConfig {
             max_hot_bytes: None,
             manifest_url: None,
             sync_interval: None,
+            trusted_open: false,
+            storage_mode: StorageMode::Ram,
         }
     }
 }
@@ -164,9 +232,19 @@ pub struct Config {
     /// Optional explicit capacity of the high-concurrency sparse arena pool.
     /// Defaults to `max(effective_dense_permits() * 4, 16)`.
     pub sparse_permits: Option<usize>,
-    /// Optional explicit capacity of the bounded dense spill arena pool.
+    /// Optional explicit capacity of the bounded dense spill arena pool (`0` disables dense spill).
     /// Defaults to `permits` (`search_permits`).
     pub dense_permits: Option<usize>,
+    /// Optional sparse table slot ceiling applied to sparse arenas (`Searcher::set_sparse_max_cap`).
+    pub sparse_max_cap: Option<usize>,
+    /// Optional per-arena byte ceiling for paged dense arenas (`Searcher::set_max_dense_bytes`).
+    pub dense_arena_max_bytes: Option<u64>,
+    /// When `true`, open trusted immutable snapshots with [`VerifyMode::HeaderOnly`] (`<1 ms`).
+    pub trusted_open: bool,
+    /// Memory residency mode for the default dataset (`ram` vs `hybrid`).
+    pub storage_mode: StorageMode,
+    /// Snapshot hot-reload strategy (`double_buffer` vs `evict_then_warm`).
+    pub reload_strategy: ReloadStrategy,
     pub batch_workers: usize,
     pub batch_permits: usize,
     pub max_cross_jobs: usize,
@@ -232,6 +310,11 @@ impl Config {
             permits,
             sparse_permits: None,
             dense_permits: None,
+            sparse_max_cap: None,
+            dense_arena_max_bytes: None,
+            trusted_open: false,
+            storage_mode: StorageMode::Ram,
+            reload_strategy: ReloadStrategy::DoubleBuffer,
             batch_workers: permits.saturating_sub(2).max(1),
             batch_permits: permits.saturating_sub(2).max(1),
             max_cross_jobs: 4,
@@ -267,10 +350,13 @@ impl Config {
         cfg
     }
 
-    /// Effective dense spill arena pool capacity (`dense_permits.unwrap_or(permits).max(1)`).
+    /// Effective dense spill arena pool capacity (`dense_permits.unwrap_or(permits.max(1))`; `0` disables dense).
     #[must_use]
     pub fn effective_dense_permits(&self) -> usize {
-        self.dense_permits.unwrap_or(self.permits).max(1)
+        match self.dense_permits {
+            Some(dp) => dp,
+            None => self.permits.max(1),
+        }
     }
 
     /// Effective high-concurrency sparse arena pool capacity (`max(dense_permits * 4, 16)` when unset).
@@ -289,11 +375,16 @@ impl Config {
         batch_workers.min(permits.saturating_sub(1)).max(1)
     }
 
-    /// Ensure batch workloads never starve interactive clients when `dense_permits > 1`.
+    /// Ensure batch workloads never starve interactive clients.
+    ///
+    /// When `dense_permits > 0`, reserves at least one dense arena for interactive queries;
+    /// when `dense_permits = 0` (sparse-only hosts), reserves against `effective_sparse_permits()`
+    /// so configured `batch_permits` / `batch_workers` are not unnecessarily clamped to `1`.
     pub fn reserve_for_interactive(&mut self) {
         let dense = self.effective_dense_permits();
-        self.batch_permits = Self::reserve_interactive(self.batch_permits, dense);
-        self.batch_workers = Self::reserve_interactive(self.batch_workers, dense).min(self.batch_permits);
+        let pool_cap = if dense > 0 { dense } else { self.effective_sparse_permits() };
+        self.batch_permits = Self::reserve_interactive(self.batch_permits, pool_cap);
+        self.batch_workers = Self::reserve_interactive(self.batch_workers, pool_cap).min(self.batch_permits);
         self.max_cross_jobs = self.max_cross_jobs.max(1);
     }
 
@@ -338,6 +429,8 @@ impl Config {
                 max_hot_bytes: self.max_hot_bytes,
                 manifest_url: self.manifest_url.clone(),
                 sync_interval: self.sync_interval,
+                trusted_open: self.trusted_open,
+                storage_mode: self.storage_mode,
             }]
         } else {
             self.graphs.values().cloned().collect()
@@ -424,11 +517,21 @@ impl Drop for AccelScratchLease {
     }
 }
 
-/// Validate that every configured `accelerate_profiles` entry exists in `snap.schema`.
-pub(crate) fn validate_accelerate_profiles(dataset: &str, snap: &Snapshot, profile_names: &[String]) -> io::Result<()> {
+/// Open a snapshot file honoring the dataset's `trusted_open` setting.
+pub(crate) fn open_snapshot_for_graph(path: &Path, trusted_open: bool) -> io::Result<Snapshot> {
+    let verify = if trusted_open { VerifyMode::HeaderOnly } else { VerifyMode::Structural };
+    open_snapshot_with_options(path, OpenOptions { verify })
+}
+
+/// Validate that every configured `accelerate_profiles` entry exists in `schema`.
+pub(crate) fn validate_accelerate_profiles_schema(
+    dataset: &str,
+    schema: &Schema,
+    profile_names: &[String],
+) -> io::Result<()> {
     for name in profile_names {
-        if snap.schema.profile_by_name(name).is_none() {
-            let available: Vec<&str> = snap.schema.profiles.iter().map(|p| p.name.as_str()).collect();
+        if schema.profile_by_name(name).is_none() {
+            let available: Vec<&str> = schema.profiles.iter().map(|p| p.name.as_str()).collect();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -439,6 +542,11 @@ pub(crate) fn validate_accelerate_profiles(dataset: &str, snap: &Snapshot, profi
         }
     }
     Ok(())
+}
+
+/// Validate that every configured `accelerate_profiles` entry exists in `snap.schema`.
+pub(crate) fn validate_accelerate_profiles(dataset: &str, snap: &Snapshot, profile_names: &[String]) -> io::Result<()> {
+    validate_accelerate_profiles_schema(dataset, &snap.schema, profile_names)
 }
 
 /// Build configured [`ProfileAccelerator`]s for `snap` after validating profile names.
@@ -758,13 +866,15 @@ impl GraphSlot {
         (Arc::clone(&guard.0), Arc::clone(&delta.0), guard.1)
     }
 
-    /// Atomically replace the active snapshot, clearing any active [`DeltaOverlay`] and
-    /// `/components` cache under strict lock order `delta_write_lock` -> `loaded` -> `delta` -> `components_cache`.
-    pub fn swap_loaded(&self, next: Arc<Loaded>) {
+    /// Atomically replace the active snapshot, returning the evicted [`Loaded`] handle, and
+    /// clearing any active [`DeltaOverlay`] and `/components` cache under strict lock order
+    /// `delta_write_lock` -> `loaded` -> `delta` -> `components_cache`.
+    pub fn swap_loaded(&self, next: Arc<Loaded>) -> Arc<Loaded> {
         let _write_guard = self.delta_write_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut guard = self.loaded.write().unwrap_or_else(PoisonError::into_inner);
         let next_gen = guard.1.wrapping_add(1);
-        *guard = (next, next_gen);
+        let evicted = std::mem::replace(&mut guard.0, next);
+        guard.1 = next_gen;
         let mut delta_guard = self.delta.write().unwrap_or_else(PoisonError::into_inner);
         if !delta_guard.0.is_empty() {
             let current_rev = delta_guard.1.saturating_add(delta_guard.0.revision());
@@ -787,6 +897,7 @@ impl GraphSlot {
         let mut sync_st = self.sync_status.write().unwrap_or_else(PoisonError::into_inner);
         sync_st.current_sha256 = None;
         sync_st.current_artifact_sha256 = None;
+        evicted
     }
 
     /// Atomically apply a transactional delta mutation against this dataset's current snapshot.
@@ -879,11 +990,10 @@ impl GraphSlot {
     }
 }
 
-pub(crate) fn check_dataset_hot_quota(name: &str, quota: Option<u64>, snap: &Snapshot) -> io::Result<()> {
+pub(crate) fn check_dataset_hot_quota_bytes(name: &str, quota: Option<u64>, hot: u64) -> io::Result<()> {
     let Some(limit) = quota else {
         return Ok(());
     };
-    let hot = snap.hot_bytes() as u64;
     if hot > limit {
         return Err(io::Error::new(
             io::ErrorKind::OutOfMemory,
@@ -895,6 +1005,23 @@ pub(crate) fn check_dataset_hot_quota(name: &str, quota: Option<u64>, snap: &Sna
         ));
     }
     Ok(())
+}
+
+pub(crate) fn check_dataset_hot_quota(name: &str, quota: Option<u64>, snap: &Snapshot) -> io::Result<()> {
+    check_dataset_hot_quota_bytes(name, quota, snap.hot_bytes() as u64)
+}
+
+/// RAII memory reservation guard for in-flight `/components` computations across all datasets.
+#[derive(Debug)]
+pub(crate) struct ComponentsMemGuard {
+    reserved: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for ComponentsMemGuard {
+    fn drop(&mut self) {
+        self.reserved.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 /// Shared service state mounted on the Axum router.
@@ -911,23 +1038,62 @@ pub struct State {
     pub default_graph: String,
     graphs: BTreeMap<String, Arc<GraphSlot>>,
     pub(crate) reload_mem_lock: tokio::sync::Mutex<()>,
+    components_reserved_bytes: Arc<AtomicUsize>,
     pub(crate) sync_http_client: reqwest::Client,
     shutting_down: AtomicBool,
 }
 
 impl State {
-    /// Load all configured snapshots from disk, validate per-dataset quotas and the aggregate
-    /// memory plan, warm hot CSR sections, build configured profile accelerators, and initialize
-    /// shared arenas & jobs.
+    /// Load all configured snapshots from disk, pre-validate header metadata and the aggregate
+    /// memory plan in O(1) before mapping/faulting pages, open snapshots (honoring `trusted_open`),
+    /// build configured profile accelerators, warm hot sections (`warm()` or `warm_hybrid()`),
+    /// and initialize shared arenas & jobs.
     pub fn load(mut config: Config) -> io::Result<Arc<Self>> {
         config.reserve_for_interactive();
         let graph_cfgs = config.effective_graphs();
         if graph_cfgs.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no graph snapshots configured"));
         }
+        let memory_limit = config.memory_limit.or_else(memory::detect_limit);
+        config.scale_default_results_budget(memory_limit);
+
+        // O(1) pre-open inspection so oversized snapshots fail `MemoryPlan::check` immediately
+        // without memory-mapping or faulting pages.
+        let mut pre_hot_bytes = 0u64;
+        let mut pre_max_nodes = 0usize;
+        let mut has_hybrid = false;
+        for gc in &graph_cfgs {
+            let info = inspect_snapshot(&gc.snapshot, false).map_err(|e| {
+                io::Error::new(e.kind(), format!("dataset '{}' ({}): {e}", gc.name, gc.snapshot.display()))
+            })?;
+            let full_hot = MemoryPlan::hot_bytes_from_info(&info);
+            check_dataset_hot_quota_bytes(&gc.name, gc.max_hot_bytes, full_hot)?;
+            validate_accelerate_profiles_schema(&gc.name, &info.schema, &gc.accelerate_profiles)?;
+            let planned_hot = match gc.storage_mode {
+                StorageMode::Ram => full_hot,
+                StorageMode::Hybrid => {
+                    has_hybrid = true;
+                    MemoryPlan::hybrid_index_bytes_from_info(&info)
+                }
+            };
+            pre_hot_bytes = pre_hot_bytes.saturating_add(planned_hot);
+            pre_max_nodes = pre_max_nodes.max(info.provenance.node_count as usize);
+        }
+        let pre_plan = MemoryPlan::estimate_configured(
+            pre_hot_bytes,
+            pre_max_nodes,
+            config.effective_sparse_permits(),
+            config.effective_dense_permits(),
+            config.sparse_max_cap,
+            config.dense_arena_max_bytes,
+            config.max_results_bytes,
+            has_hybrid,
+        );
+        pre_plan.check(memory_limit)?;
+
         let mut opened: Vec<(GraphConfig, Snapshot)> = Vec::with_capacity(graph_cfgs.len());
         for gc in graph_cfgs {
-            let snap = open_snapshot(&gc.snapshot).map_err(|e| {
+            let snap = open_snapshot_for_graph(&gc.snapshot, gc.trusted_open).map_err(|e| {
                 io::Error::new(e.kind(), format!("dataset '{}' ({}): {e}", gc.name, gc.snapshot.display()))
             })?;
             check_dataset_hot_quota(&gc.name, gc.max_hot_bytes, &snap)?;
@@ -935,23 +1101,16 @@ impl State {
             opened.push((gc, snap));
         }
 
-        let memory_limit = config.memory_limit.or_else(memory::detect_limit);
-        config.scale_default_results_budget(memory_limit);
-        let snap_refs: Vec<&Snapshot> = opened.iter().map(|(_, s)| s).collect();
-        let plan = MemoryPlan::estimate_multi(
-            &snap_refs,
-            config.effective_sparse_permits(),
-            config.effective_dense_permits(),
-            config.max_results_bytes,
-        );
-        plan.check(memory_limit)?;
         for (gc, _) in &opened {
             sync::sweep_stale_temps(&gc.snapshot_dir);
         }
         let state = Self::from_snapshots(config, opened, memory_limit)?;
         // Warm snapshots only after full MemoryPlan (including accelerators) succeeds.
         for slot in state.graphs().values() {
-            slot.loaded().snapshot.warm();
+            match slot.config.storage_mode {
+                StorageMode::Ram => slot.loaded().snapshot.warm(),
+                StorageMode::Hybrid => slot.loaded().snapshot.warm_hybrid(),
+            }
         }
         Ok(state)
     }
@@ -967,11 +1126,14 @@ impl State {
             max_hot_bytes: config.max_hot_bytes,
             manifest_url: config.manifest_url.clone(),
             sync_interval: config.sync_interval,
+            trusted_open: config.trusted_open,
+            storage_mode: config.storage_mode,
         };
         Self::from_snapshots(config, vec![(gc, snapshot)], memory_limit)
     }
 
     /// Build service state around multiple already-loaded in-memory snapshots.
+    #[allow(clippy::too_many_lines)]
     pub fn from_snapshots(
         mut config: Config,
         snapshots: Vec<(GraphConfig, Snapshot)>,
@@ -995,6 +1157,7 @@ impl State {
         let mut max_nodes = 0usize;
         let mut total_hot_snap_bytes = 0u64;
         let mut total_accel_bytes = 0u64;
+        let mut has_hybrid = false;
         let mut remaining_accel_budget = config.accelerate_max_bytes;
         let mut prepared: Vec<(GraphConfig, Loaded)> = Vec::with_capacity(snapshots.len());
         for (gc, snap) in snapshots {
@@ -1005,18 +1168,28 @@ impl State {
                 *rem = rem.saturating_sub(accelerator_bytes as u64);
             }
             max_nodes = max_nodes.max(snap.graph.node_count());
-            total_hot_snap_bytes = total_hot_snap_bytes.saturating_add(snap.hot_bytes() as u64);
+            let slot_hot = match gc.storage_mode {
+                StorageMode::Ram => snap.hot_bytes() as u64,
+                StorageMode::Hybrid => {
+                    has_hybrid = true;
+                    MemoryPlan::hybrid_index_bytes_for_snapshot(&snap)
+                }
+            };
+            total_hot_snap_bytes = total_hot_snap_bytes.saturating_add(slot_hot);
             total_accel_bytes = total_accel_bytes.saturating_add(accelerator_bytes as u64);
             let path = gc.snapshot.clone();
             prepared.push((gc, Loaded { snapshot: Arc::new(snap), path, accelerators, accelerator_bytes }));
         }
 
-        let plan = MemoryPlan::estimate_bytes(
+        let plan = MemoryPlan::estimate_configured(
             total_hot_snap_bytes,
             max_nodes,
             config.effective_sparse_permits(),
             config.effective_dense_permits(),
+            config.sparse_max_cap,
+            config.dense_arena_max_bytes,
             config.max_results_bytes,
+            has_hybrid,
         )
         .with_accelerator_bytes(total_accel_bytes);
         plan.check(memory_limit)?;
@@ -1035,6 +1208,12 @@ impl State {
 
         let sparse_permits = config.effective_sparse_permits();
         let arenas = Arenas::new_split(sparse_permits, config.effective_dense_permits(), max_nodes);
+        if let Some(cap) = config.sparse_max_cap {
+            arenas.set_sparse_max_cap(cap);
+        }
+        if let Some(max_bytes) = config.dense_arena_max_bytes {
+            arenas.set_max_dense_bytes(usize::try_from(max_bytes).unwrap_or(usize::MAX));
+        }
         let accel_pool_cap = sparse_permits.max(16);
         let default_cap = config.default_client_searches();
         let mut client_specs: Vec<(String, usize, bool)> = config
@@ -1066,6 +1245,7 @@ impl State {
             default_graph,
             graphs,
             reload_mem_lock: tokio::sync::Mutex::new(()),
+            components_reserved_bytes: Arc::new(AtomicUsize::new(0)),
             sync_http_client,
             shutting_down: AtomicBool::new(false),
         }))
@@ -1122,6 +1302,26 @@ impl State {
         })
     }
 
+    /// Aggregate mode-aware resident hot bytes + accelerator bytes across all datasets
+    /// (`hybrid` datasets contribute only their tiny index/metadata footprint).
+    #[must_use]
+    pub fn planned_hot_bytes(&self) -> u64 {
+        self.graphs.values().fold(0u64, |acc, slot| {
+            let loaded = slot.loaded();
+            let snap_hot = match slot.config.storage_mode {
+                StorageMode::Ram => loaded.snapshot.hot_bytes() as u64,
+                StorageMode::Hybrid => MemoryPlan::hybrid_index_bytes_for_snapshot(&loaded.snapshot),
+            };
+            acc.saturating_add(snap_hot).saturating_add(loaded.accelerator_bytes as u64)
+        })
+    }
+
+    /// Returns `true` if any configured dataset uses [`StorageMode::Hybrid`].
+    #[must_use]
+    pub fn has_hybrid_graph(&self) -> bool {
+        self.graphs.values().any(|s| s.config.storage_mode == StorageMode::Hybrid)
+    }
+
     /// Aggregate resident profile accelerator bytes across all currently resident datasets.
     #[must_use]
     pub fn total_accelerator_bytes(&self) -> u64 {
@@ -1132,6 +1332,93 @@ impl State {
     #[must_use]
     pub fn max_node_count(&self) -> usize {
         self.graphs.values().map(|slot| slot.loaded().snapshot.graph.node_count()).max().unwrap_or(0)
+    }
+
+    /// Peak node count across all datasets *except* `dataset`.
+    #[must_use]
+    pub fn max_node_count_excluding(&self, dataset: &str) -> usize {
+        self.graphs
+            .iter()
+            .filter(|(k, _)| k.as_str() != dataset)
+            .map(|(_, slot)| slot.loaded().snapshot.graph.node_count())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Compute the current aggregate [`MemoryPlan`] across all active datasets and arenas.
+    #[must_use]
+    pub fn current_memory_plan(&self) -> MemoryPlan {
+        let mut snap_hot = 0u64;
+        let mut accel = 0u64;
+        let mut max_nodes = 0usize;
+        let mut has_hybrid = false;
+        for slot in self.graphs.values() {
+            let loaded = slot.loaded();
+            let h = match slot.config.storage_mode {
+                StorageMode::Ram => loaded.snapshot.hot_bytes() as u64,
+                StorageMode::Hybrid => {
+                    has_hybrid = true;
+                    MemoryPlan::hybrid_index_bytes_for_snapshot(&loaded.snapshot)
+                }
+            };
+            snap_hot = snap_hot.saturating_add(h);
+            accel = accel.saturating_add(loaded.accelerator_bytes as u64);
+            max_nodes = max_nodes.max(loaded.snapshot.graph.node_count());
+        }
+        MemoryPlan::estimate_configured(
+            snap_hot,
+            max_nodes,
+            self.config.effective_sparse_permits(),
+            self.config.effective_dense_permits(),
+            self.config.sparse_max_cap,
+            self.config.dense_arena_max_bytes,
+            self.config.max_results_bytes,
+            has_hybrid,
+        )
+        .with_accelerator_bytes(accel)
+    }
+
+    /// Atomically reserve `comp_bytes` globally for an in-flight `/components` computation,
+    /// ensuring `planned_bytes + reserved + comp_bytes <= effective_limit`.
+    pub(crate) fn try_reserve_components_mem(&self, comp_bytes: usize) -> Result<ComponentsMemGuard, String> {
+        let Some(limit) = self.memory_limit else {
+            self.components_reserved_bytes.fetch_add(comp_bytes, Ordering::AcqRel);
+            return Ok(ComponentsMemGuard { reserved: Arc::clone(&self.components_reserved_bytes), bytes: comp_bytes });
+        };
+        let plan = self.current_memory_plan();
+        let planned_bytes = plan.total_bytes();
+        let effective_limit = plan.effective_limit(limit);
+        loop {
+            let cur = self.components_reserved_bytes.load(Ordering::Acquire);
+            let next =
+                cur.checked_add(comp_bytes).ok_or_else(|| "components memory reservation overflow".to_string())?;
+            let projected = planned_bytes.saturating_add(next as u64);
+            if projected > effective_limit {
+                return Err(format!(
+                    "components allocation ({} MiB) plus planned ({} MiB) and in-flight components ({} MiB) exceeds memory limit ({} MiB)",
+                    comp_bytes >> 20,
+                    planned_bytes >> 20,
+                    cur >> 20,
+                    effective_limit >> 20,
+                ));
+            }
+            if self
+                .components_reserved_bytes
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(ComponentsMemGuard {
+                    reserved: Arc::clone(&self.components_reserved_bytes),
+                    bytes: comp_bytes,
+                });
+            }
+        }
+    }
+
+    /// Bytes currently reserved by in-flight `/components` computations across all datasets.
+    #[must_use]
+    pub fn components_reserved_bytes(&self) -> usize {
+        self.components_reserved_bytes.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -1162,8 +1449,8 @@ impl State {
         self.default_slot().loaded_with_gen()
     }
 
-    pub fn swap_loaded(&self, next: Arc<Loaded>) {
-        self.default_slot().swap_loaded(next);
+    pub fn swap_loaded(&self, next: Arc<Loaded>) -> Arc<Loaded> {
+        self.default_slot().swap_loaded(next)
     }
 
     /// Atomically apply a transactional delta mutation against the default dataset's snapshot.
@@ -1313,6 +1600,75 @@ mod tests {
         let fresh_entry = Arc::new(ComponentsCacheEntry { component_count: 222, isolated: 1, top_roots: Vec::new() });
         state.put_cached_components((gen2, 1), fresh_entry);
         assert_eq!(state.get_cached_components((gen2, 1)).unwrap().component_count, 222);
+    }
+
+    #[test]
+    fn multi_dataset_components_reservation_prevents_concurrent_spike_and_blocks_oversized_reload() {
+        let snap_a = generate_synthetic(&SynthConfig {
+            node_count: 20_000,
+            avg_degree: 3.0,
+            hub_count: 0,
+            seed: 41,
+            include_attrs: false,
+            dataset: "ds_a".into(),
+            schema: None,
+        });
+        let snap_b = generate_synthetic(&SynthConfig {
+            node_count: 20_000,
+            avg_degree: 3.0,
+            hub_count: 0,
+            seed: 42,
+            include_attrs: false,
+            dataset: "ds_b".into(),
+            schema: None,
+        });
+        let comp_each = 20_000usize * 4;
+        let mut cfg = Config::new("127.0.0.1:0".parse().unwrap(), PathBuf::from("a.rgraph"), Vec::new());
+        cfg.allow_anonymous = true;
+        cfg.sparse_permits = Some(4);
+        cfg.dense_permits = Some(0);
+        cfg.set_max_results_bytes(16 << 20);
+        let base_total = MemoryPlan::estimate_configured(
+            (snap_a.hot_bytes() + snap_b.hot_bytes()) as u64,
+            20_000,
+            4,
+            0,
+            None,
+            None,
+            16 << 20,
+            false,
+        )
+        .total_bytes();
+        // Tight limit: fits 1x (4 * N), rejects 2x (4 * N + 4 * M)!
+        let tight_limit = base_total + (comp_each as u64) + (comp_each as u64 / 2);
+        let state = State::from_snapshots(
+            cfg,
+            vec![
+                (GraphConfig::new("ds_a", PathBuf::from("a.rgraph")), snap_a),
+                (GraphConfig::new("ds_b", PathBuf::from("b.rgraph")), snap_b),
+            ],
+            Some(tight_limit),
+        )
+        .expect("bounded multi-dataset state");
+
+        let g1 = state.try_reserve_components_mem(comp_each).expect("first dataset /components fits");
+        assert_eq!(state.components_reserved_bytes(), comp_each);
+        // Second concurrent dataset /components must be rejected with out-of-memory error!
+        let err = state.try_reserve_components_mem(comp_each).expect_err("second concurrent /components must reject");
+        assert!(err.contains("exceeds memory limit"), "{err}");
+        // Reload plan check must also respect active `components_reserved_bytes`.
+        let reload_plan = state.current_memory_plan();
+        assert!(
+            reload_plan
+                .check_with_reserved(Some(tight_limit), (state.components_reserved_bytes() + comp_each) as u64)
+                .is_err()
+        );
+        drop(g1);
+        assert_eq!(state.components_reserved_bytes(), 0);
+        // Once released, another reservation succeeds cleanly.
+        let g2 = state.try_reserve_components_mem(comp_each).expect("after drop fits again");
+        drop(g2);
+        assert_eq!(state.components_reserved_bytes(), 0);
     }
 
     #[tokio::test]

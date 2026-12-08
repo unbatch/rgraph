@@ -4,10 +4,12 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read as _, Write as _};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write as _};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
+
+use flate2::bufread::MultiGzDecoder;
 
 #[cfg(feature = "parquet")]
 mod parquet_import;
@@ -16,18 +18,18 @@ use rgraph_core::engine::{
     EngineError, NamedHotBoundSpec, NamedHotPredicateSpec, QueryEngine, QuerySpec, parse_edge_types_mask,
 };
 use rgraph_core::external_build::{
-    ExternalBuildConfig, external_import_csv, external_import_csv_with_edges_reader, external_import_jsonl,
-    external_import_jsonl_with_edges_reader,
+    ExternalBuildConfig, external_import_csv_with_readers, external_import_edges_only_csv_reader,
+    external_import_edges_only_jsonl_reader, external_import_jsonl_with_readers,
 };
 use rgraph_core::graph::{CancelToken, NodeId};
 use rgraph_core::hot_cols::HotColScope;
 use rgraph_core::ingest::{
-    CsvImportConfig, SynthConfig, generate_synthetic, import_csv, import_csv_with_edges_reader,
-    import_edges_for_refresh, import_edges_only_csv, import_edges_only_csv_reader, import_edges_only_jsonl,
-    import_edges_only_jsonl_reader, import_jsonl, import_jsonl_with_edges_reader,
+    CsvImportConfig, IdMode, SynthConfig, generate_synthetic, import_csv_with_readers, import_edges_for_refresh,
+    import_edges_only_csv_reader, import_edges_only_jsonl_reader, import_jsonl_with_readers,
 };
 use rgraph_core::pack::{
-    ChecksumAlgo, PackOptions, inspect_snapshot, open_snapshot, refresh_snapshot_edges, write_snapshot_with_options,
+    ChecksumAlgo, OpenOptions, PackOptions, VerifyMode, compress_snapshot_file, decompress_snapshot_file,
+    inspect_snapshot, open_snapshot_with_options, refresh_snapshot_edges, write_snapshot_with_options,
 };
 use rgraph_core::report::{
     components_to_json, json_str, neighbourhood_to_dot, neighbourhood_to_json, neighbourhood_to_mermaid, node_to_json,
@@ -36,6 +38,7 @@ use rgraph_core::report::{
 };
 use rgraph_core::schema::{Direction, Schema};
 use rgraph_core::search::{Path, Potential, Searcher, Terminals};
+use rgraph_core::snapshot::Snapshot;
 use rgraph_core::temporal::TemporalBounds;
 
 enum CliError {
@@ -162,6 +165,8 @@ fn dispatch_subcommand(cmd: &str, args: &[String]) -> CliResult {
     match cmd {
         "generate" => cmd_generate(args),
         "import" => cmd_import(args),
+        "compress" => cmd_compress(args),
+        "decompress" => cmd_decompress(args),
         "refresh" => cmd_refresh(args),
         "inspect" => cmd_inspect(args),
         "node" => cmd_node(args),
@@ -192,7 +197,9 @@ USAGE:
 
 COMMANDS:
   generate    Generate a deterministic synthetic graph snapshot
-  import      Import a graph from CSV/TSV/JSONL/Parquet (optional: --features parquet; --external disk-spilling)
+  import      Import a graph from CSV/TSV/JSONL/Parquet (optional: --features parquet; .gz shards, --external, --compress-csr)
+  compress    Compress an RGRAPH01 snapshot's CSR adjacency using StreamVByte-4 delta encoding
+  decompress  Decompress a compressed-CSR RGRAPH01 snapshot back to flat CSR
   refresh     Incrementally replace selected edge types in an existing snapshot
   inspect     Inspect snapshot header, embedded schema, and sections
   node        Inspect a single node by Label:key, key, or #id (with optional attrs)
@@ -215,6 +222,32 @@ Run `rgraph <COMMAND> --help` for command-specific flags.
         rgraph_core::VERSION,
         rgraph_core::GIT_SHA
     )
+}
+
+fn default_verify_mode() -> VerifyMode {
+    match std::env::var("RGRAPH_TRUSTED_OPEN") {
+        Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") => VerifyMode::HeaderOnly,
+        _ => VerifyMode::Structural,
+    }
+}
+
+fn try_parse_verify_flag(arg: &str, verify_mode: &mut VerifyMode) -> bool {
+    match arg {
+        "--trusted-open" => {
+            *verify_mode = VerifyMode::HeaderOnly;
+            true
+        }
+        "--verify" => {
+            *verify_mode = VerifyMode::Full;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn open_cli_snapshot(path: &FsPath, verify: VerifyMode) -> CliResult<Snapshot> {
+    open_snapshot_with_options(path, OpenOptions { verify })
+        .map_err(|e| CliError::runtime(format!("{}: {e}", path.display())))
 }
 
 fn has_help(args: &[String]) -> bool {
@@ -575,11 +608,214 @@ fn finalize_temporal(temporal: &mut TemporalBounds, spec: &mut QuerySpec) -> Cli
 }
 
 fn detect_import_format(path: &FsPath) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let effective_ext = if matches!(ext.as_deref(), Some("gz" | "gzip")) {
+        path.file_stem().and_then(|s| FsPath::new(s).extension()).and_then(|e| e.to_str()).map(str::to_ascii_lowercase)
+    } else {
+        ext
+    };
+    match effective_ext.as_deref() {
         Some("jsonl" | "ndjson") => "jsonl",
         Some("tsv") => "tsv",
         Some("parquet" | "pq") => "parquet",
         _ => "csv",
+    }
+}
+
+fn resolve_shard_paths(specs: &[PathBuf], flag: &str) -> CliResult<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for spec in specs {
+        if spec.is_dir() {
+            let mut dir_files = Vec::new();
+            let rd = std::fs::read_dir(spec)
+                .map_err(|e| CliError::runtime(format!("failed to read directory '{}': {e}", spec.display())))?;
+            for entry_res in rd {
+                let entry = entry_res
+                    .map_err(|e| CliError::runtime(format!("failed to read entry in '{}': {e}", spec.display())))?;
+                let p = entry.path();
+                if p.is_file() {
+                    dir_files.push(p);
+                }
+            }
+            dir_files.sort();
+            if dir_files.is_empty() {
+                return Err(CliError::usage(format!("{flag} directory '{}' contains no files", spec.display())));
+            }
+            out.extend(dir_files);
+        } else {
+            out.push(spec.clone());
+        }
+    }
+    Ok(out)
+}
+
+enum ActiveShard {
+    Plain(BufReader<File>),
+    Gzip(Box<BufReader<MultiGzDecoder<BufReader<File>>>>),
+}
+
+impl ActiveShard {
+    fn open(path: &FsPath) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let mut br = BufReader::with_capacity(256 * 1024, file);
+        let is_gz = {
+            let peek = br.fill_buf()?;
+            peek.len() >= 2 && peek[0] == 0x1f && peek[1] == 0x8b
+        };
+        let mut shard = if is_gz {
+            Self::Gzip(Box::new(BufReader::with_capacity(256 * 1024, MultiGzDecoder::new(br))))
+        } else {
+            Self::Plain(br)
+        };
+        // Strip leading UTF-8 BOM on every shard (so shards 1..k with BOMs never corrupt dense-u32/CSV parsing).
+        let has_bom = {
+            let peek = shard.fill_buf()?;
+            peek.len() >= 3 && peek[0] == 0xEF && peek[1] == 0xBB && peek[2] == 0xBF
+        };
+        if has_bom {
+            shard.consume(3);
+        }
+        Ok(shard)
+    }
+
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        match self {
+            Self::Plain(r) => r.fill_buf(),
+            Self::Gzip(r) => r.fill_buf(),
+        }
+    }
+
+    fn buffer(&self) -> &[u8] {
+        match self {
+            Self::Plain(r) => r.buffer(),
+            Self::Gzip(r) => r.buffer(),
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        match self {
+            Self::Plain(r) => r.consume(amt),
+            Self::Gzip(r) => r.consume(amt),
+        }
+    }
+
+    fn skip_one_line(&mut self) -> io::Result<()> {
+        let mut scratch = Vec::new();
+        match self {
+            Self::Plain(r) => {
+                let _ = r.read_until(b'\n', &mut scratch)?;
+            }
+            Self::Gzip(r) => {
+                let _ = r.read_until(b'\n', &mut scratch)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Streaming [`BufRead`] chaining 1..N plain or multi-member gzip (`.gz`) shard files.
+///
+/// Auto-detects gzip magic bytes (`0x1f 0x8b`) per shard via [`MultiGzDecoder`], optionally skips
+/// header lines on shards after the first non-empty shard, strips per-shard UTF-8 BOMs, and
+/// guarantees newline termination between shards.
+struct ChainedShardReader {
+    paths: Vec<PathBuf>,
+    next_idx: usize,
+    skip_subsequent_headers: bool,
+    has_yielded_shard: bool,
+    active: Option<ActiveShard>,
+    pending_newline: bool,
+    last_byte: Option<u8>,
+}
+
+impl ChainedShardReader {
+    fn open(paths: Vec<PathBuf>, skip_subsequent_headers: bool) -> io::Result<Self> {
+        let mut reader = Self {
+            paths,
+            next_idx: 0,
+            skip_subsequent_headers,
+            has_yielded_shard: false,
+            active: None,
+            pending_newline: false,
+            last_byte: None,
+        };
+        reader.open_next_shard()?;
+        Ok(reader)
+    }
+
+    fn open_next_shard(&mut self) -> io::Result<bool> {
+        while self.next_idx < self.paths.len() {
+            let idx = self.next_idx;
+            self.next_idx += 1;
+            let mut shard = ActiveShard::open(&self.paths[idx])?;
+            if self.has_yielded_shard && self.skip_subsequent_headers {
+                shard.skip_one_line()?;
+            }
+            if !shard.fill_buf()?.is_empty() {
+                self.has_yielded_shard = true;
+                self.active = Some(shard);
+                return Ok(true);
+            }
+        }
+        self.active = None;
+        Ok(false)
+    }
+}
+
+impl Read for ChainedShardReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let buf = self.fill_buf()?;
+        let n = buf.len().min(out.len());
+        out[..n].copy_from_slice(&buf[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for ChainedShardReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pending_newline {
+            return Ok(b"\n");
+        }
+        loop {
+            if let Some(ref mut shard) = self.active {
+                if !shard.fill_buf()?.is_empty() {
+                    return self.active.as_mut().unwrap().fill_buf();
+                }
+                // Current shard hit EOF; close it and inject a synthetic newline if needed before next shard.
+                self.active = None;
+                let need_nl = self.last_byte.is_some_and(|b| b != b'\n');
+                if self.open_next_shard()? {
+                    if need_nl {
+                        self.pending_newline = true;
+                        return Ok(b"\n");
+                    }
+                    continue;
+                }
+                return Ok(&[]);
+            }
+            if !self.open_next_shard()? {
+                return Ok(&[]);
+            }
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        if amt == 0 {
+            return;
+        }
+        if self.pending_newline {
+            self.pending_newline = false;
+            self.last_byte = Some(b'\n');
+            return;
+        }
+        if let Some(ref mut shard) = self.active {
+            let buf = shard.buffer();
+            if amt <= buf.len() {
+                self.last_byte = Some(buf[amt - 1]);
+            }
+            shard.consume(amt);
+        }
     }
 }
 
@@ -738,15 +974,34 @@ fn parse_string_cols_arg(csv: &str, out: &mut Vec<String>) -> CliResult {
     Ok(())
 }
 
+fn parse_id_mode(raw: &str) -> CliResult<IdMode> {
+    match raw.to_ascii_lowercase().as_str() {
+        "key" => Ok(IdMode::Key),
+        "dense-u32" | "dense_u32" | "dense" => Ok(IdMode::DenseU32),
+        other => Err(CliError::usage(format!("unsupported --id-mode '{other}' (expected key or dense-u32)"))),
+    }
+}
+
+fn parse_delimiter_arg(raw: &str) -> CliResult<u8> {
+    if raw == "\\t" || raw.eq_ignore_ascii_case("tab") {
+        return Ok(b'\t');
+    }
+    let b = raw.as_bytes();
+    if b.len() != 1 {
+        return Err(CliError::usage("--delimiter must be a single ASCII character (or '\\t' / 'tab')"));
+    }
+    Ok(b[0])
+}
+
 #[allow(clippy::too_many_lines)]
 fn cmd_import(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph import [--nodes <nodes.csv|jsonl|parquet>] --edges <edges.csv|jsonl|parquet|-> --out <file.rgraph> [--schema <schema.toml>] [--format csv|tsv|jsonl|parquet] [--delimiter CHAR] [--string-cols COL1,COL2] [--skip-dangling] [--dedup-nodes] [--checksum crc32c|fnv1a] [--external] [--spill-dir DIR] [--memory-budget-mb MB] [--partitions N] [--dataset NAME]\n  Note: Parquet input is optional (build with `--features parquet`). --external enables disk-spilling merge-sort CSR and chunked string-dictionary construction.";
+    const USAGE: &str = "USAGE: rgraph import [--nodes <file|dir> ...] --edges <file|dir|-> ... --out <file.rgraph> [--schema <schema.toml>] [--format csv|tsv|jsonl|parquet] [--delimiter CHAR] [--no-header] [--id-mode key|dense-u32] [--string-cols COL1,COL2] [--skip-dangling] [--dedup-nodes] [--checksum crc32c|fnv1a] [--compress-csr] [--external] [--threads N] [--spill-dir DIR] [--memory-budget-mb MB] [--partitions N] [--dataset NAME]\n  Note: --nodes and --edges are repeatable and accept directories (sorted lexicographically) and multi-member .gz files. Parquet input requires `--features parquet`.";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
     }
-    let mut nodes: Option<PathBuf> = None;
-    let mut edges: Option<PathBuf> = None;
+    let mut nodes_specs: Vec<PathBuf> = Vec::new();
+    let mut edges_specs: Vec<PathBuf> = Vec::new();
     let mut out: Option<PathBuf> = None;
     let mut schema: Option<Schema> = None;
     let mut format: Option<String> = None;
@@ -754,17 +1009,24 @@ fn cmd_import(args: &[String]) -> CliResult {
     let mut delimiter_set = false;
     let mut cfg = CsvImportConfig::default();
     let mut use_external = false;
+    let mut compress_csr = false;
     let mut ext_cfg = ExternalBuildConfig::default();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--nodes" => nodes = Some(PathBuf::from(next_val(args, &mut i, "--nodes")?)),
-            "--edges" => edges = Some(PathBuf::from(next_val(args, &mut i, "--edges")?)),
+            "--nodes" => nodes_specs.push(PathBuf::from(next_val(args, &mut i, "--nodes")?)),
+            "--edges" => edges_specs.push(PathBuf::from(next_val(args, &mut i, "--edges")?)),
             "--out" | "-o" => out = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
             "--schema" => schema = Some(load_schema_file(next_val(args, &mut i, "--schema")?)?),
             "--format" | "-f" => format = Some(next_val(args, &mut i, "--format")?.to_ascii_lowercase()),
             "--checksum" => pack_opts.checksum = parse_checksum_algo(next_val(args, &mut i, "--checksum")?)?,
+            "--compress-csr" => compress_csr = true,
+            "--no-header" => cfg.no_header = true,
+            "--id-mode" => cfg.id_mode = parse_id_mode(next_val(args, &mut i, "--id-mode")?)?,
+            "--threads" | "-t" => {
+                ext_cfg.threads = parse_arg(next_val(args, &mut i, "--threads")?, "--threads")?;
+            }
             "--external" => use_external = true,
             "--spill-dir" => {
                 use_external = true;
@@ -791,83 +1053,136 @@ fn cmd_import(args: &[String]) -> CliResult {
             "--skip-dangling" => cfg.skip_dangling = true,
             "--dedup-nodes" => cfg.dedup_nodes = true,
             "--delimiter" => {
-                let d = next_val(args, &mut i, "--delimiter")?;
-                let b = d.as_bytes();
-                if b.len() != 1 {
-                    return Err(CliError::usage("--delimiter must be a single ASCII character"));
-                }
-                cfg.delimiter = b[0];
+                cfg.delimiter = parse_delimiter_arg(next_val(args, &mut i, "--delimiter")?)?;
                 delimiter_set = true;
             }
             other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
         }
         i += 1;
     }
-    let edges_path = edges.ok_or_else(|| CliError::usage("missing required --edges"))?;
+    if edges_specs.is_empty() {
+        return Err(CliError::usage("missing required --edges"));
+    }
     let out_path = out.ok_or_else(|| CliError::usage("missing required --out"))?;
-    let edges_from_stdin = edges_path == FsPath::new("-");
+    let edges_from_stdin = edges_specs.iter().any(|p| p == FsPath::new("-"));
+    if edges_from_stdin && edges_specs.len() > 1 {
+        return Err(CliError::usage("stdin '-' cannot be combined with additional --edges paths"));
+    }
+    if nodes_specs.iter().any(|p| p == FsPath::new("-")) {
+        return Err(CliError::usage("--nodes does not support stdin '-'"));
+    }
+    let nodes_paths = resolve_shard_paths(&nodes_specs, "--nodes")?;
+    let edges_paths = if edges_from_stdin { Vec::new() } else { resolve_shard_paths(&edges_specs, "--edges")? };
+
     let fmt = format.unwrap_or_else(|| {
-        if edges_from_stdin {
-            nodes.as_deref().map_or("csv", detect_import_format).to_string()
+        if let Some(first_edge) = edges_paths.first() {
+            detect_import_format(first_edge).to_string()
         } else {
-            detect_import_format(&edges_path).to_string()
+            nodes_paths.first().map_or("csv", |p| detect_import_format(p)).to_string()
         }
     });
     if fmt == "tsv" && !delimiter_set {
         cfg.delimiter = b'\t';
     }
+    let skip_shard_headers = matches!(fmt.as_str(), "csv" | "tsv") && !cfg.no_header;
 
     let t0 = Instant::now();
     if use_external {
-        let Some(nodes_path) = nodes else {
-            return Err(CliError::usage(
-                "--external disk-spilling import requires --nodes <file> so node count is known for CSR partitioning",
-            ));
-        };
         ext_cfg.pack_options = pack_opts;
+        ext_cfg.compress_csr = compress_csr;
         let stats = if edges_from_stdin {
             let stdin = std::io::stdin();
-            let reader = BufReader::with_capacity(1 << 18, stdin.lock());
-            match fmt.as_str() {
-                "csv" | "tsv" => {
-                    external_import_csv_with_edges_reader(&nodes_path, reader, &out_path, schema, &cfg, &ext_cfg)
+            let edges_reader = BufReader::with_capacity(1 << 18, stdin.lock());
+            match (fmt.as_str(), nodes_paths.is_empty()) {
+                ("csv" | "tsv", false) => {
+                    let nodes_reader = ChainedShardReader::open(nodes_paths, skip_shard_headers)
+                        .map_err(|e| CliError::runtime(e.to_string()))?;
+                    external_import_csv_with_readers(nodes_reader, edges_reader, &out_path, schema, &cfg, &ext_cfg)
                         .map_err(|e| CliError::runtime(e.to_string()))?
                 }
-                "jsonl" | "ndjson" => {
-                    external_import_jsonl_with_edges_reader(&nodes_path, reader, &out_path, schema, &cfg, &ext_cfg)
+                ("csv" | "tsv", true) => {
+                    external_import_edges_only_csv_reader(edges_reader, &out_path, schema, &cfg, &ext_cfg)
                         .map_err(|e| CliError::runtime(e.to_string()))?
                 }
-                "parquet" | "pq" => {
+                ("jsonl" | "ndjson", false) => {
+                    let nodes_reader =
+                        ChainedShardReader::open(nodes_paths, false).map_err(|e| CliError::runtime(e.to_string()))?;
+                    external_import_jsonl_with_readers(nodes_reader, edges_reader, &out_path, schema, &cfg, &ext_cfg)
+                        .map_err(|e| CliError::runtime(e.to_string()))?
+                }
+                ("jsonl" | "ndjson", true) => {
+                    external_import_edges_only_jsonl_reader(edges_reader, &out_path, schema, &cfg, &ext_cfg)
+                        .map_err(|e| CliError::runtime(e.to_string()))?
+                }
+                ("parquet" | "pq", _) => {
                     return Err(CliError::usage(
                         "Parquet import requires a seekable file path for --edges (not stdin '-')",
                     ));
                 }
-                other => {
+                (other, _) => {
                     return Err(CliError::usage(format!(
                         "unsupported --format '{other}' (expected csv, tsv, jsonl, or parquet)"
                     )));
                 }
             }
         } else {
-            match fmt.as_str() {
-                "csv" | "tsv" => external_import_csv(&nodes_path, &edges_path, &out_path, schema, &cfg, &ext_cfg)
-                    .map_err(|e| CliError::runtime(e.to_string()))?,
-                "jsonl" | "ndjson" => {
-                    external_import_jsonl(&nodes_path, &edges_path, &out_path, schema, &cfg, &ext_cfg)
+            match (fmt.as_str(), nodes_paths.is_empty()) {
+                ("csv" | "tsv", false) => {
+                    let nodes_reader = ChainedShardReader::open(nodes_paths, skip_shard_headers)
+                        .map_err(|e| CliError::runtime(e.to_string()))?;
+                    let edges_reader = ChainedShardReader::open(edges_paths, skip_shard_headers)
+                        .map_err(|e| CliError::runtime(e.to_string()))?;
+                    external_import_csv_with_readers(nodes_reader, edges_reader, &out_path, schema, &cfg, &ext_cfg)
+                        .map_err(|e| CliError::runtime(e.to_string()))?
+                }
+                ("csv" | "tsv", true) => {
+                    let edges_reader = ChainedShardReader::open(edges_paths, skip_shard_headers)
+                        .map_err(|e| CliError::runtime(e.to_string()))?;
+                    external_import_edges_only_csv_reader(edges_reader, &out_path, schema, &cfg, &ext_cfg)
+                        .map_err(|e| CliError::runtime(e.to_string()))?
+                }
+                ("jsonl" | "ndjson", false) => {
+                    let nodes_reader =
+                        ChainedShardReader::open(nodes_paths, false).map_err(|e| CliError::runtime(e.to_string()))?;
+                    let edges_reader =
+                        ChainedShardReader::open(edges_paths, false).map_err(|e| CliError::runtime(e.to_string()))?;
+                    external_import_jsonl_with_readers(nodes_reader, edges_reader, &out_path, schema, &cfg, &ext_cfg)
+                        .map_err(|e| CliError::runtime(e.to_string()))?
+                }
+                ("jsonl" | "ndjson", true) => {
+                    let edges_reader =
+                        ChainedShardReader::open(edges_paths, false).map_err(|e| CliError::runtime(e.to_string()))?;
+                    external_import_edges_only_jsonl_reader(edges_reader, &out_path, schema, &cfg, &ext_cfg)
                         .map_err(|e| CliError::runtime(e.to_string()))?
                 }
                 #[cfg(feature = "parquet")]
-                "parquet" | "pq" => {
-                    parquet_import::external_import_parquet(&nodes_path, &edges_path, &out_path, schema, &cfg, &ext_cfg)
-                        .map_err(|e| CliError::runtime(e.to_string()))?
+                ("parquet" | "pq", false) => {
+                    if nodes_paths.len() != 1 || edges_paths.len() != 1 {
+                        return Err(CliError::usage(
+                            "Parquet external import currently expects a single --nodes file and single --edges file",
+                        ));
+                    }
+                    parquet_import::external_import_parquet(
+                        &nodes_paths[0],
+                        &edges_paths[0],
+                        &out_path,
+                        schema,
+                        &cfg,
+                        &ext_cfg,
+                    )
+                    .map_err(|e| CliError::runtime(e.to_string()))?
+                }
+                #[cfg(feature = "parquet")]
+                ("parquet" | "pq", true) => {
+                    return Err(CliError::usage("Parquet --external import currently requires --nodes <file>"));
                 }
                 #[cfg(not(feature = "parquet"))]
-                "parquet" | "pq" => {
+                ("parquet" | "pq", _) => {
                     return Err(CliError::usage(
                         "Parquet import requires building rgraph-cli with `--features parquet`",
                     ));
                 }
-                other => {
+                (other, _) => {
                     return Err(CliError::usage(format!(
                         "unsupported --format '{other}' (expected csv, tsv, jsonl, or parquet)"
                     )));
@@ -875,10 +1190,11 @@ fn cmd_import(args: &[String]) -> CliResult {
             }
         };
         println!(
-            "Imported {} nodes, {} edges ({:.2} MiB, external: {} partitions, {} arc spill runs, {} dict spill runs) -> {} in {:.1} ms",
+            "Imported {} nodes, {} edges ({:.2} MiB, external{}: {} partitions, {} arc spill runs, {} dict spill runs) -> {} in {:.1} ms",
             stats.node_count,
             stats.edge_count,
             stats.file_bytes as f64 / (1024.0 * 1024.0),
+            if compress_csr { "+compressed-csr" } else { "" },
             stats.partitions,
             stats.arc_spill_runs,
             stats.dict_spill_runs,
@@ -890,18 +1206,24 @@ fn cmd_import(args: &[String]) -> CliResult {
 
     let snap = if edges_from_stdin {
         let stdin = std::io::stdin();
-        let reader = BufReader::with_capacity(1 << 18, stdin.lock());
-        match (fmt.as_str(), nodes) {
-            ("csv" | "tsv", Some(nodes_path)) => import_csv_with_edges_reader(&nodes_path, reader, schema, &cfg)
-                .map_err(|e| CliError::runtime(e.to_string()))?,
-            ("csv" | "tsv", None) => {
-                import_edges_only_csv_reader(reader, schema, &cfg).map_err(|e| CliError::runtime(e.to_string()))?
+        let edges_reader = BufReader::with_capacity(1 << 18, stdin.lock());
+        match (fmt.as_str(), nodes_paths.is_empty()) {
+            ("csv" | "tsv", false) => {
+                let nodes_reader = ChainedShardReader::open(nodes_paths, skip_shard_headers)
+                    .map_err(|e| CliError::runtime(e.to_string()))?;
+                import_csv_with_readers(nodes_reader, edges_reader, schema, &cfg)
+                    .map_err(|e| CliError::runtime(e.to_string()))?
             }
-            ("jsonl" | "ndjson", Some(nodes_path)) => import_jsonl_with_edges_reader(&nodes_path, reader, schema, &cfg)
+            ("csv" | "tsv", true) => import_edges_only_csv_reader(edges_reader, schema, &cfg)
                 .map_err(|e| CliError::runtime(e.to_string()))?,
-            ("jsonl" | "ndjson", None) => {
-                import_edges_only_jsonl_reader(reader, schema, &cfg).map_err(|e| CliError::runtime(e.to_string()))?
+            ("jsonl" | "ndjson", false) => {
+                let nodes_reader =
+                    ChainedShardReader::open(nodes_paths, false).map_err(|e| CliError::runtime(e.to_string()))?;
+                import_jsonl_with_readers(nodes_reader, edges_reader, schema, &cfg)
+                    .map_err(|e| CliError::runtime(e.to_string()))?
             }
+            ("jsonl" | "ndjson", true) => import_edges_only_jsonl_reader(edges_reader, schema, &cfg)
+                .map_err(|e| CliError::runtime(e.to_string()))?,
             ("parquet" | "pq", _) => {
                 return Err(CliError::usage(
                     "Parquet import requires a seekable file path for --edges (not stdin '-')",
@@ -914,27 +1236,53 @@ fn cmd_import(args: &[String]) -> CliResult {
             }
         }
     } else {
-        match (fmt.as_str(), nodes) {
-            ("csv" | "tsv", Some(nodes_path)) => {
-                import_csv(&nodes_path, &edges_path, schema, &cfg).map_err(|e| CliError::runtime(e.to_string()))?
+        match (fmt.as_str(), nodes_paths.is_empty()) {
+            ("csv" | "tsv", false) => {
+                let nodes_reader = ChainedShardReader::open(nodes_paths, skip_shard_headers)
+                    .map_err(|e| CliError::runtime(e.to_string()))?;
+                let edges_reader = ChainedShardReader::open(edges_paths, skip_shard_headers)
+                    .map_err(|e| CliError::runtime(e.to_string()))?;
+                import_csv_with_readers(nodes_reader, edges_reader, schema, &cfg)
+                    .map_err(|e| CliError::runtime(e.to_string()))?
             }
-            ("csv" | "tsv", None) => {
-                import_edges_only_csv(&edges_path, schema, &cfg).map_err(|e| CliError::runtime(e.to_string()))?
+            ("csv" | "tsv", true) => {
+                let edges_reader = ChainedShardReader::open(edges_paths, skip_shard_headers)
+                    .map_err(|e| CliError::runtime(e.to_string()))?;
+                import_edges_only_csv_reader(edges_reader, schema, &cfg)
+                    .map_err(|e| CliError::runtime(e.to_string()))?
             }
-            ("jsonl" | "ndjson", Some(nodes_path)) => {
-                import_jsonl(&nodes_path, &edges_path, schema, &cfg).map_err(|e| CliError::runtime(e.to_string()))?
+            ("jsonl" | "ndjson", false) => {
+                let nodes_reader =
+                    ChainedShardReader::open(nodes_paths, false).map_err(|e| CliError::runtime(e.to_string()))?;
+                let edges_reader =
+                    ChainedShardReader::open(edges_paths, false).map_err(|e| CliError::runtime(e.to_string()))?;
+                import_jsonl_with_readers(nodes_reader, edges_reader, schema, &cfg)
+                    .map_err(|e| CliError::runtime(e.to_string()))?
             }
-            ("jsonl" | "ndjson", None) => {
-                import_edges_only_jsonl(&edges_path, schema, &cfg).map_err(|e| CliError::runtime(e.to_string()))?
-            }
-            #[cfg(feature = "parquet")]
-            ("parquet" | "pq", Some(nodes_path)) => {
-                parquet_import::import_parquet(&nodes_path, &edges_path, schema, &cfg)
+            ("jsonl" | "ndjson", true) => {
+                let edges_reader =
+                    ChainedShardReader::open(edges_paths, false).map_err(|e| CliError::runtime(e.to_string()))?;
+                import_edges_only_jsonl_reader(edges_reader, schema, &cfg)
                     .map_err(|e| CliError::runtime(e.to_string()))?
             }
             #[cfg(feature = "parquet")]
-            ("parquet" | "pq", None) => parquet_import::import_edges_only_parquet(&edges_path, schema, &cfg)
-                .map_err(|e| CliError::runtime(e.to_string()))?,
+            ("parquet" | "pq", false) => {
+                if nodes_paths.len() != 1 || edges_paths.len() != 1 {
+                    return Err(CliError::usage(
+                        "Parquet import currently expects a single --nodes file and single --edges file",
+                    ));
+                }
+                parquet_import::import_parquet(&nodes_paths[0], &edges_paths[0], schema, &cfg)
+                    .map_err(|e| CliError::runtime(e.to_string()))?
+            }
+            #[cfg(feature = "parquet")]
+            ("parquet" | "pq", true) => {
+                if edges_paths.len() != 1 {
+                    return Err(CliError::usage("Parquet import currently expects a single --edges file"));
+                }
+                parquet_import::import_edges_only_parquet(&edges_paths[0], schema, &cfg)
+                    .map_err(|e| CliError::runtime(e.to_string()))?
+            }
             #[cfg(not(feature = "parquet"))]
             ("parquet" | "pq", _) => {
                 return Err(CliError::usage("Parquet import requires building rgraph-cli with `--features parquet`"));
@@ -946,21 +1294,121 @@ fn cmd_import(args: &[String]) -> CliResult {
             }
         }
     };
-    let bytes = write_snapshot_with_options(&snap, &out_path, pack_opts)
-        .map_err(|e| CliError::runtime(format!("write failed: {e}")))?;
+
+    let bytes = if compress_csr {
+        let tmp_flat = out_path.with_file_name(format!(
+            ".{}.flat.{}.tmp",
+            out_path.file_name().and_then(|s| s.to_str()).unwrap_or("snapshot"),
+            std::process::id()
+        ));
+        write_snapshot_with_options(&snap, &tmp_flat, pack_opts)
+            .map_err(|e| CliError::runtime(format!("write failed: {e}")))?;
+        let comp_res = compress_snapshot_file(&tmp_flat, &out_path);
+        let _ = std::fs::remove_file(&tmp_flat);
+        comp_res.map_err(|e| CliError::runtime(format!("compress failed: {e}")))?;
+        std::fs::metadata(&out_path).map_err(|e| CliError::runtime(e.to_string()))?.len()
+    } else {
+        write_snapshot_with_options(&snap, &out_path, pack_opts)
+            .map_err(|e| CliError::runtime(format!("write failed: {e}")))?
+    };
     println!(
-        "Imported {} nodes, {} edges ({:.2} MiB) -> {} in {:.1} ms",
+        "Imported {} nodes, {} edges ({:.2} MiB{}) -> {} in {:.1} ms",
         snap.provenance.node_count,
         snap.provenance.edge_count,
         bytes as f64 / (1024.0 * 1024.0),
+        if compress_csr { ", compressed-csr" } else { "" },
         out_path.display(),
         t0.elapsed().as_secs_f64() * 1000.0
     );
     Ok(())
 }
 
+fn cmd_compress(args: &[String]) -> CliResult {
+    cmd_transcode_csr(args, true)
+}
+
+fn cmd_decompress(args: &[String]) -> CliResult {
+    cmd_transcode_csr(args, false)
+}
+
+fn cmd_transcode_csr(args: &[String], compress: bool) -> CliResult {
+    let (cmd_name, verb) = if compress { ("compress", "Compressed") } else { ("decompress", "Decompressed") };
+    let usage = format!("USAGE: rgraph {cmd_name} <input.rgraph> <output.rgraph> [--json]");
+    if has_help(args) {
+        println!("{usage}");
+        return Ok(());
+    }
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut positional_only = false;
+    for a in args {
+        if !positional_only && a == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only {
+            match a.as_str() {
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                s if s.starts_with('-') => return Err(CliError::usage(format!("unknown flag '{s}'"))),
+                _ => {}
+            }
+        }
+        if input.is_none() {
+            input = Some(PathBuf::from(a));
+        } else if output.is_none() {
+            output = Some(PathBuf::from(a));
+        } else {
+            return Err(CliError::usage(format!("unexpected extra argument '{a}'")));
+        }
+    }
+    let in_path = input.ok_or_else(|| CliError::usage(&usage))?;
+    let out_path = output.ok_or_else(|| CliError::usage(&usage))?;
+    if same_existing_path(&in_path, &out_path) {
+        return Err(CliError::usage(format!(
+            "refusing to {cmd_name} snapshot in place: input and output refer to the same file ('{}'); pass a distinct output path",
+            in_path.display()
+        )));
+    }
+
+    let input_bytes =
+        std::fs::metadata(&in_path).map_err(|e| CliError::runtime(format!("{}: {e}", in_path.display())))?.len();
+    let t0 = Instant::now();
+    let res = if compress {
+        compress_snapshot_file(&in_path, &out_path)
+    } else {
+        decompress_snapshot_file(&in_path, &out_path)
+    };
+    res.map_err(|e| CliError::runtime(format!("{cmd_name} failed: {e}")))?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let output_bytes =
+        std::fs::metadata(&out_path).map_err(|e| CliError::runtime(format!("{}: {e}", out_path.display())))?.len();
+    let ratio = if input_bytes > 0 { output_bytes as f64 / input_bytes as f64 } else { 1.0 };
+
+    if as_json {
+        println!(
+            "{{\"action\":{},\"input\":{},\"output\":{},\"inputBytes\":{input_bytes},\"outputBytes\":{output_bytes},\"ratio\":{ratio:.6},\"elapsedMs\":{elapsed_ms:.3}}}",
+            json_str(cmd_name),
+            json_str(&in_path.display().to_string()),
+            json_str(&out_path.display().to_string()),
+        );
+    } else {
+        println!(
+            "{verb} {} ({:.2} MiB) -> {} ({:.2} MiB, ratio {ratio:.3}x) in {elapsed_ms:.1} ms",
+            in_path.display(),
+            input_bytes as f64 / (1024.0 * 1024.0),
+            out_path.display(),
+            output_bytes as f64 / (1024.0 * 1024.0),
+        );
+    }
+    Ok(())
+}
+
 fn cmd_refresh(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph refresh <snapshot.rgraph> --edges <edges.csv|jsonl> --types <T1,T2> --out <out.rgraph> [--format csv|tsv|jsonl] [--delimiter CHAR] [--checksum crc32c|fnv1a]";
+    const USAGE: &str = "USAGE: rgraph refresh <snapshot.rgraph> --edges <edges.csv|jsonl> --types <T1,T2> --out <out.rgraph> [--format csv|tsv|jsonl] [--delimiter CHAR] [--checksum crc32c|fnv1a] [--trusted-open] [--verify]";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -976,9 +1424,14 @@ fn cmd_refresh(args: &[String]) -> CliResult {
     let mut pack_opts = PackOptions::default();
     let mut cfg = CsvImportConfig::default();
     let mut delimiter_set = false;
+    let mut verify_mode = default_verify_mode();
 
     let mut i = 1;
     while i < args.len() {
+        if try_parse_verify_flag(&args[i], &mut verify_mode) {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--edges" => edges = Some(PathBuf::from(next_val(args, &mut i, "--edges")?)),
             "--types" | "--edge-types" => types_csv = Some(next_val(args, &mut i, "--types")?.to_string()),
@@ -986,12 +1439,7 @@ fn cmd_refresh(args: &[String]) -> CliResult {
             "--format" | "-f" => format = Some(next_val(args, &mut i, "--format")?.to_ascii_lowercase()),
             "--checksum" => pack_opts.checksum = parse_checksum_algo(next_val(args, &mut i, "--checksum")?)?,
             "--delimiter" => {
-                let d = next_val(args, &mut i, "--delimiter")?;
-                let b = d.as_bytes();
-                if b.len() != 1 {
-                    return Err(CliError::usage("--delimiter must be a single ASCII character"));
-                }
-                cfg.delimiter = b[0];
+                cfg.delimiter = parse_delimiter_arg(next_val(args, &mut i, "--delimiter")?)?;
                 delimiter_set = true;
             }
             other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
@@ -1020,7 +1468,7 @@ fn cmd_refresh(args: &[String]) -> CliResult {
     };
 
     let t0 = Instant::now();
-    let base = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let base = open_cli_snapshot(&snap_path, verify_mode)?;
     let type_names = split_nonempty_csv(&types_str, "--types")?;
     let refresh_mask = parse_edge_types_mask(&base.schema, &type_names).map_err(CliError::from_engine)?;
     let (new_edges, new_attrs) = import_edges_for_refresh(&base, &edges_path, is_jsonl, refresh_mask, &cfg)
@@ -1041,7 +1489,7 @@ fn cmd_refresh(args: &[String]) -> CliResult {
 }
 
 fn cmd_inspect(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph inspect <snapshot.rgraph> [--verify] [--json]";
+    const USAGE: &str = "USAGE: rgraph inspect <snapshot.rgraph> [--verify] [--trusted-open] [--json]";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -1062,6 +1510,10 @@ fn cmd_inspect(args: &[String]) -> CliResult {
             match a.as_str() {
                 "--verify" => {
                     verify = true;
+                    continue;
+                }
+                "--trusted-open" => {
+                    verify = false;
                     continue;
                 }
                 "--json" => {
@@ -1097,7 +1549,8 @@ fn cmd_inspect(args: &[String]) -> CliResult {
 }
 
 fn cmd_node(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph node <snapshot.rgraph> <Label:key|key|#id> [--attrs] [--json]";
+    const USAGE: &str =
+        "USAGE: rgraph node <snapshot.rgraph> <Label:key|key|#id> [--attrs] [--trusted-open] [--verify] [--json]";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -1109,7 +1562,11 @@ fn cmd_node(args: &[String]) -> CliResult {
     let spec = &args[1];
     let mut include_attrs = false;
     let mut as_json = false;
+    let mut verify_mode = default_verify_mode();
     for a in &args[2..] {
+        if try_parse_verify_flag(a, &mut verify_mode) {
+            continue;
+        }
         match a.as_str() {
             "--attrs" => include_attrs = true,
             "--json" => as_json = true,
@@ -1117,7 +1574,7 @@ fn cmd_node(args: &[String]) -> CliResult {
         }
     }
 
-    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
     let engine = QueryEngine::new(&snap);
     let id = engine.resolve_node(spec).map_err(CliError::from_engine)?;
     if as_json {
@@ -1143,8 +1600,7 @@ fn cmd_node(args: &[String]) -> CliResult {
 
 #[allow(clippy::too_many_lines)]
 fn cmd_find(args: &[String]) -> CliResult {
-    const USAGE: &str =
-        "USAGE: rgraph find <snapshot.rgraph> [query] [--label L] [--limit N] [--top-degree] [--attrs] [--json]";
+    const USAGE: &str = "USAGE: rgraph find <snapshot.rgraph> [query] [--label L] [--limit N] [--top-degree] [--attrs] [--trusted-open] [--verify] [--json]";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -1160,6 +1616,7 @@ fn cmd_find(args: &[String]) -> CliResult {
     let mut include_attrs = false;
     let mut as_json = false;
     let mut positional_only = false;
+    let mut verify_mode = default_verify_mode();
 
     let mut i = 0;
     while i < args.len() {
@@ -1169,6 +1626,10 @@ fn cmd_find(args: &[String]) -> CliResult {
             continue;
         }
         if !positional_only {
+            if try_parse_verify_flag(&args[i], &mut verify_mode) {
+                i += 1;
+                continue;
+            }
             match args[i].as_str() {
                 "--label" => {
                     label_name = Some(next_val(args, &mut i, "--label")?.to_string());
@@ -1212,7 +1673,7 @@ fn cmd_find(args: &[String]) -> CliResult {
     let snap_path = snap_path.ok_or_else(|| CliError::usage(USAGE))?;
     let effective_limit = if limit == 0 { 20 } else { limit };
 
-    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
     let engine = QueryEngine::new(&snap);
 
     let t0 = Instant::now();
@@ -1253,7 +1714,7 @@ fn cmd_find(args: &[String]) -> CliResult {
 
 #[allow(clippy::too_many_lines)]
 fn cmd_path(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph path <snapshot.rgraph> <src> <dst> [--profile NAME] [--max-hops H] [--cost-cap C] [--direction undirected|outgoing|incoming|schema|schema_reverse] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--monotonic] [--min-gap G] [--max-gap G] [--hop-template \"TYPE:Label,...\"] [--attrs] [--format text|json|dot|mermaid] [--json]\n  Note: --hop-template takes comma-separated hop stages `TYPE:Label` (use `*` as wildcard, e.g. \"OWNS:Account,WIRE:*\").";
+    const USAGE: &str = "USAGE: rgraph path <snapshot.rgraph> <src> <dst> [--profile NAME] [--max-hops H] [--cost-cap C] [--direction undirected|outgoing|incoming|schema|schema_reverse] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--monotonic] [--min-gap G] [--max-gap G] [--hop-template \"TYPE:Label,...\"] [--attrs] [--trusted-open] [--verify] [--format text|json|dot|mermaid] [--json]\n  Note: --hop-template takes comma-separated hop stages `TYPE:Label` (use `*` as wildcard, e.g. \"OWNS:Account,WIRE:*\").";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -1267,10 +1728,12 @@ fn cmd_path(args: &[String]) -> CliResult {
     let mut spec = QuerySpec::default();
     let mut temporal = TemporalBounds::none();
     let mut out_fmt = OutputFormat::Text;
+    let mut verify_mode = default_verify_mode();
 
     let mut i = 3;
     while i < args.len() {
-        if try_parse_common_query_flag(args, &mut i, &mut spec)?
+        if try_parse_verify_flag(&args[i], &mut verify_mode)
+            || try_parse_common_query_flag(args, &mut i, &mut spec)?
             || try_parse_temporal_and_template_flag(args, &mut i, &mut temporal, &mut spec)?
         {
             i += 1;
@@ -1290,7 +1753,7 @@ fn cmd_path(args: &[String]) -> CliResult {
     }
     finalize_temporal(&mut temporal, &mut spec)?;
 
-    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
     let engine = QueryEngine::new(&snap);
     let src =
         engine.resolve_node(src_spec).map_err(|_| CliError::runtime(format!("source node '{src_spec}' not found")))?;
@@ -1340,7 +1803,7 @@ fn cmd_path(args: &[String]) -> CliResult {
 
 #[allow(clippy::too_many_lines)]
 fn cmd_yens(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph yens <snapshot.rgraph> <src> <dst> [-k|--k K] [--profile NAME] [--max-hops H] [--cost-cap C] [--max-candidates M] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--monotonic] [--min-gap G] [--max-gap G] [--hop-template \"TYPE:Label,...\"] [--attrs] [--format text|json|dot|mermaid] [--json]\n  Note: --hop-template takes comma-separated hop stages `TYPE:Label` (use `*` as wildcard, e.g. \"OWNS:Account,WIRE:*\").";
+    const USAGE: &str = "USAGE: rgraph yens <snapshot.rgraph> <src> <dst> [-k|--k K] [--profile NAME] [--max-hops H] [--cost-cap C] [--max-candidates M] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--monotonic] [--min-gap G] [--max-gap G] [--hop-template \"TYPE:Label,...\"] [--attrs] [--trusted-open] [--verify] [--format text|json|dot|mermaid] [--json]\n  Note: --hop-template takes comma-separated hop stages `TYPE:Label` (use `*` as wildcard, e.g. \"OWNS:Account,WIRE:*\").";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -1355,10 +1818,12 @@ fn cmd_yens(args: &[String]) -> CliResult {
     let mut spec = QuerySpec { max_candidates: Some(100), ..QuerySpec::default() };
     let mut temporal = TemporalBounds::none();
     let mut out_fmt = OutputFormat::Text;
+    let mut verify_mode = default_verify_mode();
 
     let mut i = 3;
     while i < args.len() {
-        if try_parse_common_query_flag(args, &mut i, &mut spec)?
+        if try_parse_verify_flag(&args[i], &mut verify_mode)
+            || try_parse_common_query_flag(args, &mut i, &mut spec)?
             || try_parse_temporal_and_template_flag(args, &mut i, &mut temporal, &mut spec)?
         {
             i += 1;
@@ -1382,7 +1847,7 @@ fn cmd_yens(args: &[String]) -> CliResult {
     }
     finalize_temporal(&mut temporal, &mut spec)?;
 
-    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
     let engine = QueryEngine::new(&snap);
     let src =
         engine.resolve_node(src_spec).map_err(|_| CliError::runtime(format!("source node '{src_spec}' not found")))?;
@@ -1439,7 +1904,7 @@ fn cmd_yens(args: &[String]) -> CliResult {
 fn cmd_enumerate(args: &[String], shortest_only: bool) -> CliResult {
     let cmd = if shortest_only { "shortest" } else { "pattern" };
     let usage = format!(
-        "USAGE: rgraph {cmd} <snapshot.rgraph> <src> <dst> [--min-hops A] [--max-hops B] [--limit L] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--format text|json|dot|mermaid] [--json]"
+        "USAGE: rgraph {cmd} <snapshot.rgraph> <src> <dst> [--min-hops A] [--max-hops B] [--limit L] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--trusted-open] [--verify] [--format text|json|dot|mermaid] [--json]"
     );
     if has_help(args) {
         println!("{usage}");
@@ -1453,10 +1918,11 @@ fn cmd_enumerate(args: &[String], shortest_only: bool) -> CliResult {
     let dst_spec = &args[2];
     let mut spec = QuerySpec { min_hops: Some(1), limit: Some(20), ..QuerySpec::default() };
     let mut out_fmt = OutputFormat::Text;
+    let mut verify_mode = default_verify_mode();
 
     let mut i = 3;
     while i < args.len() {
-        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+        if try_parse_verify_flag(&args[i], &mut verify_mode) || try_parse_common_query_flag(args, &mut i, &mut spec)? {
             i += 1;
             continue;
         }
@@ -1472,7 +1938,7 @@ fn cmd_enumerate(args: &[String], shortest_only: bool) -> CliResult {
     }
     validate_spec_predicate(&spec)?;
 
-    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
     let engine = QueryEngine::new(&snap);
     let src =
         engine.resolve_node(src_spec).map_err(|_| CliError::runtime(format!("source node '{src_spec}' not found")))?;
@@ -1516,7 +1982,7 @@ fn cmd_enumerate(args: &[String], shortest_only: bool) -> CliResult {
 }
 
 fn cmd_expand(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph expand <snapshot.rgraph> <node> [--depth D] [--limit L] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--format text|json|dot|mermaid] [--json]";
+    const USAGE: &str = "USAGE: rgraph expand <snapshot.rgraph> <node> [--depth D] [--limit L] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--trusted-open] [--verify] [--format text|json|dot|mermaid] [--json]";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -1530,10 +1996,11 @@ fn cmd_expand(args: &[String]) -> CliResult {
     let mut limit = 100usize;
     let mut spec = QuerySpec::default();
     let mut out_fmt = OutputFormat::Text;
+    let mut verify_mode = default_verify_mode();
 
     let mut i = 2;
     while i < args.len() {
-        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+        if try_parse_verify_flag(&args[i], &mut verify_mode) || try_parse_common_query_flag(args, &mut i, &mut spec)? {
             i += 1;
             continue;
         }
@@ -1549,7 +2016,7 @@ fn cmd_expand(args: &[String]) -> CliResult {
     spec.limit = Some(limit);
     validate_spec_predicate(&spec)?;
 
-    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
     let engine = QueryEngine::new(&snap);
     let node =
         engine.resolve_node(node_spec).map_err(|_| CliError::runtime(format!("node '{node_spec}' not found")))?;
@@ -1593,7 +2060,7 @@ fn cmd_expand(args: &[String]) -> CliResult {
 
 #[allow(clippy::too_many_lines)]
 fn cmd_cross(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph cross <snapshot.rgraph> --left <file|@file|-|a,b> --right <file|@file|-|c,d> [--out <pairs.csv>] [--threads N] [--profile NAME] [--max-hops H] [--cost-cap C] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--json]";
+    const USAGE: &str = "USAGE: rgraph cross <snapshot.rgraph> --left <file|@file|-|a,b> --right <file|@file|-|c,d> [--out <pairs.csv>] [--threads N] [--profile NAME] [--max-hops H] [--cost-cap C] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--trusted-open] [--verify] [--json]";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -1608,10 +2075,11 @@ fn cmd_cross(args: &[String]) -> CliResult {
     let mut threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     let mut spec = QuerySpec::default();
     let mut as_json = false;
+    let mut verify_mode = default_verify_mode();
 
     let mut i = 1;
     while i < args.len() {
-        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+        if try_parse_verify_flag(&args[i], &mut verify_mode) || try_parse_common_query_flag(args, &mut i, &mut spec)? {
             i += 1;
             continue;
         }
@@ -1644,7 +2112,7 @@ fn cmd_cross(args: &[String]) -> CliResult {
     let left_refs = read_ref_list(&left_raw)?;
     let right_refs = read_ref_list(&right_raw)?;
 
-    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
     snap.warm();
     let engine = QueryEngine::new(&snap);
     let resolved = engine.resolve(&spec).map_err(CliError::from_engine)?;
@@ -1790,7 +2258,7 @@ fn cmd_cross(args: &[String]) -> CliResult {
 
 #[allow(clippy::too_many_lines)]
 fn cmd_reach(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph reach <snapshot.rgraph> <seed> [--max-hops H] [--cost-cap C] [--limit L] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--json]";
+    const USAGE: &str = "USAGE: rgraph reach <snapshot.rgraph> <seed> [--max-hops H] [--cost-cap C] [--limit L] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--trusted-open] [--verify] [--json]";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -1802,10 +2270,11 @@ fn cmd_reach(args: &[String]) -> CliResult {
     let seed_spec = &args[1];
     let mut spec = QuerySpec { limit: Some(100), ..QuerySpec::default() };
     let mut as_json = false;
+    let mut verify_mode = default_verify_mode();
 
     let mut i = 2;
     while i < args.len() {
-        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+        if try_parse_verify_flag(&args[i], &mut verify_mode) || try_parse_common_query_flag(args, &mut i, &mut spec)? {
             i += 1;
             continue;
         }
@@ -1823,7 +2292,7 @@ fn cmd_reach(args: &[String]) -> CliResult {
     }
     validate_spec_predicate(&spec)?;
 
-    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
     let engine = QueryEngine::new(&snap);
     let seed =
         engine.resolve_node(seed_spec).map_err(|_| CliError::runtime(format!("seed node '{seed_spec}' not found")))?;
@@ -1883,7 +2352,7 @@ fn cmd_reach(args: &[String]) -> CliResult {
 
 #[allow(clippy::too_many_lines)]
 fn cmd_meet(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph meet <snapshot.rgraph> --seeds <file|@file|-|a,b,c> [--min-seeds M] [--limit L] [--max-hops H] [--cost-cap C] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--json]";
+    const USAGE: &str = "USAGE: rgraph meet <snapshot.rgraph> --seeds <file|@file|-|a,b,c> [--min-seeds M] [--limit L] [--max-hops H] [--cost-cap C] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--trusted-open] [--verify] [--json]";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -1895,10 +2364,11 @@ fn cmd_meet(args: &[String]) -> CliResult {
     let mut seeds_spec: Option<String> = None;
     let mut spec = QuerySpec { min_seeds: Some(2), limit: Some(50), ..QuerySpec::default() };
     let mut as_json = false;
+    let mut verify_mode = default_verify_mode();
 
     let mut i = 1;
     while i < args.len() {
-        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+        if try_parse_verify_flag(&args[i], &mut verify_mode) || try_parse_common_query_flag(args, &mut i, &mut spec)? {
             i += 1;
             continue;
         }
@@ -1921,7 +2391,7 @@ fn cmd_meet(args: &[String]) -> CliResult {
     let raw_seeds = seeds_spec.ok_or_else(|| CliError::usage("missing required --seeds <file|@file|-|refs>"))?;
     let seed_refs = read_ref_list(&raw_seeds)?;
 
-    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
     let engine = QueryEngine::new(&snap);
     let mut seeds = Vec::with_capacity(seed_refs.len());
     for s in &seed_refs {
@@ -2002,7 +2472,7 @@ fn cmd_meet(args: &[String]) -> CliResult {
 
 #[allow(clippy::too_many_lines)]
 fn cmd_cycles(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph cycles <snapshot.rgraph> <seed> [--min-hops A] [--max-hops B] [--cost-cap C] [--limit L] [--budget B] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--format text|json|dot|mermaid] [--json]";
+    const USAGE: &str = "USAGE: rgraph cycles <snapshot.rgraph> <seed> [--min-hops A] [--max-hops B] [--cost-cap C] [--limit L] [--budget B] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--trusted-open] [--verify] [--format text|json|dot|mermaid] [--json]";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -2014,10 +2484,11 @@ fn cmd_cycles(args: &[String]) -> CliResult {
     let seed_spec = &args[1];
     let mut spec = QuerySpec { min_hops: Some(2), limit: Some(20), budget: Some(0), ..QuerySpec::default() };
     let mut out_fmt = OutputFormat::Text;
+    let mut verify_mode = default_verify_mode();
 
     let mut i = 2;
     while i < args.len() {
-        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+        if try_parse_verify_flag(&args[i], &mut verify_mode) || try_parse_common_query_flag(args, &mut i, &mut spec)? {
             i += 1;
             continue;
         }
@@ -2038,7 +2509,7 @@ fn cmd_cycles(args: &[String]) -> CliResult {
     }
     validate_spec_predicate(&spec)?;
 
-    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
     let engine = QueryEngine::new(&snap);
     let seed =
         engine.resolve_node(seed_spec).map_err(|_| CliError::runtime(format!("seed node '{seed_spec}' not found")))?;
@@ -2081,7 +2552,7 @@ fn cmd_cycles(args: &[String]) -> CliResult {
 
 #[allow(clippy::too_many_lines)]
 fn cmd_ppr(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph ppr <snapshot.rgraph> --seeds <file|@file|-|a,b> [--alpha 0.15] [--eps 1e-4] [--max-pushes 200000] [--limit 25] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--json]";
+    const USAGE: &str = "USAGE: rgraph ppr <snapshot.rgraph> --seeds <file|@file|-|a,b> [--alpha 0.15] [--eps 1e-4] [--max-pushes 200000] [--limit 25] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--trusted-open] [--verify] [--json]";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -2101,10 +2572,11 @@ fn cmd_ppr(args: &[String]) -> CliResult {
         ..QuerySpec::default()
     };
     let mut as_json = false;
+    let mut verify_mode = default_verify_mode();
 
     let mut i = 1;
     while i < args.len() {
-        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+        if try_parse_verify_flag(&args[i], &mut verify_mode) || try_parse_common_query_flag(args, &mut i, &mut spec)? {
             i += 1;
             continue;
         }
@@ -2138,7 +2610,7 @@ fn cmd_ppr(args: &[String]) -> CliResult {
     let raw_seeds = seeds_spec.ok_or_else(|| CliError::usage("missing required --seeds <file|@file|-|refs>"))?;
     let seed_refs = read_ref_list(&raw_seeds)?;
 
-    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
     let engine = QueryEngine::new(&snap);
     let mut seeds = Vec::with_capacity(seed_refs.len());
     for s in &seed_refs {
@@ -2189,7 +2661,7 @@ fn cmd_ppr(args: &[String]) -> CliResult {
 }
 
 fn cmd_components(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph components <snapshot.rgraph> [--profile NAME] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--top N] [--json]";
+    const USAGE: &str = "USAGE: rgraph components <snapshot.rgraph> [--profile NAME] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--top N] [--trusted-open] [--verify] [--json]";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -2201,9 +2673,10 @@ fn cmd_components(args: &[String]) -> CliResult {
     let mut spec = QuerySpec::default();
     let mut top = 10usize;
     let mut as_json = false;
+    let mut verify_mode = default_verify_mode();
     let mut i = 1;
     while i < args.len() {
-        if try_parse_common_query_flag(args, &mut i, &mut spec)? {
+        if try_parse_verify_flag(&args[i], &mut verify_mode) || try_parse_common_query_flag(args, &mut i, &mut spec)? {
             i += 1;
             continue;
         }
@@ -2216,7 +2689,7 @@ fn cmd_components(args: &[String]) -> CliResult {
     }
     validate_spec_predicate(&spec)?;
 
-    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
     let engine = QueryEngine::new(&snap);
     let t0 = Instant::now();
     let comp = engine
@@ -2235,7 +2708,7 @@ fn cmd_components(args: &[String]) -> CliResult {
 
 #[allow(clippy::too_many_lines)]
 fn cmd_bench(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph bench <snapshot.rgraph> [--queries N] [--profile NAME] [--max-hops H] [--cost-cap C] [-k|--k K] [--seed S]";
+    const USAGE: &str = "USAGE: rgraph bench <snapshot.rgraph> [--queries N] [--profile NAME] [--max-hops H] [--cost-cap C] [-k|--k K] [--seed S] [--trusted-open] [--verify]";
     if has_help(args) {
         println!("{USAGE}");
         return Ok(());
@@ -2248,9 +2721,14 @@ fn cmd_bench(args: &[String]) -> CliResult {
     let mut spec = QuerySpec { max_candidates: Some(50), ..QuerySpec::default() };
     let mut k = 3usize;
     let mut seed = 7u64;
+    let mut verify_mode = default_verify_mode();
 
     let mut i = 1;
     while i < args.len() {
+        if try_parse_verify_flag(&args[i], &mut verify_mode) {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--queries" | "-q" => queries = parse_arg(next_val(args, &mut i, "--queries")?, "--queries")?,
             "--profile" => spec.profile = Some(next_val(args, &mut i, "--profile")?.to_string()),
@@ -2267,7 +2745,7 @@ fn cmd_bench(args: &[String]) -> CliResult {
     }
 
     let t_open = Instant::now();
-    let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
+    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
     snap.warm();
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
     let engine = QueryEngine::new(&snap);

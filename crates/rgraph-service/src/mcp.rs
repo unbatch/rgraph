@@ -632,6 +632,10 @@ async fn acquire_sparse(
     state.arenas.acquire_sparse(timeout, node_count).await.map_err(|err| match err {
         AcquireError::Timeout => DispatchErr::Tool("timed out waiting for a free search arena".to_string()),
         AcquireError::Closed => DispatchErr::Tool("service is shutting down".to_string()),
+        AcquireError::DenseDisabled => DispatchErr::Tool(
+            "query exceeded sparse arena capacity and dense arenas are disabled (dense_permits = 0); narrow max_hops/cost_cap or increase sparse_max_cap/dense_permits"
+                .to_string(),
+        ),
     })
 }
 
@@ -639,6 +643,10 @@ async fn acquire_dense(state: &State, timeout: Duration, node_count: usize) -> R
     state.arenas.acquire_dense(timeout, node_count).await.map_err(|err| match err {
         AcquireError::Timeout => DispatchErr::Tool("timed out waiting for a dense search arena".to_string()),
         AcquireError::Closed => DispatchErr::Tool("service is shutting down".to_string()),
+        AcquireError::DenseDisabled => DispatchErr::Tool(
+            "query exceeded sparse arena capacity and dense arenas are disabled (dense_permits = 0); narrow max_hops/cost_cap or increase sparse_max_cap/dense_permits"
+                .to_string(),
+        ),
     })
 }
 
@@ -1145,6 +1153,12 @@ async fn tool_shortest_path(state: &Arc<State>, ctx: &McpContext, args: Value) -
                         (st, p)
                     };
                     let cancelled = st.cancelled || token.is_cancelled();
+                    if !cancelled && st.spilled_blocked {
+                        return Err(DispatchErr::Tool(
+                            "query exceeded dense_arena_max_mb limit; narrow max_hops/cost_cap or increase dense_arena_max_mb"
+                                .to_string(),
+                        ));
+                    }
                     let oriented = raw_path.map(|p| if flipped { p.reversed() } else { p });
                     let mermaid =
                         oriented.as_ref().map_or_default(|p| paths_to_mermaid(&snap, std::slice::from_ref(p)));
@@ -1372,6 +1386,12 @@ async fn tool_k_shortest_paths(state: &Arc<State>, ctx: &McpContext, args: Value
                         .yens(&mut dlease, src, dst, k, &yens_spec, token)
                         .map_err(|e| DispatchErr::invalid_params(e.to_string()))?;
                     let cancelled = ystats.cancelled || token.is_cancelled();
+                    if !cancelled && ystats.spilled_blocked {
+                        return Err(DispatchErr::Tool(
+                            "query exceeded dense_arena_max_mb limit; narrow max_hops/cost_cap or increase dense_arena_max_mb"
+                                .to_string(),
+                        ));
+                    }
                     let raw_paths: Vec<Path> =
                         if cancelled { Vec::new() } else { ranked.into_iter().map(|r| r.path).collect() };
                     let mermaid =
@@ -1593,6 +1613,12 @@ async fn tool_common_bridges(state: &Arc<State>, ctx: &McpContext, args: Value) 
                     )
                 };
                 let cancelled = out.stats.cancelled || token.is_cancelled();
+                if !cancelled && out.stats.spilled_blocked {
+                    return Err(DispatchErr::Tool(
+                        "query exceeded dense_arena_max_mb limit; narrow max_hops/cost_cap or increase dense_arena_max_mb"
+                            .to_string(),
+                    ));
+                }
                 let bridges: Vec<MeetBridgeOut> = if cancelled {
                     Vec::new()
                 } else {

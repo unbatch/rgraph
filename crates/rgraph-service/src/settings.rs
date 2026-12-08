@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use super::{AuditSink, Client, Config, GraphConfig, is_valid_graph_name};
+use super::{AuditSink, Client, Config, GraphConfig, ReloadStrategy, StorageMode, is_valid_graph_name};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +26,14 @@ struct RawConfig {
     search_permits: Option<usize>,
     sparse_permits: Option<usize>,
     dense_permits: Option<usize>,
+    sparse_max_cap: Option<usize>,
+    dense_arena_max_mb: Option<u64>,
+    #[serde(default)]
+    trusted_open: bool,
+    #[serde(default)]
+    storage_mode: StorageMode,
+    #[serde(default)]
+    reload_strategy: ReloadStrategy,
     batch_permits: Option<usize>,
     batch_workers: Option<usize>,
     max_cross_jobs: Option<usize>,
@@ -64,6 +72,8 @@ struct RawGraph {
     max_hot_mb: Option<u64>,
     manifest_url: Option<String>,
     sync_interval_secs: Option<u64>,
+    trusted_open: Option<bool>,
+    storage_mode: Option<StorageMode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,6 +205,8 @@ impl Config {
                     max_hot_bytes: rg.max_hot_mb.map(|mb| mb.saturating_mul(1 << 20)),
                     manifest_url: g_manifest,
                     sync_interval: g_interval,
+                    trusted_open: rg.trusted_open.unwrap_or(raw.trusted_open),
+                    storage_mode: rg.storage_mode.unwrap_or(raw.storage_mode),
                 },
             );
         }
@@ -220,6 +232,8 @@ impl Config {
                     max_hot_bytes: raw.max_hot_mb.map(|mb| mb.saturating_mul(1 << 20)),
                     manifest_url: default_manifest_url.clone(),
                     sync_interval: default_sync_interval,
+                    trusted_open: raw.trusted_open,
+                    storage_mode: raw.storage_mode,
                 },
             );
         }
@@ -263,6 +277,9 @@ impl Config {
         cfg.max_hot_bytes = default_gc.max_hot_bytes;
         cfg.manifest_url = default_gc.manifest_url.or(default_manifest_url);
         cfg.sync_interval = default_gc.sync_interval.or(default_sync_interval);
+        cfg.trusted_open = default_gc.trusted_open;
+        cfg.storage_mode = default_gc.storage_mode;
+        cfg.reload_strategy = raw.reload_strategy;
         cfg.allow_file_sync = raw.allow_file_sync;
         cfg.allow_private_sync_urls = raw.allow_private_sync_urls;
         if let Some(mb) = raw.max_sync_download_mb {
@@ -286,13 +303,22 @@ impl Config {
             cfg.sparse_permits = Some(sp);
         }
         if let Some(dp) = raw.dense_permits {
-            if dp == 0 {
-                return Err("dense_permits must be >= 1".to_string());
-            }
             cfg.dense_permits = Some(dp);
-            if raw.search_permits.is_none() {
+            if raw.search_permits.is_none() && dp > 0 {
                 cfg.permits = dp;
             }
+        }
+        if let Some(cap) = raw.sparse_max_cap {
+            if cap < 16 {
+                return Err("sparse_max_cap must be >= 16".to_string());
+            }
+            cfg.sparse_max_cap = Some(cap);
+        }
+        if let Some(mb) = raw.dense_arena_max_mb {
+            if mb == 0 {
+                return Err("dense_arena_max_mb must be >= 1".to_string());
+            }
+            cfg.dense_arena_max_bytes = Some(mb.saturating_mul(1 << 20));
         }
         if let Some(bp) = raw.batch_permits {
             if bp == 0 {
@@ -636,5 +662,67 @@ accelerate_max_mb = 0
 "#;
         let dcfg = Config::from_toml(disabled).expect("zero budget disables accelerators");
         assert_eq!(dcfg.accelerate_max_bytes, Some(0));
+    }
+
+    #[test]
+    fn parses_milestone_1c_billion_row_controls_and_per_graph_overrides() {
+        let toml = r#"
+allow_anonymous = true
+trusted_open = true
+storage_mode = "hybrid"
+reload_strategy = "evict_then_warm"
+dense_permits = 0
+sparse_permits = 12
+sparse_max_cap = 32768
+dense_arena_max_mb = 256
+default_graph = "big"
+
+[graphs.big]
+snapshot = "./big.rgraph"
+
+[graphs.small]
+snapshot = "./small.rgraph"
+trusted_open = false
+storage_mode = "ram"
+"#;
+        let cfg = Config::from_toml(toml).expect("valid milestone 1c config");
+        assert!(cfg.trusted_open);
+        assert_eq!(cfg.storage_mode, StorageMode::Hybrid);
+        assert_eq!(cfg.reload_strategy, ReloadStrategy::EvictThenWarm);
+        assert_eq!(cfg.effective_dense_permits(), 0);
+        assert_eq!(cfg.effective_sparse_permits(), 12);
+        assert_eq!(cfg.sparse_max_cap, Some(32768));
+        assert_eq!(cfg.dense_arena_max_bytes, Some(256 << 20));
+        assert!(cfg.graphs["big"].trusted_open);
+        assert_eq!(cfg.graphs["big"].storage_mode, StorageMode::Hybrid);
+        assert!(!cfg.graphs["small"].trusted_open);
+        assert_eq!(cfg.graphs["small"].storage_mode, StorageMode::Ram);
+
+        // With dense_permits = 0 and sparse_permits = 16, batch_permits/batch_workers should be
+        // bounded against sparse_permits - 1 (not clamped down to 1).
+        let sparse_batch = r#"
+snapshot = "big.rgraph"
+allow_anonymous = true
+dense_permits = 0
+sparse_permits = 16
+batch_permits = 4
+batch_workers = 4
+"#;
+        let sb_cfg = Config::from_toml(sparse_batch).expect("sparse batch config");
+        assert_eq!(sb_cfg.effective_dense_permits(), 0);
+        assert_eq!(sb_cfg.batch_permits, 4);
+        assert_eq!(sb_cfg.batch_workers, 4);
+
+        // Reject invalid sparse_max_cap (< 16), dense_arena_max_mb (= 0), and invalid enum strings.
+        assert!(Config::from_toml("snapshot = \"a.rgraph\"\nallow_anonymous = true\nsparse_max_cap = 8\n").is_err());
+        assert!(
+            Config::from_toml("snapshot = \"a.rgraph\"\nallow_anonymous = true\ndense_arena_max_mb = 0\n").is_err()
+        );
+        assert!(
+            Config::from_toml("snapshot = \"a.rgraph\"\nallow_anonymous = true\nstorage_mode = \"nvme\"\n").is_err()
+        );
+        assert!(
+            Config::from_toml("snapshot = \"a.rgraph\"\nallow_anonymous = true\nreload_strategy = \"fast\"\n").is_err()
+        );
     }
 }

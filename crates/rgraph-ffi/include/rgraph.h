@@ -18,6 +18,10 @@ extern "C" {
 
 #define RGRAPH_ABI_VERSION 1u
 
+#define RGRAPH_VERIFY_STRUCTURAL 0u
+#define RGRAPH_VERIFY_FULL 1u
+#define RGRAPH_VERIFY_HEADER_ONLY 2u
+
 typedef struct RgraphSnapshot RgraphSnapshot;
 typedef struct RgraphSearcher RgraphSearcher;
 typedef struct RgraphCancelToken RgraphCancelToken;
@@ -29,8 +33,18 @@ void rgraph_free_string(char *ptr);
 
 /* Snapshot Lifecycle */
 RgraphSnapshot *rgraph_snapshot_open(const char *path, uint8_t verify);
+/*
+ * Open an RGRAPH01 snapshot file with an explicit verification mode:
+ *   0 = Structural (default), 1 = Full (checksums + structural), 2 = HeaderOnly (<1ms trusted open).
+ */
+RgraphSnapshot *rgraph_snapshot_open_with_mode(const char *path, uint8_t verify_mode);
 RgraphSnapshot *rgraph_snapshot_open_bytes(const uint8_t *data, size_t len, uint8_t verify);
 void rgraph_snapshot_warm(const RgraphSnapshot *snap);
+/*
+ * Hybrid NVMe/RAM warmup: advise random access on large CSR sections and prefault only tiny
+ * index metadata (KeyRadixIndex + LabelIndex headers).
+ */
+void rgraph_snapshot_warm_hybrid(const RgraphSnapshot *snap);
 void rgraph_snapshot_close(RgraphSnapshot *snap);
 uint32_t rgraph_snapshot_node_count(const RgraphSnapshot *snap);
 uint64_t rgraph_snapshot_edge_count(const RgraphSnapshot *snap);
@@ -58,6 +72,16 @@ int32_t rgraph_snapshot_delta_clear(const RgraphSnapshot *snap);
 /* Searcher Arena & Cooperative Cancellation */
 RgraphSearcher *rgraph_searcher_new(uint32_t node_count);
 void rgraph_searcher_free(RgraphSearcher *searcher);
+/* Control whether sc may spill from its sparse table into paged dense storage (allow != 0). */
+void rgraph_searcher_set_allow_dense_spill(RgraphSearcher *sc, uint8_t allow);
+/* Override the sparse table slot ceiling on sc (<16 disables sparse; >=16 rounded down to power of 2). */
+void rgraph_searcher_set_sparse_max_cap(RgraphSearcher *sc, size_t cap);
+/* Bound total paged dense arena memory (page_dir + page_pool) on sc in bytes. */
+void rgraph_searcher_set_max_dense_bytes(RgraphSearcher *sc, size_t max_bytes);
+/* Reset transient state, free paged dense allocations, and trim scratch buffers on sc. */
+void rgraph_searcher_release(RgraphSearcher *sc);
+/* Return current resident heap bytes held by sc (0 if sc is NULL). */
+size_t rgraph_searcher_resident_bytes(const RgraphSearcher *sc);
 
 RgraphCancelToken *rgraph_cancel_new(void);
 void rgraph_cancel_trigger(const RgraphCancelToken *cancel);

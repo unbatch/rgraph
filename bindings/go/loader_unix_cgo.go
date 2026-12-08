@@ -12,8 +12,10 @@ typedef uint32_t (*fn_abi_version_t)(void);
 typedef const char *(*fn_last_error_t)(void);
 typedef void (*fn_free_string_t)(char *);
 typedef void *(*fn_snapshot_open_t)(const char *, uint8_t);
+typedef void *(*fn_snapshot_open_with_mode_t)(const char *, uint8_t);
 typedef void *(*fn_snapshot_open_bytes_t)(const uint8_t *, size_t, uint8_t);
 typedef void (*fn_snapshot_warm_t)(const void *);
+typedef void (*fn_snapshot_warm_hybrid_t)(const void *);
 typedef void (*fn_snapshot_close_t)(void *);
 typedef uint32_t (*fn_snapshot_node_count_t)(const void *);
 typedef uint64_t (*fn_snapshot_edge_count_t)(const void *);
@@ -27,6 +29,11 @@ typedef char *(*fn_delta_stats_t)(const void *);
 typedef int32_t (*fn_delta_clear_t)(const void *);
 typedef void *(*fn_searcher_new_t)(uint32_t);
 typedef void (*fn_searcher_free_t)(void *);
+typedef void (*fn_searcher_set_allow_dense_spill_t)(void *, uint8_t);
+typedef void (*fn_searcher_set_sparse_max_cap_t)(void *, size_t);
+typedef void (*fn_searcher_set_max_dense_bytes_t)(void *, size_t);
+typedef void (*fn_searcher_release_t)(void *);
+typedef size_t (*fn_searcher_resident_bytes_t)(const void *);
 typedef void *(*fn_cancel_new_t)(void);
 typedef void (*fn_cancel_trigger_t)(const void *);
 typedef void (*fn_cancel_free_t)(void *);
@@ -45,8 +52,10 @@ static uint32_t call_abi_version(void *f) { return ((fn_abi_version_t)f)(); }
 static const char *call_last_error(void *f) { return ((fn_last_error_t)f)(); }
 static void call_free_string(void *f, char *p) { ((fn_free_string_t)f)(p); }
 static uintptr_t call_snapshot_open(void *f, const char *p, uint8_t v) { return (uintptr_t)((fn_snapshot_open_t)f)(p, v); }
+static uintptr_t call_snapshot_open_with_mode(void *f, const char *p, uint8_t m) { return (uintptr_t)((fn_snapshot_open_with_mode_t)f)(p, m); }
 static uintptr_t call_snapshot_open_bytes(void *f, const uint8_t *d, size_t n, uint8_t v) { return (uintptr_t)((fn_snapshot_open_bytes_t)f)(d, n, v); }
 static void call_snapshot_warm(void *f, uintptr_t s) { ((fn_snapshot_warm_t)f)((const void *)s); }
+static void call_snapshot_warm_hybrid(void *f, uintptr_t s) { ((fn_snapshot_warm_hybrid_t)f)((const void *)s); }
 static void call_snapshot_close(void *f, uintptr_t s) { ((fn_snapshot_close_t)f)((void *)s); }
 static uint32_t call_snapshot_node_count(void *f, uintptr_t s) { return ((fn_snapshot_node_count_t)f)((const void *)s); }
 static uint64_t call_snapshot_edge_count(void *f, uintptr_t s) { return ((fn_snapshot_edge_count_t)f)((const void *)s); }
@@ -62,6 +71,11 @@ static char *call_delta_stats(void *f, uintptr_t s) { return ((fn_delta_stats_t)
 static int32_t call_delta_clear(void *f, uintptr_t s) { return ((fn_delta_clear_t)f)((const void *)s); }
 static uintptr_t call_searcher_new(void *f, uint32_t n) { return (uintptr_t)((fn_searcher_new_t)f)(n); }
 static void call_searcher_free(void *f, uintptr_t sc) { ((fn_searcher_free_t)f)((void *)sc); }
+static void call_searcher_set_allow_dense_spill(void *f, uintptr_t sc, uint8_t a) { ((fn_searcher_set_allow_dense_spill_t)f)((void *)sc, a); }
+static void call_searcher_set_sparse_max_cap(void *f, uintptr_t sc, size_t c) { ((fn_searcher_set_sparse_max_cap_t)f)((void *)sc, c); }
+static void call_searcher_set_max_dense_bytes(void *f, uintptr_t sc, size_t b) { ((fn_searcher_set_max_dense_bytes_t)f)((void *)sc, b); }
+static void call_searcher_release(void *f, uintptr_t sc) { ((fn_searcher_release_t)f)((void *)sc); }
+static size_t call_searcher_resident_bytes(void *f, uintptr_t sc) { return ((fn_searcher_resident_bytes_t)f)((const void *)sc); }
 static uintptr_t call_cancel_new(void *f) { return (uintptr_t)((fn_cancel_new_t)f)(); }
 static void call_cancel_trigger(void *f, uintptr_t c) { ((fn_cancel_trigger_t)f)((const void *)c); }
 static void call_cancel_free(void *f, uintptr_t c) { ((fn_cancel_free_t)f)((void *)c); }
@@ -116,22 +130,29 @@ type unixLib struct {
 	abiVersion        unsafe.Pointer
 	lastError         unsafe.Pointer
 	freeString        unsafe.Pointer
-	snapshotOpen      unsafe.Pointer
-	snapshotOpenBytes unsafe.Pointer
-	snapshotWarm      unsafe.Pointer
-	snapshotClose     unsafe.Pointer
-	snapshotNodeCount unsafe.Pointer
-	snapshotEdgeCount unsafe.Pointer
-	snapshotInfo      unsafe.Pointer
-	snapshotSchema    unsafe.Pointer
-	snapshotResolve   unsafe.Pointer
-	snapshotNode      unsafe.Pointer
-	snapshotSearch    unsafe.Pointer
-	deltaApply        unsafe.Pointer
-	deltaStats        unsafe.Pointer
-	deltaClearProc    unsafe.Pointer
-	pSearcherNew      unsafe.Pointer
-	pSearcherFree     unsafe.Pointer
+	snapshotOpen                unsafe.Pointer
+	snapshotOpenWithMode        unsafe.Pointer
+	snapshotOpenBytes           unsafe.Pointer
+	snapshotWarm                unsafe.Pointer
+	snapshotWarmHybrid          unsafe.Pointer
+	snapshotClose               unsafe.Pointer
+	snapshotNodeCount           unsafe.Pointer
+	snapshotEdgeCount           unsafe.Pointer
+	snapshotInfo                unsafe.Pointer
+	snapshotSchema              unsafe.Pointer
+	snapshotResolve             unsafe.Pointer
+	snapshotNode                unsafe.Pointer
+	snapshotSearch              unsafe.Pointer
+	deltaApply                  unsafe.Pointer
+	deltaStats                  unsafe.Pointer
+	deltaClearProc              unsafe.Pointer
+	pSearcherNew                unsafe.Pointer
+	pSearcherFree               unsafe.Pointer
+	pSearcherSetAllowDenseSpill unsafe.Pointer
+	pSearcherSetSparseMaxCap    unsafe.Pointer
+	pSearcherSetMaxDenseBytes   unsafe.Pointer
+	pSearcherRelease            unsafe.Pointer
+	pSearcherResidentBytes      unsafe.Pointer
 	pCancelNew        unsafe.Pointer
 	pCancelTrigger    unsafe.Pointer
 	pCancelFree       unsafe.Pointer
@@ -244,8 +265,10 @@ func loadLibrary(explicitPath string) (ffiLib, error) {
 	load(&l.lastError, "rgraph_last_error")
 	load(&l.freeString, "rgraph_free_string")
 	load(&l.snapshotOpen, "rgraph_snapshot_open")
+	load(&l.snapshotOpenWithMode, "rgraph_snapshot_open_with_mode")
 	load(&l.snapshotOpenBytes, "rgraph_snapshot_open_bytes")
 	load(&l.snapshotWarm, "rgraph_snapshot_warm")
+	load(&l.snapshotWarmHybrid, "rgraph_snapshot_warm_hybrid")
 	load(&l.snapshotClose, "rgraph_snapshot_close")
 	load(&l.snapshotNodeCount, "rgraph_snapshot_node_count")
 	load(&l.snapshotEdgeCount, "rgraph_snapshot_edge_count")
@@ -259,6 +282,11 @@ func loadLibrary(explicitPath string) (ffiLib, error) {
 	load(&l.deltaClearProc, "rgraph_snapshot_delta_clear")
 	load(&l.pSearcherNew, "rgraph_searcher_new")
 	load(&l.pSearcherFree, "rgraph_searcher_free")
+	load(&l.pSearcherSetAllowDenseSpill, "rgraph_searcher_set_allow_dense_spill")
+	load(&l.pSearcherSetSparseMaxCap, "rgraph_searcher_set_sparse_max_cap")
+	load(&l.pSearcherSetMaxDenseBytes, "rgraph_searcher_set_max_dense_bytes")
+	load(&l.pSearcherRelease, "rgraph_searcher_release")
+	load(&l.pSearcherResidentBytes, "rgraph_searcher_resident_bytes")
 	load(&l.pCancelNew, "rgraph_cancel_new")
 	load(&l.pCancelTrigger, "rgraph_cancel_trigger")
 	load(&l.pCancelFree, "rgraph_cancel_free")
@@ -341,6 +369,21 @@ func (l *unixLib) openSnapshot(path string, verify bool) (uintptr, error) {
 	return h, nil
 }
 
+func (l *unixLib) openSnapshotWithMode(path string, verifyMode uint8) (uintptr, error) {
+	cp, err := checkedCString(path)
+	if err != nil {
+		return 0, err
+	}
+	defer C.free(unsafe.Pointer(cp))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	h := uintptr(C.call_snapshot_open_with_mode(l.snapshotOpenWithMode, cp, C.uint8_t(verifyMode)))
+	if h == 0 {
+		return 0, errors.New(l.lastErrString())
+	}
+	return h, nil
+}
+
 func (l *unixLib) openSnapshotBytes(data []byte, verify bool) (uintptr, error) {
 	if len(data) == 0 {
 		return 0, errors.New("snapshot byte buffer is empty")
@@ -357,6 +400,10 @@ func (l *unixLib) openSnapshotBytes(data []byte, verify bool) (uintptr, error) {
 
 func (l *unixLib) warmSnapshot(snap uintptr) {
 	C.call_snapshot_warm(l.snapshotWarm, C.uintptr_t(snap))
+}
+
+func (l *unixLib) warmHybridSnapshot(snap uintptr) {
+	C.call_snapshot_warm_hybrid(l.snapshotWarmHybrid, C.uintptr_t(snap))
 }
 
 func (l *unixLib) closeSnapshot(snap uintptr) {
@@ -456,6 +503,26 @@ func (l *unixLib) searcherNew(nodeCount uint32) uintptr {
 
 func (l *unixLib) searcherFree(sc uintptr) {
 	C.call_searcher_free(l.pSearcherFree, C.uintptr_t(sc))
+}
+
+func (l *unixLib) searcherSetAllowDenseSpill(sc uintptr, allow bool) {
+	C.call_searcher_set_allow_dense_spill(l.pSearcherSetAllowDenseSpill, C.uintptr_t(sc), u8(allow))
+}
+
+func (l *unixLib) searcherSetSparseMaxCap(sc uintptr, cap uintptr) {
+	C.call_searcher_set_sparse_max_cap(l.pSearcherSetSparseMaxCap, C.uintptr_t(sc), C.size_t(cap))
+}
+
+func (l *unixLib) searcherSetMaxDenseBytes(sc uintptr, maxBytes uintptr) {
+	C.call_searcher_set_max_dense_bytes(l.pSearcherSetMaxDenseBytes, C.uintptr_t(sc), C.size_t(maxBytes))
+}
+
+func (l *unixLib) searcherRelease(sc uintptr) {
+	C.call_searcher_release(l.pSearcherRelease, C.uintptr_t(sc))
+}
+
+func (l *unixLib) searcherResidentBytes(sc uintptr) uintptr {
+	return uintptr(C.call_searcher_resident_bytes(l.pSearcherResidentBytes, C.uintptr_t(sc)))
 }
 
 func (l *unixLib) cancelNew() uintptr {

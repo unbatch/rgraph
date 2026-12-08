@@ -26,8 +26,8 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,13 +35,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use memmap2::Mmap;
 
 use crate::attrs::{EdgeAttrs, NodeAttrs, StringDict, ValueTag};
-use crate::graph::{ArcId, Graph, NodeId};
-use crate::hash::{crc32c, fnv1a_64};
+use crate::csr_codec::{self, RowEncodeScratch, RowRuns};
+use crate::graph::{ArcId, CsrOff, CsrStorage, FORWARD, Graph, NodeId, TYPE_MASK};
+use crate::hash::{FNV1A_64_OFFSET, crc32c, crc32c_update, fnv1a_64, fnv1a_64_update};
 use crate::hot_cols::{HotColData, HotColMeta, HotColScope, HotColType, NamedHotCol};
 use crate::label_index::LabelIndex;
 use crate::region::{Pod, Region, as_bytes};
 use crate::schema::Schema;
-use crate::snapshot::{Provenance, Snapshot};
+use crate::snapshot::{KEY_RADIX_MIN_NODES, KEY_RADIX_STRIDE, Provenance, Snapshot, build_key_radix};
 
 /// File magic identifying an `RGRAPH01` binary snapshot.
 pub const MAGIC: &[u8; 8] = b"RGRAPH01";
@@ -63,8 +64,36 @@ impl Default for PackOptions {
     }
 }
 
+/// Integrity verification level applied when opening an `RGRAPH01` snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VerifyMode {
+    /// Verify all section checksums plus full structural, ordering, attribute, and index integrity.
+    Full,
+    /// Skip section checksums while validating structural safety invariants (offsets, bounds,
+    /// edge types, labels, weights, penalties, key node IDs). Default for [`open_snapshot`].
+    #[default]
+    Structural,
+    /// Validate only the header+directory checksum, section layout, schema, hot-column manifest,
+    /// endpoint bounds, and `LabelIndex` header (`<1 ms` open for trusted immutable snapshots).
+    HeaderOnly,
+}
+
+/// Options controlling [`open_snapshot_with_options`] and in-memory snapshot open functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OpenOptions {
+    pub verify: VerifyMode,
+}
+
 /// Low 16 bits of header `flags`: readers MUST reject unknown bits set in this mask.
 pub const INCOMPAT_FLAGS_MASK: u32 = 0x0000_FFFF;
+
+/// Incompatible header flag (`1 << 0`): CSR adjacency topology is stored as StreamVByte-4
+/// compressed runs (`SectionKind::CsrCompOff` + `SectionKind::CsrCompData`) instead of flat
+/// `CsrAdj` / `CsrEtype` arrays.
+pub const INCOMPAT_FLAG_COMPRESSED_CSR: u32 = 1 << 0;
+
+/// Bitmask of all low-16-bit incompatible flags understood by this reader.
+const KNOWN_INCOMPAT_FLAGS: u32 = INCOMPAT_FLAG_COMPRESSED_CSR;
 
 /// High 16 bits of header `flags`: older readers MAY safely ignore unknown bits in this mask.
 pub const COMPAT_FLAGS_MASK: u32 = 0xFFFF_0000;
@@ -180,6 +209,14 @@ pub enum SectionKind {
     HotColData = 34,
     /// Optional compressed Roaring/bitpacked per-label node index.
     LabelIndex = 35,
+    /// Compressed CSR per-node byte offsets (`u32` if compressed blob `<= u32::MAX`, else `u64`, len `N + 1`).
+    CsrCompOff = 36,
+    /// Compressed CSR StreamVByte-4 + LEB128 delta-encoded adjacency runs (`u8`).
+    CsrCompData = 37,
+    /// Optional 4 KiB page-fence index (`u64` every 512th `key_hashes` entry) for `<= 1` I/O resolution.
+    KeyRadixIndex = 38,
+    /// Optional fixed 16-byte LE graph statistics (`version: u32, flags: u32, min_explicit_weight: f64`).
+    GraphStats = 41,
 }
 
 impl SectionKind {
@@ -221,6 +258,10 @@ impl SectionKind {
             33 => Some(Self::HotColManifest),
             34 => Some(Self::HotColData),
             35 => Some(Self::LabelIndex),
+            36 => Some(Self::CsrCompOff),
+            37 => Some(Self::CsrCompData),
+            38 => Some(Self::KeyRadixIndex),
+            41 => Some(Self::GraphStats),
             _ => None,
         }
     }
@@ -263,6 +304,10 @@ impl SectionKind {
             Self::HotColManifest => "hot_cols.manifest",
             Self::HotColData => "hot_cols.data",
             Self::LabelIndex => "node.label_index",
+            Self::CsrCompOff => "csr.comp_off",
+            Self::CsrCompData => "csr.comp_data",
+            Self::KeyRadixIndex => "keys.radix",
+            Self::GraphStats => "graph.stats",
         }
     }
 
@@ -278,6 +323,8 @@ impl SectionKind {
                 | Self::HotColManifest
                 | Self::HotColData
                 | Self::LabelIndex
+                | Self::KeyRadixIndex
+                | Self::GraphStats
         )
     }
 }
@@ -316,6 +363,8 @@ pub struct SnapshotInfo {
     pub sections: Vec<SectionEntry>,
     /// Whether the snapshot header advertises [`COMPAT_FLAG_SORTED_CSR`].
     pub sorted_csr: bool,
+    /// Whether the snapshot stores StreamVByte-4 compressed CSR rows ([`INCOMPAT_FLAG_COMPRESSED_CSR`]).
+    pub compressed_csr: bool,
     /// Checksum algorithm used by section directory entries and the header/directory integrity checksum.
     pub checksum_algo: ChecksumAlgo,
     /// Verified header+directory integrity checksum.
@@ -419,6 +468,37 @@ pub fn write_snapshot_to_vec_with_options(snapshot: &Snapshot, opts: PackOptions
 }
 
 const HOT_COL_MANIFEST_VERSION: u32 = 1;
+const GRAPH_STATS_VERSION: u32 = 1;
+const GRAPH_STATS_BYTES: usize = 16;
+
+pub(crate) fn encode_graph_stats(min_explicit_weight: f64) -> [u8; GRAPH_STATS_BYTES] {
+    let mut out = [0u8; GRAPH_STATS_BYTES];
+    out[0..4].copy_from_slice(&GRAPH_STATS_VERSION.to_le_bytes());
+    out[4..8].copy_from_slice(&0u32.to_le_bytes());
+    let stored =
+        if min_explicit_weight.is_finite() && min_explicit_weight > 0.0 { min_explicit_weight } else { f64::NAN };
+    out[8..16].copy_from_slice(&stored.to_le_bytes());
+    out
+}
+
+fn decode_graph_stats(bytes: &[u8]) -> io::Result<Option<f64>> {
+    let bad = |msg: &str| io::Error::new(ErrorKind::InvalidData, format!("graph.stats: {msg}"));
+    if bytes.len() != GRAPH_STATS_BYTES {
+        return Err(bad("invalid payload length (expected 16 bytes)"));
+    }
+    let version = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    if version != GRAPH_STATS_VERSION {
+        return Err(io::Error::new(ErrorKind::InvalidData, format!("graph.stats: unsupported version {version}")));
+    }
+    let w = f64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    if w.is_nan() {
+        Ok(None)
+    } else if w.is_finite() && w > 0.0 {
+        Ok(Some(w))
+    } else {
+        Err(bad("invalid non-positive or infinite min_explicit_weight"))
+    }
+}
 
 fn encode_named_hot_cols(cols: &[NamedHotCol]) -> (Vec<u8>, Vec<u8>) {
     let mut manifest = Vec::new();
@@ -545,11 +625,15 @@ pub(crate) fn encode_header_and_directory(
     (buf, meta_end)
 }
 
-/// Describe one section whose payload is either an in-memory slice or a temporary file on disk,
-/// used by the disk-spilling external CSR builder to stream finalized snapshots with O(1) RAM.
+/// Describe one section whose payload is either an in-memory slice, a file on disk,
+/// a temporary sidecar file (unlinked immediately after appending), or a byte range inside an
+/// existing snapshot file, used to stream finalized snapshots with O(1) RAM.
+#[allow(dead_code)]
 pub(crate) enum StreamingSectionSource<'a> {
     Bytes(&'a [u8]),
     File(&'a Path),
+    TempFile(&'a Path),
+    FileRange { path: &'a Path, offset: u64, byte_len: u64 },
 }
 
 pub(crate) struct StreamingSectionSpec<'a> {
@@ -561,9 +645,346 @@ pub(crate) struct StreamingSectionSpec<'a> {
     pub source: StreamingSectionSource<'a>,
 }
 
+/// Single-pass `RGRAPH01` streaming snapshot writer with `seek(0)` header backfill.
+///
+/// Reserves `align_up(meta_end, 64)` zero bytes at offset 0 of the sibling `.tmp` file, streams
+/// sections straight into `.tmp` (including inline checksummed sections with zero temp files, and
+/// immediate unlinking of temp sidecars), then seeks back to offset 0 to write the finalized
+/// header, section directory, and `header_dir_checksum` before atomic rename.
+pub(crate) struct StreamingSnapshotWriter {
+    out_path: PathBuf,
+    tmp_path: PathBuf,
+    w: Option<BufWriter<File>>,
+    copy_buf: Vec<u8>,
+    header_flags: u32,
+    checksum_algo: ChecksumAlgo,
+    dataset_len: usize,
+    max_sections: usize,
+    reserved_header_bytes: u64,
+    written: u64,
+    entries: Vec<SectionEntry>,
+    committed: bool,
+}
+
+impl Drop for StreamingSnapshotWriter {
+    fn drop(&mut self) {
+        self.w = None;
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+/// Active inline section writer streaming bytes directly into `.tmp` with on-the-fly checksumming.
+pub(crate) struct InlineSectionWriter<'a> {
+    parent: &'a mut StreamingSnapshotWriter,
+    kind: SectionKind,
+    elem_size: u32,
+    start_offset: u64,
+    crc_state: u32,
+    fnv_state: u64,
+    bytes_written: u64,
+}
+
+impl InlineSectionWriter<'_> {
+    #[inline]
+    pub(crate) fn write_bytes(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref mut w) = self.parent.w {
+            w.write_all(data)?;
+        }
+        match self.parent.checksum_algo {
+            ChecksumAlgo::Crc32c => self.crc_state = crc32c_update(self.crc_state, data),
+            ChecksumAlgo::Fnv1a64 => self.fnv_state = fnv1a_64_update(self.fnv_state, data),
+        }
+        self.bytes_written += data.len() as u64;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, elem_len: u64) -> u64 {
+        let checksum = match self.parent.checksum_algo {
+            ChecksumAlgo::Crc32c => u64::from(self.crc_state),
+            ChecksumAlgo::Fnv1a64 => self.fnv_state,
+        };
+        let flags = if self.kind.is_optional() { SECTION_OPTIONAL } else { 0 };
+        self.parent.written = self.start_offset + self.bytes_written;
+        self.parent.entries.push(SectionEntry {
+            kind: self.kind,
+            elem_size: self.elem_size,
+            offset: self.start_offset,
+            elem_len,
+            checksum,
+            flags,
+        });
+        self.bytes_written
+    }
+}
+
+impl StreamingSnapshotWriter {
+    pub(crate) fn create(
+        out_path: &Path,
+        dataset_len: usize,
+        header_flags: u32,
+        checksum_algo: ChecksumAlgo,
+        max_sections: usize,
+    ) -> io::Result<Self> {
+        if max_sections > MAX_SECTION_COUNT {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("section count {max_sections} exceeds maximum {MAX_SECTION_COUNT}"),
+            ));
+        }
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.{}.{seq}.tmp",
+            out_path.file_name().and_then(|s| s.to_str()).unwrap_or("snapshot"),
+            std::process::id()
+        );
+        let tmp_path = out_path.with_file_name(tmp_name);
+
+        let header_end = align_up((HEADER_FIXED_BYTES + dataset_len) as u64, 8);
+        let dir_end = header_end + (max_sections * DIR_ENTRY_BYTES) as u64;
+        let meta_end = dir_end + 8;
+        let reserved_header_bytes = align_up(meta_end, SECTION_ALIGN);
+
+        let file = File::create(&tmp_path)?;
+        let mut w = BufWriter::with_capacity(1 << 20, file);
+        if let Err(e) = write_zeros(&mut w, reserved_header_bytes as usize) {
+            drop(w);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        Ok(Self {
+            out_path: out_path.to_path_buf(),
+            tmp_path,
+            w: Some(w),
+            copy_buf: vec![0u8; 1 << 20],
+            header_flags,
+            checksum_algo,
+            dataset_len,
+            max_sections,
+            reserved_header_bytes,
+            written: reserved_header_bytes,
+            entries: Vec::with_capacity(max_sections),
+            committed: false,
+        })
+    }
+
+    fn align_cursor(&mut self) -> io::Result<u64> {
+        let aligned = align_up(self.written, SECTION_ALIGN);
+        if aligned > self.written {
+            if let Some(ref mut w) = self.w {
+                write_zeros(w, (aligned - self.written) as usize)?;
+            }
+            self.written = aligned;
+        }
+        Ok(self.written)
+    }
+
+    pub(crate) fn begin_inline_section(
+        &mut self,
+        kind: SectionKind,
+        elem_size: u32,
+    ) -> io::Result<InlineSectionWriter<'_>> {
+        let start_offset = self.align_cursor()?;
+        Ok(InlineSectionWriter {
+            parent: self,
+            kind,
+            elem_size,
+            start_offset,
+            crc_state: 0,
+            fnv_state: FNV1A_64_OFFSET,
+            bytes_written: 0,
+        })
+    }
+
+    pub(crate) fn write_bytes_section(
+        &mut self,
+        kind: SectionKind,
+        elem_size: u32,
+        elem_len: u64,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let offset = self.align_cursor()?;
+        let checksum = self.checksum_algo.hash(bytes);
+        if let Some(ref mut w) = self.w {
+            w.write_all(bytes)?;
+        }
+        self.written += bytes.len() as u64;
+        let flags = if kind.is_optional() { SECTION_OPTIONAL } else { 0 };
+        self.entries.push(SectionEntry { kind, elem_size, offset, elem_len, checksum, flags });
+        Ok(())
+    }
+
+    pub(crate) fn write_file_section(
+        &mut self,
+        kind: SectionKind,
+        elem_size: u32,
+        elem_len: u64,
+        byte_len: u64,
+        checksum: u64,
+        path: &Path,
+        unlink_after: bool,
+    ) -> io::Result<()> {
+        let offset = self.align_cursor()?;
+        let mut copied = 0u64;
+        {
+            let mut src = File::open(path)?;
+            let w = self.w.as_mut().expect("writer active");
+            loop {
+                let n = src.read(&mut self.copy_buf)?;
+                if n == 0 {
+                    break;
+                }
+                w.write_all(&self.copy_buf[..n])?;
+                copied += n as u64;
+            }
+        }
+        if unlink_after {
+            let _ = fs::remove_file(path);
+        }
+        if copied != byte_len {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("streaming section {} size mismatch: expected {byte_len}, copied {copied}", kind.name()),
+            ));
+        }
+        self.written += copied;
+        let flags = if kind.is_optional() { SECTION_OPTIONAL } else { 0 };
+        self.entries.push(SectionEntry { kind, elem_size, offset, elem_len, checksum, flags });
+        Ok(())
+    }
+
+    pub(crate) fn write_spec(&mut self, sec: &StreamingSectionSpec<'_>) -> io::Result<()> {
+        match sec.source {
+            StreamingSectionSource::Bytes(slice) => {
+                if slice.len() as u64 != sec.byte_len {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "streaming section {} size mismatch: expected {}, got {}",
+                            sec.kind.name(),
+                            sec.byte_len,
+                            slice.len()
+                        ),
+                    ));
+                }
+                let offset = self.align_cursor()?;
+                if let Some(ref mut w) = self.w {
+                    w.write_all(slice)?;
+                }
+                self.written += slice.len() as u64;
+                let flags = if sec.kind.is_optional() { SECTION_OPTIONAL } else { 0 };
+                self.entries.push(SectionEntry {
+                    kind: sec.kind,
+                    elem_size: sec.elem_size,
+                    offset,
+                    elem_len: sec.elem_len,
+                    checksum: sec.checksum,
+                    flags,
+                });
+                Ok(())
+            }
+            StreamingSectionSource::File(path) => {
+                self.write_file_section(sec.kind, sec.elem_size, sec.elem_len, sec.byte_len, sec.checksum, path, false)
+            }
+            StreamingSectionSource::TempFile(path) => {
+                self.write_file_section(sec.kind, sec.elem_size, sec.elem_len, sec.byte_len, sec.checksum, path, true)
+            }
+            StreamingSectionSource::FileRange { path, offset: src_off, byte_len } => {
+                if byte_len != sec.byte_len {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "streaming section {} range mismatch: expected {}, got {}",
+                            sec.kind.name(),
+                            sec.byte_len,
+                            byte_len
+                        ),
+                    ));
+                }
+                let dst_offset = self.align_cursor()?;
+                if byte_len > 0 {
+                    let mut src = File::open(path)?;
+                    src.seek(SeekFrom::Start(src_off))?;
+                    let w = self.w.as_mut().expect("writer active");
+                    let mut rem = byte_len;
+                    while rem > 0 {
+                        let want = rem.min(self.copy_buf.len() as u64) as usize;
+                        let n = src.read(&mut self.copy_buf[..want])?;
+                        if n == 0 {
+                            return Err(io::Error::new(
+                                ErrorKind::UnexpectedEof,
+                                format!("unexpected EOF while copying section {}", sec.kind.name()),
+                            ));
+                        }
+                        w.write_all(&self.copy_buf[..n])?;
+                        rem -= n as u64;
+                        self.written += n as u64;
+                    }
+                }
+                let flags = if sec.kind.is_optional() { SECTION_OPTIONAL } else { 0 };
+                self.entries.push(SectionEntry {
+                    kind: sec.kind,
+                    elem_size: sec.elem_size,
+                    offset: dst_offset,
+                    elem_len: sec.elem_len,
+                    checksum: sec.checksum,
+                    flags,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self, provenance: &Provenance) -> io::Result<u64> {
+        if self.entries.len() > self.max_sections {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("emitted {} sections, exceeding reserved {}", self.entries.len(), self.max_sections),
+            ));
+        }
+        if provenance.dataset.len() != self.dataset_len {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "dataset length changed after StreamingSnapshotWriter::create",
+            ));
+        }
+        let total_bytes = self.align_cursor()?;
+        let (hdr_buf, _) =
+            encode_header_and_directory(self.header_flags, provenance, &self.entries, self.checksum_algo);
+        if hdr_buf.len() as u64 > self.reserved_header_bytes {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "finalized RGRAPH01 header exceeds reserved header region",
+            ));
+        }
+        let mut w = self.w.take().expect("writer active");
+        w.flush()?;
+        let mut file = w.into_inner().map_err(io::IntoInnerError::into_error)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&hdr_buf)?;
+        file.sync_all()?;
+        drop(file);
+
+        fs::rename(&self.tmp_path, &self.out_path)?;
+        self.committed = true;
+        Ok(total_bytes)
+    }
+}
+
 /// Atomically stream a complete `RGRAPH01` snapshot from pre-checksummed section sources
-/// (in-memory slices and/or spilled files on disk) to `out_path` using a bounded copy buffer.
-#[allow(clippy::too_many_lines)]
+/// (in-memory slices and/or spilled files on disk) to `out_path` using single-pass `seek(0)`
+/// header backfill and a bounded copy buffer.
+#[allow(dead_code)]
 pub(crate) fn write_streaming_snapshot(
     out_path: &Path,
     provenance: &Provenance,
@@ -571,120 +992,31 @@ pub(crate) fn write_streaming_snapshot(
     opts: PackOptions,
     sections: &[StreamingSectionSpec<'_>],
 ) -> io::Result<u64> {
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+    let mut header_flags = if sorted_csr { COMPAT_FLAG_SORTED_CSR } else { 0u32 };
+    if opts.checksum == ChecksumAlgo::Crc32c {
+        header_flags |= COMPAT_FLAG_CHECKSUM_CRC32C;
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.{}.{seq}.tmp",
-        out_path.file_name().and_then(|s| s.to_str()).unwrap_or("snapshot"),
-        std::process::id()
-    );
-    let tmp_path = out_path.with_file_name(tmp_name);
+    write_streaming_snapshot_with_flags(out_path, provenance, header_flags, opts.checksum, sections)
+}
 
-    let result = (|| -> io::Result<u64> {
-        let dataset_bytes = provenance.dataset.as_bytes();
-        let header_end = align_up((HEADER_FIXED_BYTES + dataset_bytes.len()) as u64, 8);
-        let dir_end = header_end + (sections.len() * DIR_ENTRY_BYTES) as u64;
-        let meta_end = dir_end + 8;
-        let mut cursor = align_up(meta_end, SECTION_ALIGN);
-        let mut entries = Vec::with_capacity(sections.len());
-        for sec in sections {
-            let offset = cursor;
-            let flags = if sec.kind.is_optional() { SECTION_OPTIONAL } else { 0 };
-            entries.push(SectionEntry {
-                kind: sec.kind,
-                elem_size: sec.elem_size,
-                offset,
-                elem_len: sec.elem_len,
-                checksum: sec.checksum,
-                flags,
-            });
-            cursor = align_up(offset + sec.byte_len, SECTION_ALIGN);
-        }
-
-        let mut header_flags = if sorted_csr { COMPAT_FLAG_SORTED_CSR } else { 0u32 };
-        if opts.checksum == ChecksumAlgo::Crc32c {
-            header_flags |= COMPAT_FLAG_CHECKSUM_CRC32C;
-        }
-        let (hdr_buf, mut written) = encode_header_and_directory(header_flags, provenance, &entries, opts.checksum);
-
-        let file = File::create(&tmp_path)?;
-        let mut w = BufWriter::with_capacity(1 << 20, file);
-        w.write_all(&hdr_buf)?;
-
-        let mut copy_buf = vec![0u8; 1 << 20];
-        for (sec, entry) in sections.iter().zip(&entries) {
-            if entry.offset > written {
-                write_zeros(&mut w, (entry.offset - written) as usize)?;
-                written = entry.offset;
-            }
-            match sec.source {
-                StreamingSectionSource::Bytes(slice) => {
-                    if slice.len() as u64 != sec.byte_len {
-                        return Err(io::Error::new(
-                            ErrorKind::InvalidData,
-                            format!(
-                                "streaming section {} size mismatch: expected {}, got {}",
-                                sec.kind.name(),
-                                sec.byte_len,
-                                slice.len()
-                            ),
-                        ));
-                    }
-                    w.write_all(slice)?;
-                    written += slice.len() as u64;
-                }
-                StreamingSectionSource::File(path) => {
-                    let mut src = File::open(path)?;
-                    let mut copied = 0u64;
-                    loop {
-                        let n = src.read(&mut copy_buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        w.write_all(&copy_buf[..n])?;
-                        copied += n as u64;
-                    }
-                    if copied != sec.byte_len {
-                        return Err(io::Error::new(
-                            ErrorKind::InvalidData,
-                            format!(
-                                "streaming section {} size mismatch: expected {}, copied {}",
-                                sec.kind.name(),
-                                sec.byte_len,
-                                copied
-                            ),
-                        ));
-                    }
-                    written += copied;
-                }
-            }
-        }
-        if cursor > written {
-            write_zeros(&mut w, (cursor - written) as usize)?;
-            written = cursor;
-        }
-        w.flush()?;
-        w.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
-        Ok(written)
-    })();
-
-    match result {
-        Ok(total_bytes) => {
-            if let Err(e) = fs::rename(&tmp_path, out_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(e);
-            }
-            Ok(total_bytes)
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
-            Err(e)
-        }
+fn write_streaming_snapshot_with_flags(
+    out_path: &Path,
+    provenance: &Provenance,
+    header_flags: u32,
+    checksum_algo: ChecksumAlgo,
+    sections: &[StreamingSectionSpec<'_>],
+) -> io::Result<u64> {
+    let mut writer = StreamingSnapshotWriter::create(
+        out_path,
+        provenance.dataset.len(),
+        header_flags,
+        checksum_algo,
+        sections.len(),
+    )?;
+    for sec in sections {
+        writer.write_spec(sec)?;
     }
+    writer.finish(provenance)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -693,9 +1025,9 @@ fn write_snapshot_to_writer<W: Write>(snapshot: &Snapshot, w: &mut W, opts: Pack
     let schema_bytes = snapshot.schema.to_bytes();
     let algo = opts.checksum;
 
-    let (off, adj, etype, arc_weights, degree, label, penalty) = snapshot.graph.raw_parts();
+    let (arc_weights, degree, label, penalty) = snapshot.graph.raw_node_and_weight_parts();
+    let emit_penalty: &[f32] = if snapshot.schema.degree_penalty_alpha == 0.0 { &[] } else { penalty };
     let (arc_timestamps, arc_amounts, node_hot_codes, node_hot_scores) = snapshot.graph.raw_hot_parts();
-    let (off_bytes, off_elem_size, off_elem_len) = off.as_section_bytes();
     let (key_blob, key_off, key_hashes, key_nodes, name_blob, name_off) = snapshot.raw_key_and_name_parts();
     let (na_dict, na_nodes, na_names, na_tags, na_values) = snapshot.node_attrs.raw_parts();
     let (na_dict_blob, na_dict_off) = na_dict.raw_parts();
@@ -718,21 +1050,59 @@ fn write_snapshot_to_writer<W: Write>(snapshot: &Snapshot, w: &mut W, opts: Pack
     } else {
         &[]
     };
+    let built_key_radix: Vec<u64> = if snapshot.graph.node_count() >= KEY_RADIX_MIN_NODES
+        && !key_hashes.is_empty()
+        && snapshot.raw_key_radix().is_empty()
+    {
+        build_key_radix(key_hashes)
+    } else {
+        Vec::new()
+    };
+    let key_radix_slice: &[u64] =
+        if snapshot.raw_key_radix().is_empty() { &built_key_radix } else { snapshot.raw_key_radix() };
+    let graph_stats_bytes = encode_graph_stats(snapshot.graph.min_explicit_weight());
 
-    let mut sections = vec![
-        PendingSection::from_slice(SectionKind::SchemaBlob, &schema_bytes),
-        PendingSection {
-            kind: SectionKind::CsrOff,
-            elem_size: off_elem_size,
-            elem_len: off_elem_len,
-            bytes: off_bytes,
-        },
-        PendingSection::from_slice(SectionKind::CsrAdj, adj),
-        PendingSection::from_slice(SectionKind::CsrEtype, etype),
+    let mut sections = Vec::with_capacity(36);
+    sections.push(PendingSection::from_slice(SectionKind::SchemaBlob, &schema_bytes));
+    let is_compressed = match snapshot.graph.csr_storage() {
+        CsrStorage::Flat { off, adj, etype } => {
+            let (off_bytes, off_elem_size, off_elem_len) = off.as_section_bytes();
+            sections.push(PendingSection {
+                kind: SectionKind::CsrOff,
+                elem_size: off_elem_size,
+                elem_len: off_elem_len,
+                bytes: off_bytes,
+            });
+            sections.push(PendingSection::from_slice(SectionKind::CsrAdj, adj));
+            sections.push(PendingSection::from_slice(SectionKind::CsrEtype, etype));
+            false
+        }
+        CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+            if let Some(ao) = arc_off {
+                let (ao_bytes, ao_elem_size, ao_elem_len) = ao.as_section_bytes();
+                sections.push(PendingSection {
+                    kind: SectionKind::CsrOff,
+                    elem_size: ao_elem_size,
+                    elem_len: ao_elem_len,
+                    bytes: ao_bytes,
+                });
+            }
+            let (bo_bytes, bo_elem_size, bo_elem_len) = byte_off.as_section_bytes();
+            sections.push(PendingSection {
+                kind: SectionKind::CsrCompOff,
+                elem_size: bo_elem_size,
+                elem_len: bo_elem_len,
+                bytes: bo_bytes,
+            });
+            sections.push(PendingSection::from_slice(SectionKind::CsrCompData, data));
+            true
+        }
+    };
+    sections.extend([
         PendingSection::from_slice(SectionKind::CsrArcWeights, arc_weights),
         PendingSection::from_slice(SectionKind::NodeDegree, degree),
         PendingSection::from_slice(SectionKind::NodeLabel, label),
-        PendingSection::from_slice(SectionKind::NodePenalty, penalty),
+        PendingSection::from_slice(SectionKind::NodePenalty, emit_penalty),
         PendingSection::from_slice(SectionKind::KeyBlob, key_blob),
         PendingSection::from_slice(SectionKind::KeyOff, key_off),
         PendingSection::from_slice(SectionKind::KeyHashes, key_hashes),
@@ -752,7 +1122,7 @@ fn write_snapshot_to_writer<W: Write>(snapshot: &Snapshot, w: &mut W, opts: Pack
         PendingSection::from_slice(SectionKind::EdgeAttrNames, ea_names),
         PendingSection::from_slice(SectionKind::EdgeAttrTags, ea_tags),
         PendingSection::from_slice(SectionKind::EdgeAttrValues, ea_values),
-    ];
+    ]);
     if !arc_timestamps.is_empty() {
         sections.push(PendingSection::from_slice(SectionKind::CsrArcTimestamps, arc_timestamps));
     }
@@ -772,6 +1142,10 @@ fn write_snapshot_to_writer<W: Write>(snapshot: &Snapshot, w: &mut W, opts: Pack
     if !label_index_bytes.is_empty() {
         sections.push(PendingSection::from_slice(SectionKind::LabelIndex, label_index_bytes));
     }
+    if !key_radix_slice.is_empty() {
+        sections.push(PendingSection::from_slice(SectionKind::KeyRadixIndex, key_radix_slice));
+    }
+    sections.push(PendingSection::from_slice(SectionKind::GraphStats, &graph_stats_bytes));
 
     let dataset_bytes = snapshot.provenance.dataset.as_bytes();
     let header_end = align_up((HEADER_FIXED_BYTES + dataset_bytes.len()) as u64, 8);
@@ -834,7 +1208,10 @@ fn write_snapshot_to_writer<W: Write>(snapshot: &Snapshot, w: &mut W, opts: Pack
         cursor = align_up(offset + sec.bytes.len() as u64, SECTION_ALIGN);
     }
 
-    let mut header_flags = if snapshot.graph.is_sorted_csr() { COMPAT_FLAG_SORTED_CSR } else { 0u32 };
+    let mut header_flags = if snapshot.graph.is_sorted_csr() || is_compressed { COMPAT_FLAG_SORTED_CSR } else { 0u32 };
+    if is_compressed {
+        header_flags |= INCOMPAT_FLAG_COMPRESSED_CSR;
+    }
     if algo == ChecksumAlgo::Crc32c {
         header_flags |= COMPAT_FLAG_CHECKSUM_CRC32C;
     }
@@ -917,15 +1294,24 @@ impl<'a> Backing<'a> {
 
 /// Map an `RGRAPH01` snapshot file zero-copy from disk without verifying section checksums.
 ///
-/// The header + section directory integrity checksum is always verified.
+/// Uses [`VerifyMode::Structural`] (header+directory checksum plus structural safety invariants).
 /// When compiled without the `mmap` feature, reads the file into a shared byte buffer instead.
 pub fn open_snapshot(path: impl AsRef<Path>) -> io::Result<Snapshot> {
-    open_snapshot_verified(path, false)
+    open_snapshot_with_options(path, OpenOptions { verify: VerifyMode::Structural })
 }
 
 /// Map an `RGRAPH01` snapshot file zero-copy from disk, optionally verifying section
 /// checksums (CRC32C or FNV-1a) and full CSR/index/attribute structural integrity.
 pub fn open_snapshot_verified(path: impl AsRef<Path>, verify_checksums: bool) -> io::Result<Snapshot> {
+    let verify = if verify_checksums { VerifyMode::Full } else { VerifyMode::Structural };
+    open_snapshot_with_options(path, OpenOptions { verify })
+}
+
+/// Map an `RGRAPH01` snapshot file zero-copy from disk using custom [`OpenOptions`].
+///
+/// With [`VerifyMode::HeaderOnly`], skips all full-array scans so opening trusted immutable
+/// snapshots completes in `< 1 ms` regardless of graph size.
+pub fn open_snapshot_with_options(path: impl AsRef<Path>, opts: OpenOptions) -> io::Result<Snapshot> {
     let path = path.as_ref();
     #[cfg(feature = "mmap")]
     {
@@ -940,13 +1326,13 @@ pub fn open_snapshot_verified(path: impl AsRef<Path>, verify_checksums: bool) ->
             parsed.header_flags,
             parsed.provenance,
             &parsed.sections,
-            verify_checksums,
+            opts.verify,
         )
     }
     #[cfg(not(feature = "mmap"))]
     {
         let bytes = fs::read(path)?;
-        open_snapshot_from_vec(bytes, verify_checksums)
+        open_snapshot_from_vec_with_options(bytes, opts)
     }
 }
 
@@ -956,6 +1342,14 @@ pub fn open_snapshot_verified(path: impl AsRef<Path>, verify_checksums: bool) ->
 /// making it suitable for `wasm32-unknown-unknown`, embedded blobs, and FFI byte buffers.
 #[allow(clippy::needless_pass_by_value)]
 pub fn open_snapshot_from_bytes(bytes: Arc<[u8]>, verify: bool) -> io::Result<Snapshot> {
+    let mode = if verify { VerifyMode::Full } else { VerifyMode::Structural };
+    open_snapshot_from_bytes_with_options(bytes, OpenOptions { verify: mode })
+}
+
+/// Open an `RGRAPH01` snapshot directly from an in-memory shared byte buffer (`Arc<[u8]>`)
+/// using custom [`OpenOptions`].
+#[allow(clippy::needless_pass_by_value)]
+pub fn open_snapshot_from_bytes_with_options(bytes: Arc<[u8]>, opts: OpenOptions) -> io::Result<Snapshot> {
     let parsed = parse_header(&bytes)?;
     load_snapshot_from_backing(
         Backing::Shared(&bytes),
@@ -963,7 +1357,7 @@ pub fn open_snapshot_from_bytes(bytes: Arc<[u8]>, verify: bool) -> io::Result<Sn
         parsed.header_flags,
         parsed.provenance,
         &parsed.sections,
-        verify,
+        opts.verify,
     )
 }
 
@@ -971,6 +1365,12 @@ pub fn open_snapshot_from_bytes(bytes: Arc<[u8]>, verify: bool) -> io::Result<Sn
 /// buffer into an `Arc<[u8]>`, avoiding a 2x peak memory spike on memory-constrained targets
 /// such as `wasm32-unknown-unknown`.
 pub fn open_snapshot_from_vec(bytes: Vec<u8>, verify: bool) -> io::Result<Snapshot> {
+    let mode = if verify { VerifyMode::Full } else { VerifyMode::Structural };
+    open_snapshot_from_vec_with_options(bytes, OpenOptions { verify: mode })
+}
+
+/// Open an `RGRAPH01` snapshot directly from an owned `Vec<u8>` using custom [`OpenOptions`].
+pub fn open_snapshot_from_vec_with_options(bytes: Vec<u8>, opts: OpenOptions) -> io::Result<Snapshot> {
     let shared = Arc::new(bytes);
     let parsed = parse_header(&shared)?;
     load_snapshot_from_backing(
@@ -979,7 +1379,7 @@ pub fn open_snapshot_from_vec(bytes: Vec<u8>, verify: bool) -> io::Result<Snapsh
         parsed.header_flags,
         parsed.provenance,
         &parsed.sections,
-        verify,
+        opts.verify,
     )
 }
 
@@ -990,6 +1390,7 @@ pub fn inspect_snapshot_bytes(bytes: &[u8], verify_checksums: bool) -> io::Resul
         let shared: Arc<[u8]> = Arc::from(bytes);
         let parsed = parse_header(&shared)?;
         let sorted_csr = (parsed.header_flags & COMPAT_FLAG_SORTED_CSR) != 0;
+        let compressed_csr = (parsed.header_flags & INCOMPAT_FLAG_COMPRESSED_CSR) != 0;
         let checksum_algo = ChecksumAlgo::from_header_flags(parsed.header_flags);
         let snap = load_snapshot_from_backing(
             Backing::Shared(&shared),
@@ -997,7 +1398,7 @@ pub fn inspect_snapshot_bytes(bytes: &[u8], verify_checksums: bool) -> io::Resul
             parsed.header_flags,
             parsed.provenance.clone(),
             &parsed.sections,
-            true,
+            VerifyMode::Full,
         )?;
         let has_label_index = snap.has_label_index();
         let named_hot_cols = snap.graph.named_hot_cols().iter().map(NamedHotCol::meta).collect();
@@ -1008,6 +1409,7 @@ pub fn inspect_snapshot_bytes(bytes: &[u8], verify_checksums: bool) -> io::Resul
             schema: snap.schema,
             sections: parsed.sections,
             sorted_csr,
+            compressed_csr,
             checksum_algo,
             header_checksum: parsed.header_checksum,
             has_label_index,
@@ -1016,6 +1418,7 @@ pub fn inspect_snapshot_bytes(bytes: &[u8], verify_checksums: bool) -> io::Resul
     }
     let parsed = parse_header(bytes)?;
     let sorted_csr = (parsed.header_flags & COMPAT_FLAG_SORTED_CSR) != 0;
+    let compressed_csr = (parsed.header_flags & INCOMPAT_FLAG_COMPRESSED_CSR) != 0;
     let checksum_algo = ChecksumAlgo::from_header_flags(parsed.header_flags);
     let schema_entry = parsed
         .sections
@@ -1038,11 +1441,23 @@ pub fn inspect_snapshot_bytes(bytes: &[u8], verify_checksums: bool) -> io::Resul
         schema,
         sections: parsed.sections,
         sorted_csr,
+        compressed_csr,
         checksum_algo,
         header_checksum: parsed.header_checksum,
         has_label_index,
         named_hot_cols,
     })
+}
+
+fn read_csr_off_region(backing: Backing<'_>, entry: SectionEntry) -> io::Result<CsrOff> {
+    match entry.elem_size {
+        4 => Ok(CsrOff::U32(backing.region::<u32>(entry)?)),
+        8 => Ok(CsrOff::U64(backing.region::<ArcId>(entry)?)),
+        other => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("unsupported {} element size {other} (expected 4 or 8)", entry.kind.name()),
+        )),
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1052,14 +1467,17 @@ fn load_snapshot_from_backing(
     header_flags: u32,
     provenance: Provenance,
     entries: &[SectionEntry],
-    verify: bool,
+    verify_mode: VerifyMode,
 ) -> io::Result<Snapshot> {
     let raw = backing.as_slice();
     if format_version != FORMAT_VERSION {
         return Err(io::Error::new(ErrorKind::InvalidData, format!("unsupported snapshot version {format_version}")));
     }
 
-    if verify {
+    let full_verify = verify_mode == VerifyMode::Full;
+    let structural_verify = verify_mode != VerifyMode::HeaderOnly;
+
+    if full_verify {
         let checksum_algo = ChecksumAlgo::from_header_flags(header_flags);
         verify_sections_parallel(raw, entries, checksum_algo)?;
     }
@@ -1074,20 +1492,30 @@ fn load_snapshot_from_backing(
     let schema_entry = find(SectionKind::SchemaBlob)?;
     let schema = Schema::from_bytes(section_slice(raw, schema_entry)?)?;
 
-    let off_entry = find(SectionKind::CsrOff)?;
-    let off = match off_entry.elem_size {
-        4 => crate::graph::CsrOff::U32(backing.region::<u32>(off_entry)?),
-        8 => crate::graph::CsrOff::U64(backing.region::<ArcId>(off_entry)?),
-        other => {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                format!("unsupported csr.off element size {other} (expected 4 or 8)"),
-            ));
+    let graph_stats_min_weight: Option<Option<f64>> = match find_opt(SectionKind::GraphStats) {
+        Some(e) if e.elem_len > 0 => {
+            if e.elem_size != 1 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("graph.stats element size mismatch: file has {}, expected 1", e.elem_size),
+                ));
+            }
+            Some(decode_graph_stats(section_slice(raw, e)?)?)
         }
+        _ => None,
     };
-    let adj = backing.region::<NodeId>(find(SectionKind::CsrAdj)?)?;
-    let etype = backing.region::<u8>(find(SectionKind::CsrEtype)?)?;
-    let arc_weights = backing.region::<f32>(find(SectionKind::CsrArcWeights)?)?;
+
+    let compressed_csr = (header_flags & INCOMPAT_FLAG_COMPRESSED_CSR) != 0;
+    let sorted_csr = (header_flags & COMPAT_FLAG_SORTED_CSR) != 0 || compressed_csr;
+
+    let arc_weights = if compressed_csr {
+        match find_opt(SectionKind::CsrArcWeights) {
+            Some(e) => backing.region::<f32>(e)?,
+            None => Region::default(),
+        }
+    } else {
+        backing.region::<f32>(find(SectionKind::CsrArcWeights)?)?
+    };
     let arc_timestamps = match find_opt(SectionKind::CsrArcTimestamps) {
         Some(e) => backing.region::<i64>(e)?,
         None => Region::default(),
@@ -1096,9 +1524,15 @@ fn load_snapshot_from_backing(
         Some(e) => backing.region::<f64>(e)?,
         None => Region::default(),
     };
-    let degree = backing.region::<u32>(find(SectionKind::NodeDegree)?)?;
+    let degree = match find_opt(SectionKind::NodeDegree) {
+        Some(e) => backing.region::<u32>(e)?,
+        None => Region::default(),
+    };
     let label = backing.region::<u8>(find(SectionKind::NodeLabel)?)?;
-    let penalty = backing.region::<f32>(find(SectionKind::NodePenalty)?)?;
+    let penalty = match find_opt(SectionKind::NodePenalty) {
+        Some(e) => backing.region::<f32>(e)?,
+        None => Region::default(),
+    };
     let node_hot_codes = match find_opt(SectionKind::NodeHotCodes) {
         Some(e) => backing.region::<u32>(e)?,
         None => Region::default(),
@@ -1112,58 +1546,116 @@ fn load_snapshot_from_backing(
     let Some(expected_off_len) = expected_nodes.checked_add(1) else {
         return Err(io::Error::new(ErrorKind::InvalidData, "snapshot node_count overflows address space"));
     };
-    if off.len() != expected_off_len
-        || (!degree.is_empty() && degree.len() != expected_nodes)
+
+    if (!degree.is_empty() && degree.len() != expected_nodes)
         || label.len() != expected_nodes
-        || penalty.len() != expected_nodes
-        || adj.len() != etype.len()
-        || (!arc_weights.is_empty() && arc_weights.len() != adj.len())
-        || (!arc_timestamps.is_empty() && arc_timestamps.len() != adj.len())
-        || (!arc_amounts.is_empty() && arc_amounts.len() != adj.len())
+        || (!penalty.is_empty() && penalty.len() != expected_nodes)
         || (!node_hot_codes.is_empty() && node_hot_codes.len() != expected_nodes)
         || (!node_hot_scores.is_empty() && node_hot_scores.len() != expected_nodes)
-        || off.get(0) != 0
-        || off.get(expected_nodes) != adj.len() as u64
     {
-        return Err(io::Error::new(ErrorKind::InvalidData, "corrupted CSR dimensions in snapshot"));
+        return Err(io::Error::new(ErrorKind::InvalidData, "corrupted node array dimensions in snapshot"));
     }
 
-    let sorted_csr = (header_flags & COMPAT_FLAG_SORTED_CSR) != 0;
-
-    // Always validate structural safety invariants that would otherwise panic during query
-    // execution, even when `verify == false` skips section checksums.
-    if !off.is_monotonic() {
-        return Err(io::Error::new(ErrorKind::InvalidData, "non-monotonic CSR offsets in snapshot"));
-    }
     let max_et = schema.edge_types.len() as u8;
-    for (&v, &code) in adj.iter().zip(etype.iter()) {
-        if (v as usize) >= expected_nodes {
-            return Err(io::Error::new(ErrorKind::InvalidData, "out-of-bounds node id in CSR adjacency"));
+    let (csr, arc_count, has_arc_off) = if compressed_csr {
+        let byte_off = read_csr_off_region(backing, find(SectionKind::CsrCompOff)?)?;
+        let comp_data = backing.region::<u8>(find(SectionKind::CsrCompData)?)?;
+        let arc_off = match find_opt(SectionKind::CsrOff) {
+            Some(e) if e.elem_len > 0 => Some(read_csr_off_region(backing, e)?),
+            _ => None,
+        };
+        if byte_off.len() != expected_off_len
+            || byte_off.get(0) != 0
+            || byte_off.get(expected_nodes) != comp_data.len() as u64
+        {
+            return Err(io::Error::new(ErrorKind::InvalidData, "corrupted compressed CSR dimensions in snapshot"));
         }
-        if (code & crate::graph::TYPE_MASK) >= max_et {
-            return Err(io::Error::new(ErrorKind::InvalidData, "out-of-bounds edge type id in CSR etype"));
+        if let Some(ref ao) = arc_off
+            && (ao.len() != expected_off_len || ao.get(0) != 0)
+        {
+            return Err(io::Error::new(ErrorKind::InvalidData, "corrupted compressed CSR arc offsets in snapshot"));
         }
-    }
-    for &w in arc_weights.iter() {
-        if !w.is_nan() && (!w.is_finite() || w <= 0.0) {
-            return Err(io::Error::new(ErrorKind::InvalidData, format!("invalid explicit arc weight {w} in snapshot")));
+        let has_per_arc = !arc_weights.is_empty() || !arc_timestamps.is_empty() || !arc_amounts.is_empty();
+        if arc_off.is_none() && has_per_arc {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "compressed CSR with per-arc columns requires csr.off section",
+            ));
         }
-    }
-    let max_lbl = schema.labels.len();
-    for &l in label.iter() {
-        // `LabelId` is 0 for Unknown, or 1..=schema.labels.len().
-        if (l as usize) > max_lbl {
-            return Err(io::Error::new(ErrorKind::InvalidData, "out-of-bounds node label id in snapshot"));
+        if arc_off.is_none() && degree.is_empty() && expected_nodes > 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "compressed CSR without csr.off requires node.degree section",
+            ));
         }
-    }
-    for &p in penalty.iter() {
-        if !p.is_finite() || p < 0.0 {
-            return Err(io::Error::new(ErrorKind::InvalidData, format!("invalid node penalty {p} in snapshot")));
+        let mut arc_count = if let Some(ref ao) = arc_off {
+            usize::try_from(ao.get(expected_nodes))
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "arc count exceeds usize"))?
+        } else {
+            let est = provenance
+                .edge_count
+                .checked_mul(2)
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "edge_count overflow"))?;
+            usize::try_from(est).map_err(|_| io::Error::new(ErrorKind::InvalidData, "arc count exceeds usize"))?
+        };
+        if (!arc_weights.is_empty() && arc_weights.len() != arc_count)
+            || (!arc_timestamps.is_empty() && arc_timestamps.len() != arc_count)
+            || (!arc_amounts.is_empty() && arc_amounts.len() != arc_count)
+        {
+            return Err(io::Error::new(ErrorKind::InvalidData, "corrupted per-arc column lengths in snapshot"));
         }
-    }
-
-    if verify {
-        if sorted_csr {
+        if structural_verify {
+            if !byte_off.is_monotonic() {
+                return Err(io::Error::new(ErrorKind::InvalidData, "non-monotonic compressed CSR byte offsets"));
+            }
+            if let Some(ref ao) = arc_off
+                && !ao.is_monotonic()
+            {
+                return Err(io::Error::new(ErrorKind::InvalidData, "non-monotonic compressed CSR arc offsets"));
+            }
+            let mut decoded_total = 0usize;
+            for u in 0..expected_nodes {
+                let b_range = byte_off.arcs(u as NodeId);
+                let expected_row = arc_off.as_ref().map(|ao| ao.arcs(u as NodeId).len());
+                let row_arcs = csr_codec::validate_row(&comp_data[b_range], expected_nodes, max_et, expected_row)?;
+                decoded_total = decoded_total
+                    .checked_add(row_arcs)
+                    .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "decoded arc count overflow"))?;
+            }
+            if arc_off.is_none() {
+                arc_count = decoded_total;
+            }
+        }
+        let has_ao = arc_off.is_some();
+        (CsrStorage::Compressed { byte_off, data: comp_data, arc_off, arc_count }, arc_count, has_ao)
+    } else {
+        let off = read_csr_off_region(backing, find(SectionKind::CsrOff)?)?;
+        let adj = backing.region::<NodeId>(find(SectionKind::CsrAdj)?)?;
+        let etype = backing.region::<u8>(find(SectionKind::CsrEtype)?)?;
+        if off.len() != expected_off_len
+            || adj.len() != etype.len()
+            || (!arc_weights.is_empty() && arc_weights.len() != adj.len())
+            || (!arc_timestamps.is_empty() && arc_timestamps.len() != adj.len())
+            || (!arc_amounts.is_empty() && arc_amounts.len() != adj.len())
+            || off.get(0) != 0
+            || off.get(expected_nodes) != adj.len() as u64
+        {
+            return Err(io::Error::new(ErrorKind::InvalidData, "corrupted CSR dimensions in snapshot"));
+        }
+        if structural_verify {
+            if !off.is_monotonic() {
+                return Err(io::Error::new(ErrorKind::InvalidData, "non-monotonic CSR offsets in snapshot"));
+            }
+            for (&v, &code) in adj.iter().zip(etype.iter()) {
+                if (v as usize) >= expected_nodes {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "out-of-bounds node id in CSR adjacency"));
+                }
+                if (code & TYPE_MASK) >= max_et {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "out-of-bounds edge type id in CSR etype"));
+                }
+            }
+        }
+        if full_verify && sorted_csr {
             for u in 0..expected_nodes {
                 let range = off.arcs(u as NodeId);
                 for a in range.start..range.end.saturating_sub(1) {
@@ -1176,6 +1668,74 @@ fn load_snapshot_from_backing(
                 }
             }
         }
+        let ac = adj.len();
+        (CsrStorage::Flat { off, adj, etype }, ac, true)
+    };
+
+    let precomputed_min_explicit_weight = if arc_weights.is_empty() {
+        if full_verify && let Some(Some(_)) = graph_stats_min_weight {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "graph.stats reports explicit min weight for unweighted snapshot",
+            ));
+        }
+        Some(f64::INFINITY)
+    } else if structural_verify {
+        let mut min_w = f64::INFINITY;
+        for &w in arc_weights.iter() {
+            if !w.is_nan() {
+                if !w.is_finite() || w <= 0.0 {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("invalid explicit arc weight {w} in snapshot"),
+                    ));
+                }
+                let wf = f64::from(w);
+                if wf < min_w {
+                    min_w = wf;
+                }
+            }
+        }
+        if full_verify && let Some(stats_opt) = graph_stats_min_weight {
+            let expected_opt = min_w.is_finite().then_some(min_w);
+            let matches = match (stats_opt, expected_opt) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.to_bits() == b.to_bits(),
+                _ => false,
+            };
+            if !matches {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "graph.stats min_explicit_weight does not match csr.arc_weights",
+                ));
+            }
+        }
+        Some(min_w)
+    } else if let Some(stats_w) = graph_stats_min_weight {
+        Some(stats_w.unwrap_or(f64::INFINITY))
+    } else {
+        // Legacy weighted snapshot opened in `HeaderOnly` without `GraphStats`:
+        // fall back to `f64::MIN_POSITIVE` (NEVER `0.0`, which breaks `OrientedThresholds::mask_for`
+        // pruning at `rem == 0.0`).
+        Some(f64::MIN_POSITIVE)
+    };
+
+    if structural_verify {
+        let max_lbl = schema.labels.len();
+        for &l in label.iter() {
+            // `LabelId` is 0 for Unknown, or 1..=schema.labels.len().
+            if (l as usize) > max_lbl {
+                return Err(io::Error::new(ErrorKind::InvalidData, "out-of-bounds node label id in snapshot"));
+            }
+        }
+        for &p in penalty.iter() {
+            if !p.is_finite() || p < 0.0 {
+                return Err(io::Error::new(ErrorKind::InvalidData, format!("invalid node penalty {p} in snapshot")));
+            }
+        }
+    }
+
+    if full_verify {
         for &a in arc_amounts.iter() {
             if !a.is_nan() && !a.is_finite() {
                 return Err(io::Error::new(
@@ -1194,11 +1754,9 @@ fn load_snapshot_from_backing(
         }
     }
 
-    let mut graph = Graph::from_csr_parts_with_hot_cols(
+    let mut graph = Graph::from_storage_parts(
         &schema,
-        off,
-        adj,
-        etype,
+        csr,
         arc_weights,
         arc_timestamps,
         arc_amounts,
@@ -1208,6 +1766,7 @@ fn load_snapshot_from_backing(
         node_hot_codes,
         node_hot_scores,
         sorted_csr,
+        precomputed_min_explicit_weight,
     );
 
     if let Some(manifest_entry) = find_opt(SectionKind::HotColManifest)
@@ -1227,9 +1786,15 @@ fn load_snapshot_from_backing(
         let mut named_cols = Vec::with_capacity(decoded.len());
         let mut non_empty_ranges: Vec<(u64, u64)> = Vec::with_capacity(decoded.len());
         for entry in decoded {
+            if entry.meta.scope == HotColScope::Arc && !has_arc_off && entry.meta.elem_len > 0 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("arc-scoped hot column '{}' requires csr.off in compressed CSR snapshot", entry.meta.name),
+                ));
+            }
             let expected_len = match entry.meta.scope {
                 HotColScope::Node => expected_nodes as u64,
-                HotColScope::Arc => graph.arc_count() as u64,
+                HotColScope::Arc => arc_count as u64,
             };
             if entry.meta.elem_len != expected_len {
                 return Err(io::Error::new(
@@ -1277,7 +1842,7 @@ fn load_snapshot_from_backing(
                 HotColType::U32 => HotColData::U32(backing.region_at_offset::<u32>(abs_off, entry.meta.elem_len)?),
                 HotColType::F32 => {
                     let r = backing.region_at_offset::<f32>(abs_off, entry.meta.elem_len)?;
-                    if verify {
+                    if full_verify {
                         for &v in r.iter() {
                             if !v.is_nan() && !v.is_finite() {
                                 return Err(io::Error::new(
@@ -1291,7 +1856,7 @@ fn load_snapshot_from_backing(
                 }
                 HotColType::F64 => {
                     let r = backing.region_at_offset::<f64>(abs_off, entry.meta.elem_len)?;
-                    if verify {
+                    if full_verify {
                         for &v in r.iter() {
                             if !v.is_nan() && !v.is_finite() {
                                 return Err(io::Error::new(
@@ -1319,7 +1884,14 @@ fn load_snapshot_from_backing(
     }
 
     let label_index = match find_opt(SectionKind::LabelIndex) {
-        Some(e) if e.elem_len > 0 => LabelIndex::from_region(backing.region::<u8>(e)?, expected_nodes, verify)?,
+        Some(e) if e.elem_len > 0 => {
+            let region = backing.region::<u8>(e)?;
+            if verify_mode == VerifyMode::HeaderOnly {
+                LabelIndex::from_region_header_only(region, expected_nodes)?
+            } else {
+                LabelIndex::from_region(region, expected_nodes, full_verify)?
+            }
+        }
         _ => LabelIndex::default(),
     };
 
@@ -1342,13 +1914,15 @@ fn load_snapshot_from_backing(
         return Err(io::Error::new(ErrorKind::InvalidData, "key/name offset bounds exceed blob length"));
     }
 
-    for &n in key_nodes.iter() {
-        if (n as usize) >= expected_nodes {
-            return Err(io::Error::new(ErrorKind::InvalidData, "out-of-bounds node id in key_nodes"));
+    if structural_verify {
+        for &n in key_nodes.iter() {
+            if (n as usize) >= expected_nodes {
+                return Err(io::Error::new(ErrorKind::InvalidData, "out-of-bounds node id in key_nodes"));
+            }
         }
     }
 
-    if verify {
+    if full_verify {
         for win in key_off.windows(2) {
             if win[0] > win[1] {
                 return Err(io::Error::new(ErrorKind::InvalidData, "non-monotonic key offsets in snapshot"));
@@ -1366,6 +1940,31 @@ fn load_snapshot_from_backing(
         }
     }
 
+    let key_radix = match find_opt(SectionKind::KeyRadixIndex) {
+        Some(e) if e.elem_len > 0 => {
+            let r = backing.region::<u64>(e)?;
+            let expected_fences = key_hashes.len().div_ceil(KEY_RADIX_STRIDE);
+            if r.len() != expected_fences {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("keys.radix length {} does not match expected {expected_fences}", r.len()),
+                ));
+            }
+            if full_verify {
+                for (i, &fence) in r.iter().enumerate() {
+                    if fence != key_hashes[i * KEY_RADIX_STRIDE] {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "keys.radix fence value does not match key_hashes",
+                        ));
+                    }
+                }
+            }
+            r
+        }
+        _ => Region::default(),
+    };
+
     let na_dict_blob = backing.region::<u8>(find(SectionKind::NodeAttrDictBlob)?)?;
     let na_dict_off = backing.region::<u64>(find(SectionKind::NodeAttrDictOff)?)?;
     let na_nodes = backing.region::<NodeId>(find(SectionKind::NodeAttrNodes)?)?;
@@ -1375,7 +1974,7 @@ fn load_snapshot_from_backing(
     if na_nodes.len() != na_names.len() || na_nodes.len() != na_tags.len() || na_nodes.len() != na_values.len() {
         return Err(io::Error::new(ErrorKind::InvalidData, "corrupted node attribute column lengths"));
     }
-    if verify {
+    if full_verify {
         verify_dict_offsets(&na_dict_off, na_dict_blob.len(), "node_attrs.dict")?;
         let na_dict_len = na_dict_off.len().saturating_sub(1);
         for win in na_nodes.windows(2) {
@@ -1413,10 +2012,9 @@ fn load_snapshot_from_backing(
     {
         return Err(io::Error::new(ErrorKind::InvalidData, "corrupted edge attribute column lengths"));
     }
-    if verify {
+    if full_verify {
         verify_dict_offsets(&ea_dict_off, ea_dict_blob.len(), "edge_attrs.dict")?;
         let ea_dict_len = ea_dict_off.len().saturating_sub(1);
-        let max_et = schema.edge_types.len() as u8;
         for win in ea_pairs.windows(2) {
             if win[0] > win[1] {
                 return Err(io::Error::new(ErrorKind::InvalidData, "unsorted edge_attrs.pairs in snapshot"));
@@ -1465,7 +2063,8 @@ fn load_snapshot_from_backing(
         name_off,
         mapped_bytes,
     )
-    .with_label_index(label_index))
+    .with_label_index(label_index)
+    .with_key_radix(key_radix))
 }
 
 /// Inspect snapshot header, provenance, embedded schema, and section table without faulting
@@ -1485,6 +2084,7 @@ pub fn inspect_snapshot(path: impl AsRef<Path>, verify_checksums: bool) -> io::R
             let map = Arc::new(unsafe { Mmap::map(&file)? });
             let parsed = parse_header(&map)?;
             let sorted_csr = (parsed.header_flags & COMPAT_FLAG_SORTED_CSR) != 0;
+            let compressed_csr = (parsed.header_flags & INCOMPAT_FLAG_COMPRESSED_CSR) != 0;
             let checksum_algo = ChecksumAlgo::from_header_flags(parsed.header_flags);
             let snap = load_snapshot_from_backing(
                 Backing::Map(&map),
@@ -1492,7 +2092,7 @@ pub fn inspect_snapshot(path: impl AsRef<Path>, verify_checksums: bool) -> io::R
                 parsed.header_flags,
                 parsed.provenance.clone(),
                 &parsed.sections,
-                true,
+                VerifyMode::Full,
             )?;
             let has_label_index = snap.has_label_index();
             let named_hot_cols = snap.graph.named_hot_cols().iter().map(NamedHotCol::meta).collect();
@@ -1503,6 +2103,7 @@ pub fn inspect_snapshot(path: impl AsRef<Path>, verify_checksums: bool) -> io::R
                 schema: snap.schema,
                 sections: parsed.sections,
                 sorted_csr,
+                compressed_csr,
                 checksum_algo,
                 header_checksum: parsed.header_checksum,
                 has_label_index,
@@ -1551,6 +2152,7 @@ pub fn inspect_snapshot(path: impl AsRef<Path>, verify_checksums: bool) -> io::R
 
     let parsed = parse_header(&buf)?;
     let sorted_csr = (parsed.header_flags & COMPAT_FLAG_SORTED_CSR) != 0;
+    let compressed_csr = (parsed.header_flags & INCOMPAT_FLAG_COMPRESSED_CSR) != 0;
     let checksum_algo = ChecksumAlgo::from_header_flags(parsed.header_flags);
     let schema_entry = parsed
         .sections
@@ -1590,6 +2192,7 @@ pub fn inspect_snapshot(path: impl AsRef<Path>, verify_checksums: bool) -> io::R
         schema,
         sections: parsed.sections,
         sorted_csr,
+        compressed_csr,
         checksum_algo,
         header_checksum: parsed.header_checksum,
         has_label_index,
@@ -1685,7 +2288,7 @@ pub fn refresh_snapshot_edges(
     let n = base.graph.node_count();
     let keep_ts = base.graph.has_arc_timestamps();
     let keep_amt = base.graph.has_arc_amounts();
-    let (_, _, _, _, base_degree, _, _) = base.graph.raw_parts();
+    let base_degree = base.graph.raw_degree();
     let has_base_degree = !base_degree.is_empty();
     let cap = base.graph.arc_count() / 2 + new_edges.len();
     let mut combined: Vec<(NodeId, NodeId, crate::schema::EdgeTypeId, Option<f32>)> = Vec::with_capacity(cap);
@@ -1715,48 +2318,51 @@ pub fn refresh_snapshot_edges(
 
     // Keep all forward stored edges from untouched edge types.
     for u in 0..n as NodeId {
-        for arc in base.graph.arcs(u) {
-            if !base.graph.arc_forward(arc) {
-                continue;
+        base.graph.for_each_arc(u, |v, code, arc_opt| {
+            if (code & FORWARD) == 0 {
+                return true;
             }
-            let et = base.graph.arc_type(arc);
-            let v = base.graph.arc_target(arc);
+            let et = code & TYPE_MASK;
             if et < 64 && (refresh_mask & (1u64 << et)) != 0 {
                 if has_base_degree && u != v {
                     removed_arcs[u as usize] = removed_arcs[u as usize].saturating_add(1);
                     removed_arcs[v as usize] = removed_arcs[v as usize].saturating_add(1);
                 }
-                continue;
+                return true;
             }
             if has_base_degree && u != v {
                 kept_arcs[u as usize] = kept_arcs[u as usize].saturating_add(1);
                 kept_arcs[v as usize] = kept_arcs[v as usize].saturating_add(1);
             }
-            combined.push((u, v, et, base.graph.arc_explicit_weight(arc)));
+            let explicit_w = base.graph.arc_explicit_weight(arc_opt);
+            combined.push((u, v, et, explicit_w));
             if keep_ts {
-                combined_ts.push(base.graph.arc_timestamp(arc).unwrap_or(crate::hot_cols::MISSING_TIMESTAMP));
+                let ts = base.graph.arc_timestamp(arc_opt).unwrap_or(crate::hot_cols::MISSING_TIMESTAMP);
+                combined_ts.push(ts);
             }
             if keep_amt {
-                combined_amt.push(base.graph.arc_amount(arc).unwrap_or(crate::hot_cols::MISSING_AMOUNT));
+                let amt = base.graph.arc_amount(arc_opt).unwrap_or(crate::hot_cols::MISSING_AMOUNT);
+                combined_amt.push(amt);
             }
             for (src_col, dst_col) in base_arc_named.iter().zip(&mut combined_arc_named) {
                 match (&src_col.data, dst_col) {
                     (HotColData::I64(r), crate::hot_cols::NamedEdgeHotInput::I64 { values, .. }) => {
-                        values.push(r.get(arc).copied().unwrap_or(crate::hot_cols::MISSING_TIMESTAMP));
+                        values.push(r.get(arc_opt).copied().unwrap_or(crate::hot_cols::MISSING_TIMESTAMP));
                     }
                     (HotColData::U32(r), crate::hot_cols::NamedEdgeHotInput::U32 { values, .. }) => {
-                        values.push(r.get(arc).copied().unwrap_or(crate::hot_cols::UNSET_NODE_CODE));
+                        values.push(r.get(arc_opt).copied().unwrap_or(crate::hot_cols::UNSET_NODE_CODE));
                     }
                     (HotColData::F32(r), crate::hot_cols::NamedEdgeHotInput::F32 { values, .. }) => {
-                        values.push(r.get(arc).copied().unwrap_or(crate::hot_cols::UNSET_NODE_SCORE));
+                        values.push(r.get(arc_opt).copied().unwrap_or(crate::hot_cols::UNSET_NODE_SCORE));
                     }
                     (HotColData::F64(r), crate::hot_cols::NamedEdgeHotInput::F64 { values, .. }) => {
-                        values.push(r.get(arc).copied().unwrap_or(crate::hot_cols::MISSING_AMOUNT));
+                        values.push(r.get(arc_opt).copied().unwrap_or(crate::hot_cols::MISSING_AMOUNT));
                     }
                     _ => {}
                 }
             }
-        }
+            true
+        });
     }
     combined.extend_from_slice(new_edges);
     if keep_ts {
@@ -1868,6 +2474,1014 @@ pub fn refresh_snapshot_edges(
         0,
     )
     .with_label_index(base.label_index().clone())
+    .with_key_radix(base.clone_key_radix())
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn sibling(dst: &Path, tag: &str) -> Self {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            ".{}.{}.{}.{seq}.tmp",
+            dst.file_name().and_then(|s| s.to_str()).unwrap_or("snapshot"),
+            tag,
+            std::process::id()
+        );
+        Self { path: dst.with_file_name(name) }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct StreamingChecksumWriter {
+    w: BufWriter<File>,
+    algo: ChecksumAlgo,
+    crc: u32,
+    fnv: u64,
+    bytes: u64,
+}
+
+impl StreamingChecksumWriter {
+    fn create(path: &Path, algo: ChecksumAlgo) -> io::Result<Self> {
+        let file = File::create(path)?;
+        Ok(Self { w: BufWriter::with_capacity(1 << 18, file), algo, crc: 0, fnv: FNV1A_64_OFFSET, bytes: 0 })
+    }
+
+    #[inline]
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        match self.algo {
+            ChecksumAlgo::Crc32c => self.crc = crc32c_update(self.crc, data),
+            ChecksumAlgo::Fnv1a64 => self.fnv = fnv1a_64_update(self.fnv, data),
+        }
+        self.w.write_all(data)?;
+        self.bytes += data.len() as u64;
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<(u64, u64)> {
+        self.w.flush()?;
+        let checksum = match self.algo {
+            ChecksumAlgo::Crc32c => u64::from(self.crc),
+            ChecksumAlgo::Fnv1a64 => self.fnv,
+        };
+        Ok((self.bytes, checksum))
+    }
+}
+
+fn read_snapshot_header_from_file(file: &mut File) -> io::Result<(ParsedHeader, u64)> {
+    let file_bytes = file.metadata()?.len();
+    if file_bytes < HEADER_FIXED_BYTES as u64 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "snapshot file is too small for header"));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut prefix = [0u8; HEADER_FIXED_BYTES];
+    file.read_exact(&mut prefix)?;
+    let section_count = u32::from_le_bytes(prefix[36..40].try_into().unwrap()) as usize;
+    if section_count > MAX_SECTION_COUNT {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("snapshot section count {section_count} exceeds maximum {MAX_SECTION_COUNT}"),
+        ));
+    }
+    let dataset_len = u64::from(u32::from_le_bytes(prefix[40..44].try_into().unwrap()));
+    let ds_end = (HEADER_FIXED_BYTES as u64)
+        .checked_add(dataset_len)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "dataset length overflow"))?;
+    let dir_start = align_up(ds_end, 8);
+    let dir_bytes = (section_count as u64)
+        .checked_mul(DIR_ENTRY_BYTES as u64)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "section count overflow"))?;
+    let meta_end = dir_start
+        .checked_add(dir_bytes)
+        .and_then(|v| v.checked_add(8))
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "header directory length overflow"))?;
+    if meta_end > file_bytes {
+        return Err(io::Error::new(ErrorKind::InvalidData, "truncated RGRAPH01 header/directory"));
+    }
+    let meta_len = usize::try_from(meta_end)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "header size exceeds address space"))?;
+    let mut buf = vec![0u8; meta_len];
+    buf[..HEADER_FIXED_BYTES].copy_from_slice(&prefix);
+    file.read_exact(&mut buf[HEADER_FIXED_BYTES..])?;
+    let parsed = parse_header(&buf)?;
+    Ok((parsed, file_bytes))
+}
+
+fn check_entry_file_bounds(entry: SectionEntry, file_bytes: u64) -> io::Result<u64> {
+    let len = entry
+        .checked_byte_len()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, format!("{} length overflow", entry.kind.name())))?;
+    let end = entry
+        .offset
+        .checked_add(len)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, format!("{} offset overflow", entry.kind.name())))?;
+    if end > file_bytes {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("section {} extends past end of file", entry.kind.name()),
+        ));
+    }
+    Ok(len)
+}
+
+fn read_entry_bytes_from_file(file: &mut File, file_bytes: u64, entry: SectionEntry) -> io::Result<Vec<u8>> {
+    let len = check_entry_file_bounds(entry, file_bytes)?;
+    let len_usize = usize::try_from(len)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "section length exceeds address space"))?;
+    let mut out = vec![0u8; len_usize];
+    if len_usize > 0 {
+        file.seek(SeekFrom::Start(entry.offset))?;
+        file.read_exact(&mut out)?;
+    }
+    Ok(out)
+}
+
+fn read_u32_or_u64_le<R: Read>(r: &mut R, elem_size: u32) -> io::Result<u64> {
+    match elem_size {
+        4 => {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(u64::from(u32::from_le_bytes(b)))
+        }
+        8 => {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            Ok(u64::from_le_bytes(b))
+        }
+        other => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("unsupported offset element size {other} (expected 4 or 8)"),
+        )),
+    }
+}
+
+fn stream_build_key_radix_from_file(
+    src_path: &Path,
+    file_bytes: u64,
+    key_hashes_entry: SectionEntry,
+) -> io::Result<Vec<u64>> {
+    if key_hashes_entry.elem_size != 8 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "keys.hashes element size mismatch"));
+    }
+    let len = key_hashes_entry
+        .checked_byte_len()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "keys.hashes length overflow"))?;
+    let end = key_hashes_entry
+        .offset
+        .checked_add(len)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "keys.hashes offset overflow"))?;
+    if end > file_bytes {
+        return Err(io::Error::new(ErrorKind::InvalidData, "keys.hashes extends past end of file"));
+    }
+    let count = key_hashes_entry.elem_len;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let stride = KEY_RADIX_STRIDE as u64;
+    let fences = count.div_ceil(stride);
+    let fences_usize = usize::try_from(fences)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "keys.radix length exceeds usize"))?;
+    let mut out = Vec::with_capacity(fences_usize);
+    let mut f = File::open(src_path)?;
+    let mut word = [0u8; 8];
+    for i in 0..fences {
+        let off = key_hashes_entry.offset + i * stride * 8;
+        f.seek(SeekFrom::Start(off))?;
+        f.read_exact(&mut word)?;
+        out.push(u64::from_le_bytes(word));
+    }
+    Ok(out)
+}
+
+fn stream_scan_min_explicit_weight_from_file(
+    src_path: &Path,
+    file_bytes: u64,
+    weights_entry: SectionEntry,
+) -> io::Result<f64> {
+    if weights_entry.elem_len == 0 {
+        return Ok(f64::INFINITY);
+    }
+    if weights_entry.elem_size != 4 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "csr.arc_weights element size mismatch"));
+    }
+    let byte_len = weights_entry
+        .checked_byte_len()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "csr.arc_weights length overflow"))?;
+    let end = weights_entry
+        .offset
+        .checked_add(byte_len)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "csr.arc_weights offset overflow"))?;
+    if end > file_bytes {
+        return Err(io::Error::new(ErrorKind::InvalidData, "csr.arc_weights extends past end of file"));
+    }
+    let mut f = File::open(src_path)?;
+    f.seek(SeekFrom::Start(weights_entry.offset))?;
+    let mut buf = vec![0u8; 1 << 18];
+    let mut rem = byte_len;
+    let mut min_w = f64::INFINITY;
+    while rem > 0 {
+        let want = (rem.min(buf.len() as u64) as usize) & !3;
+        f.read_exact(&mut buf[..want])?;
+        for &chunk in buf[..want].as_chunks::<4>().0 {
+            let w = f32::from_le_bytes(chunk);
+            if !w.is_nan() {
+                if !w.is_finite() || w <= 0.0 {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("invalid explicit arc weight {w} in snapshot"),
+                    ));
+                }
+                let wf = f64::from(w);
+                if wf < min_w {
+                    min_w = wf;
+                }
+            }
+        }
+        rem -= want as u64;
+    }
+    Ok(min_w)
+}
+
+fn narrow_u64_offsets_to_u32_file(
+    src_u64_path: &Path,
+    dst_u32_path: &Path,
+    count: u64,
+    algo: ChecksumAlgo,
+) -> io::Result<(u64, u64)> {
+    let mut r = BufReader::with_capacity(1 << 18, File::open(src_u64_path)?);
+    let mut w = StreamingChecksumWriter::create(dst_u32_path, algo)?;
+    let mut in_buf = vec![0u8; 1 << 18];
+    let mut out_buf = Vec::with_capacity(1 << 17);
+    let mut rem = count;
+    while rem > 0 {
+        let chunk_elems = rem.min((in_buf.len() / 8) as u64) as usize;
+        let in_bytes = chunk_elems * 8;
+        r.read_exact(&mut in_buf[..in_bytes])?;
+        out_buf.clear();
+        for &c in in_buf[..in_bytes].as_chunks::<8>().0 {
+            let v = u64::from_le_bytes(c);
+            let v32 = u32::try_from(v)
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "offset exceeds u32 during narrowing"))?;
+            out_buf.extend_from_slice(&v32.to_le_bytes());
+        }
+        w.write_all(&out_buf)?;
+        rem -= chunk_elems as u64;
+    }
+    w.finish()
+}
+
+/// Convert a flat `RGRAPH01` snapshot file at `src` into a StreamVByte-4 compressed-CSR
+/// `RGRAPH01` snapshot at `dst` in streaming `O(max_deg)` RAM.
+///
+/// Copies all non-CSR sections (keys, names, attributes, hot columns, `LabelIndex`, metadata)
+/// verbatim without re-hashing, emits `SectionKind::KeyRadixIndex` (when `node_count >= 1024`)
+/// and `SectionKind::GraphStats` if absent, and applies the smart `CsrOff` rule (retaining
+/// `CsrOff` when `total_arcs <= u32::MAX` or any per-arc column is present, and otherwise
+/// omitting `CsrOff` in favor of `NodeDegree`).
+#[allow(clippy::too_many_lines)]
+pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
+    let src = src.as_ref();
+    let dst = dst.as_ref();
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut src_file = File::open(src)?;
+    let (parsed, file_bytes) = read_snapshot_header_from_file(&mut src_file)?;
+    let algo = ChecksumAlgo::from_header_flags(parsed.header_flags);
+    let find = |kind: SectionKind| -> io::Result<SectionEntry> {
+        parsed.sections.iter().copied().find(|e| e.kind == kind).ok_or_else(|| {
+            io::Error::new(ErrorKind::InvalidData, format!("missing required snapshot section {}", kind.name()))
+        })
+    };
+    let find_opt =
+        |kind: SectionKind| -> Option<SectionEntry> { parsed.sections.iter().copied().find(|e| e.kind == kind) };
+
+    let schema_entry = find(SectionKind::SchemaBlob)?;
+    let schema_bytes = read_entry_bytes_from_file(&mut src_file, file_bytes, schema_entry)?;
+    let schema = Schema::from_bytes(&schema_bytes)?;
+    let node_count = u64::from(parsed.provenance.node_count);
+
+    let already_compressed = (parsed.header_flags & INCOMPAT_FLAG_COMPRESSED_CSR) != 0;
+    let sorted_csr = (parsed.header_flags & COMPAT_FLAG_SORTED_CSR) != 0 || already_compressed;
+
+    // Build optional KeyRadixIndex and GraphStats if absent from `src`.
+    let built_key_radix: Vec<u64> = if find_opt(SectionKind::KeyRadixIndex).is_none_or(|e| e.elem_len == 0)
+        && (node_count as usize) >= KEY_RADIX_MIN_NODES
+    {
+        if let Some(kh) = find_opt(SectionKind::KeyHashes)
+            && kh.elem_len > 0
+        {
+            stream_build_key_radix_from_file(src, file_bytes, kh)?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let built_graph_stats: Option<[u8; GRAPH_STATS_BYTES]> =
+        if find_opt(SectionKind::GraphStats).is_none_or(|e| e.elem_len == 0) {
+            let min_w = match find_opt(SectionKind::CsrArcWeights) {
+                Some(we) if we.elem_len > 0 => stream_scan_min_explicit_weight_from_file(src, file_bytes, we)?,
+                _ => f64::INFINITY,
+            };
+            Some(encode_graph_stats(min_w))
+        } else {
+            None
+        };
+
+    if already_compressed {
+        // Stream-copy all sections verbatim while appending newly built KeyRadixIndex / GraphStats.
+        let mut specs: Vec<StreamingSectionSpec<'_>> = Vec::with_capacity(parsed.sections.len() + 2);
+        for &sec in &parsed.sections {
+            if sec.kind == SectionKind::KeyRadixIndex && !built_key_radix.is_empty() {
+                continue;
+            }
+            if sec.kind == SectionKind::GraphStats && built_graph_stats.is_some() {
+                continue;
+            }
+            let byte_len = sec
+                .checked_byte_len()
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "section byte length overflow"))?;
+            specs.push(StreamingSectionSpec {
+                kind: sec.kind,
+                elem_size: sec.elem_size,
+                elem_len: sec.elem_len,
+                byte_len,
+                checksum: sec.checksum,
+                source: StreamingSectionSource::FileRange { path: src, offset: sec.offset, byte_len },
+            });
+        }
+        if !built_key_radix.is_empty() {
+            let bytes = as_bytes(&built_key_radix);
+            specs.push(StreamingSectionSpec {
+                kind: SectionKind::KeyRadixIndex,
+                elem_size: 8,
+                elem_len: built_key_radix.len() as u64,
+                byte_len: bytes.len() as u64,
+                checksum: algo.hash(bytes),
+                source: StreamingSectionSource::Bytes(bytes),
+            });
+        }
+        if let Some(ref gs) = built_graph_stats {
+            specs.push(StreamingSectionSpec {
+                kind: SectionKind::GraphStats,
+                elem_size: 1,
+                elem_len: gs.len() as u64,
+                byte_len: gs.len() as u64,
+                checksum: algo.hash(gs),
+                source: StreamingSectionSource::Bytes(gs),
+            });
+        }
+        drop(src_file);
+        let _ = write_streaming_snapshot_with_flags(dst, &parsed.provenance, parsed.header_flags, algo, &specs)?;
+        return Ok(());
+    }
+
+    let off_entry = find(SectionKind::CsrOff)?;
+    let adj_entry = find(SectionKind::CsrAdj)?;
+    let etype_entry = find(SectionKind::CsrEtype)?;
+    if adj_entry.elem_size != 4 || etype_entry.elem_size != 1 || adj_entry.elem_len != etype_entry.elem_len {
+        return Err(io::Error::new(ErrorKind::InvalidData, "invalid flat CSR sections for compression"));
+    }
+    if off_entry.elem_len != node_count + 1 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "csr.off length mismatch"));
+    }
+    let _ = check_entry_file_bounds(off_entry, file_bytes)?;
+    let _ = check_entry_file_bounds(adj_entry, file_bytes)?;
+    let _ = check_entry_file_bounds(etype_entry, file_bytes)?;
+    let max_et = schema.edge_types.len() as u8;
+    let total_arcs = adj_entry.elem_len;
+
+    // Detect any per-arc column (weights, timestamps, amounts, or arc-scoped named hot cols).
+    let mut has_per_arc = find_opt(SectionKind::CsrArcWeights).is_some_and(|e| e.elem_len > 0)
+        || find_opt(SectionKind::CsrArcTimestamps).is_some_and(|e| e.elem_len > 0)
+        || find_opt(SectionKind::CsrArcAmounts).is_some_and(|e| e.elem_len > 0);
+    if !has_per_arc
+        && let Some(me) = find_opt(SectionKind::HotColManifest)
+        && me.elem_len > 0
+    {
+        let manifest_bytes = read_entry_bytes_from_file(&mut src_file, file_bytes, me)?;
+        let decoded = decode_hot_col_manifest(&manifest_bytes)?;
+        has_per_arc = decoded.iter().any(|d| d.meta.scope == HotColScope::Arc && d.meta.elem_len > 0);
+    }
+
+    if !sorted_csr && has_per_arc {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "cannot compress unsorted CSR snapshot containing per-arc columns",
+        ));
+    }
+
+    let keep_csr_off = u32::try_from(total_arcs).is_ok() || has_per_arc;
+    let existing_degree_non_empty = find_opt(SectionKind::NodeDegree).is_some_and(|e| e.elem_len > 0);
+    let need_generated_degree = !keep_csr_off && !existing_degree_non_empty && node_count > 0;
+
+    let comp_data_guard = TempFileGuard::sibling(dst, "comp_data");
+    let comp_off_u64_guard = TempFileGuard::sibling(dst, "comp_off64");
+    let comp_off_u32_guard = TempFileGuard::sibling(dst, "comp_off32");
+    let degree_guard = TempFileGuard::sibling(dst, "node_deg");
+
+    let mut comp_data_w = StreamingChecksumWriter::create(comp_data_guard.path(), algo)?;
+    let mut comp_off_u64_w = StreamingChecksumWriter::create(comp_off_u64_guard.path(), algo)?;
+    let mut degree_w =
+        if need_generated_degree { Some(StreamingChecksumWriter::create(degree_guard.path(), algo)?) } else { None };
+
+    let mut off_r = BufReader::with_capacity(1 << 18, File::open(src)?);
+    off_r.seek(SeekFrom::Start(off_entry.offset))?;
+    let mut adj_r = BufReader::with_capacity(1 << 18, File::open(src)?);
+    adj_r.seek(SeekFrom::Start(adj_entry.offset))?;
+    let mut etype_r = BufReader::with_capacity(1 << 18, File::open(src)?);
+    etype_r.seek(SeekFrom::Start(etype_entry.offset))?;
+
+    let mut prev_arc_off = read_u32_or_u64_le(&mut off_r, off_entry.elem_size)?;
+    if prev_arc_off != 0 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "csr.off[0] is non-zero"));
+    }
+    let mut comp_cursor = 0u64;
+    comp_off_u64_w.write_all(&0u64.to_le_bytes())?;
+
+    let mut adj_bytes_buf: Vec<u8> = Vec::new();
+    let mut adj_row: Vec<NodeId> = Vec::new();
+    let mut etype_row: Vec<u8> = Vec::new();
+    let mut sort_pairs: Vec<(u8, NodeId)> = Vec::new();
+    let mut encoded_row: Vec<u8> = Vec::new();
+    let mut scratch = RowEncodeScratch::default();
+
+    for _u in 0..node_count {
+        let next_arc_off = read_u32_or_u64_le(&mut off_r, off_entry.elem_size)?;
+        if next_arc_off < prev_arc_off || next_arc_off > total_arcs {
+            return Err(io::Error::new(ErrorKind::InvalidData, "corrupted csr.off during compression"));
+        }
+        let deg = (next_arc_off - prev_arc_off) as usize;
+        prev_arc_off = next_arc_off;
+
+        adj_bytes_buf.resize(deg * 4, 0);
+        etype_row.resize(deg, 0);
+        if deg > 0 {
+            adj_r.read_exact(&mut adj_bytes_buf)?;
+            etype_r.read_exact(&mut etype_row)?;
+        }
+        adj_row.clear();
+        adj_row.reserve(deg);
+        for (&c, &code) in adj_bytes_buf.as_chunks::<4>().0.iter().zip(&etype_row) {
+            let v = u32::from_le_bytes(c);
+            if u64::from(v) >= node_count {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "out-of-bounds node id in csr.adj during compression",
+                ));
+            }
+            if (code & csr_codec::RUN_FLAG_SKIP_TABLE) != 0 || (code & TYPE_MASK) >= max_et {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid edge type code in csr.etype during compression",
+                ));
+            }
+            adj_row.push(v);
+        }
+
+        if !sorted_csr && deg > 1 {
+            sort_pairs.clear();
+            sort_pairs.extend(etype_row.iter().copied().zip(adj_row.iter().copied()));
+            sort_pairs.sort_unstable();
+            etype_row.clear();
+            adj_row.clear();
+            for &(et, v) in &sort_pairs {
+                etype_row.push(et);
+                adj_row.push(v);
+            }
+        } else if sorted_csr && deg > 1 {
+            for k in 0..deg - 1 {
+                if (etype_row[k], adj_row[k]) > (etype_row[k + 1], adj_row[k + 1]) {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "unsorted CSR row in snapshot marked sorted during compression",
+                    ));
+                }
+            }
+        }
+
+        encoded_row.clear();
+        csr_codec::encode_row(&etype_row, &adj_row, &mut scratch, &mut encoded_row);
+        comp_data_w.write_all(&encoded_row)?;
+        comp_cursor += encoded_row.len() as u64;
+        comp_off_u64_w.write_all(&comp_cursor.to_le_bytes())?;
+        if let Some(ref mut dw) = degree_w {
+            let deg_u32 =
+                u32::try_from(deg).map_err(|_| io::Error::new(ErrorKind::InvalidData, "node degree exceeds u32"))?;
+            dw.write_all(&deg_u32.to_le_bytes())?;
+        }
+    }
+    if prev_arc_off != total_arcs {
+        return Err(io::Error::new(ErrorKind::InvalidData, "csr.off end does not match csr.adj length"));
+    }
+
+    let (comp_data_bytes, comp_data_cksum) = comp_data_w.finish()?;
+    let (comp_off_u64_bytes, comp_off_u64_cksum) = comp_off_u64_w.finish()?;
+    let generated_degree = match degree_w {
+        Some(dw) => Some(dw.finish()?),
+        None => None,
+    };
+
+    let (comp_off_path, comp_off_elem_size, comp_off_bytes, comp_off_cksum) = if u32::try_from(comp_data_bytes).is_ok()
+    {
+        let (b, c) =
+            narrow_u64_offsets_to_u32_file(comp_off_u64_guard.path(), comp_off_u32_guard.path(), node_count + 1, algo)?;
+        (comp_off_u32_guard.path(), 4u32, b, c)
+    } else {
+        (comp_off_u64_guard.path(), 8u32, comp_off_u64_bytes, comp_off_u64_cksum)
+    };
+
+    drop(off_r);
+    drop(adj_r);
+    drop(etype_r);
+    drop(src_file);
+
+    let trim_penalty = schema.degree_penalty_alpha == 0.0;
+    let empty_cksum = algo.hash(&[]);
+    let mut specs: Vec<StreamingSectionSpec<'_>> = Vec::with_capacity(parsed.sections.len() + 4);
+    let mut emitted_degree = false;
+
+    for &sec in &parsed.sections {
+        match sec.kind {
+            SectionKind::CsrAdj => {
+                specs.push(StreamingSectionSpec {
+                    kind: SectionKind::CsrCompOff,
+                    elem_size: comp_off_elem_size,
+                    elem_len: node_count + 1,
+                    byte_len: comp_off_bytes,
+                    checksum: comp_off_cksum,
+                    source: StreamingSectionSource::TempFile(comp_off_path),
+                });
+                specs.push(StreamingSectionSpec {
+                    kind: SectionKind::CsrCompData,
+                    elem_size: 1,
+                    elem_len: comp_data_bytes,
+                    byte_len: comp_data_bytes,
+                    checksum: comp_data_cksum,
+                    source: StreamingSectionSource::TempFile(comp_data_guard.path()),
+                });
+            }
+            SectionKind::CsrEtype => {}
+            SectionKind::CsrOff if !keep_csr_off => {}
+            SectionKind::NodeDegree if generated_degree.is_some() => {
+                let (deg_bytes, deg_cksum) = generated_degree.unwrap();
+                specs.push(StreamingSectionSpec {
+                    kind: SectionKind::NodeDegree,
+                    elem_size: 4,
+                    elem_len: node_count,
+                    byte_len: deg_bytes,
+                    checksum: deg_cksum,
+                    source: StreamingSectionSource::TempFile(degree_guard.path()),
+                });
+                emitted_degree = true;
+            }
+            SectionKind::NodePenalty if trim_penalty => {
+                specs.push(StreamingSectionSpec {
+                    kind: SectionKind::NodePenalty,
+                    elem_size: 4,
+                    elem_len: 0,
+                    byte_len: 0,
+                    checksum: empty_cksum,
+                    source: StreamingSectionSource::Bytes(&[]),
+                });
+            }
+            SectionKind::KeyRadixIndex if !built_key_radix.is_empty() => {}
+            SectionKind::GraphStats if built_graph_stats.is_some() => {}
+            _ => {
+                let byte_len = sec
+                    .checked_byte_len()
+                    .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "section byte length overflow"))?;
+                specs.push(StreamingSectionSpec {
+                    kind: sec.kind,
+                    elem_size: sec.elem_size,
+                    elem_len: sec.elem_len,
+                    byte_len,
+                    checksum: sec.checksum,
+                    source: StreamingSectionSource::FileRange { path: src, offset: sec.offset, byte_len },
+                });
+            }
+        }
+    }
+    if let Some((deg_bytes, deg_cksum)) = generated_degree
+        && !emitted_degree
+    {
+        specs.push(StreamingSectionSpec {
+            kind: SectionKind::NodeDegree,
+            elem_size: 4,
+            elem_len: node_count,
+            byte_len: deg_bytes,
+            checksum: deg_cksum,
+            source: StreamingSectionSource::TempFile(degree_guard.path()),
+        });
+    }
+    if !built_key_radix.is_empty() {
+        let bytes = as_bytes(&built_key_radix);
+        specs.push(StreamingSectionSpec {
+            kind: SectionKind::KeyRadixIndex,
+            elem_size: 8,
+            elem_len: built_key_radix.len() as u64,
+            byte_len: bytes.len() as u64,
+            checksum: algo.hash(bytes),
+            source: StreamingSectionSource::Bytes(bytes),
+        });
+    }
+    if let Some(ref gs) = built_graph_stats {
+        specs.push(StreamingSectionSpec {
+            kind: SectionKind::GraphStats,
+            elem_size: 1,
+            elem_len: gs.len() as u64,
+            byte_len: gs.len() as u64,
+            checksum: algo.hash(gs),
+            source: StreamingSectionSource::Bytes(gs),
+        });
+    }
+
+    let out_flags = parsed.header_flags | COMPAT_FLAG_SORTED_CSR | INCOMPAT_FLAG_COMPRESSED_CSR;
+    let _ = write_streaming_snapshot_with_flags(dst, &parsed.provenance, out_flags, algo, &specs)?;
+    Ok(())
+}
+
+/// Convert a compressed-CSR `RGRAPH01` snapshot file at `src` back into a standard flat-CSR
+/// `RGRAPH01` snapshot at `dst` in streaming `O(max_deg)` RAM.
+///
+/// Copies all non-CSR sections verbatim without re-hashing, emits `SectionKind::KeyRadixIndex`
+/// (when `node_count >= 1024`) and `SectionKind::GraphStats` if absent, and clears
+/// [`INCOMPAT_FLAG_COMPRESSED_CSR`].
+#[allow(clippy::too_many_lines)]
+pub fn decompress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
+    let src = src.as_ref();
+    let dst = dst.as_ref();
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut src_file = File::open(src)?;
+    let (parsed, file_bytes) = read_snapshot_header_from_file(&mut src_file)?;
+    let algo = ChecksumAlgo::from_header_flags(parsed.header_flags);
+    let find = |kind: SectionKind| -> io::Result<SectionEntry> {
+        parsed.sections.iter().copied().find(|e| e.kind == kind).ok_or_else(|| {
+            io::Error::new(ErrorKind::InvalidData, format!("missing required snapshot section {}", kind.name()))
+        })
+    };
+    let find_opt =
+        |kind: SectionKind| -> Option<SectionEntry> { parsed.sections.iter().copied().find(|e| e.kind == kind) };
+
+    let schema_entry = find(SectionKind::SchemaBlob)?;
+    let schema_bytes = read_entry_bytes_from_file(&mut src_file, file_bytes, schema_entry)?;
+    let schema = Schema::from_bytes(&schema_bytes)?;
+    let max_et = schema.edge_types.len() as u8;
+    let node_count = u64::from(parsed.provenance.node_count);
+
+    let built_key_radix: Vec<u64> = if find_opt(SectionKind::KeyRadixIndex).is_none_or(|e| e.elem_len == 0)
+        && (node_count as usize) >= KEY_RADIX_MIN_NODES
+    {
+        if let Some(kh) = find_opt(SectionKind::KeyHashes)
+            && kh.elem_len > 0
+        {
+            stream_build_key_radix_from_file(src, file_bytes, kh)?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let built_graph_stats: Option<[u8; GRAPH_STATS_BYTES]> =
+        if find_opt(SectionKind::GraphStats).is_none_or(|e| e.elem_len == 0) {
+            let min_w = match find_opt(SectionKind::CsrArcWeights) {
+                Some(we) if we.elem_len > 0 => stream_scan_min_explicit_weight_from_file(src, file_bytes, we)?,
+                _ => f64::INFINITY,
+            };
+            Some(encode_graph_stats(min_w))
+        } else {
+            None
+        };
+
+    let is_compressed = (parsed.header_flags & INCOMPAT_FLAG_COMPRESSED_CSR) != 0;
+    if !is_compressed {
+        let mut specs: Vec<StreamingSectionSpec<'_>> = Vec::with_capacity(parsed.sections.len() + 2);
+        for &sec in &parsed.sections {
+            if sec.kind == SectionKind::KeyRadixIndex && !built_key_radix.is_empty() {
+                continue;
+            }
+            if sec.kind == SectionKind::GraphStats && built_graph_stats.is_some() {
+                continue;
+            }
+            let byte_len = sec
+                .checked_byte_len()
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "section byte length overflow"))?;
+            specs.push(StreamingSectionSpec {
+                kind: sec.kind,
+                elem_size: sec.elem_size,
+                elem_len: sec.elem_len,
+                byte_len,
+                checksum: sec.checksum,
+                source: StreamingSectionSource::FileRange { path: src, offset: sec.offset, byte_len },
+            });
+        }
+        if !built_key_radix.is_empty() {
+            let bytes = as_bytes(&built_key_radix);
+            specs.push(StreamingSectionSpec {
+                kind: SectionKind::KeyRadixIndex,
+                elem_size: 8,
+                elem_len: built_key_radix.len() as u64,
+                byte_len: bytes.len() as u64,
+                checksum: algo.hash(bytes),
+                source: StreamingSectionSource::Bytes(bytes),
+            });
+        }
+        if let Some(ref gs) = built_graph_stats {
+            specs.push(StreamingSectionSpec {
+                kind: SectionKind::GraphStats,
+                elem_size: 1,
+                elem_len: gs.len() as u64,
+                byte_len: gs.len() as u64,
+                checksum: algo.hash(gs),
+                source: StreamingSectionSource::Bytes(gs),
+            });
+        }
+        drop(src_file);
+        let _ = write_streaming_snapshot_with_flags(dst, &parsed.provenance, parsed.header_flags, algo, &specs)?;
+        return Ok(());
+    }
+
+    let comp_off_entry = find(SectionKind::CsrCompOff)?;
+    let comp_data_entry = find(SectionKind::CsrCompData)?;
+    if comp_data_entry.elem_size != 1 || comp_off_entry.elem_len != node_count + 1 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "invalid compressed CSR sections for decompression"));
+    }
+    let _ = check_entry_file_bounds(comp_off_entry, file_bytes)?;
+    let _ = check_entry_file_bounds(comp_data_entry, file_bytes)?;
+    let src_arc_off_entry = match find_opt(SectionKind::CsrOff) {
+        Some(e) if e.elem_len > 0 => {
+            if e.elem_len != node_count + 1 {
+                return Err(io::Error::new(ErrorKind::InvalidData, "csr.off length mismatch during decompression"));
+            }
+            let _ = check_entry_file_bounds(e, file_bytes)?;
+            Some(e)
+        }
+        _ => None,
+    };
+    let comp_data_total = comp_data_entry.elem_len;
+
+    let off_u64_guard = TempFileGuard::sibling(dst, "flat_off64");
+    let off_u32_guard = TempFileGuard::sibling(dst, "flat_off32");
+    let adj_guard = TempFileGuard::sibling(dst, "flat_adj");
+    let etype_guard = TempFileGuard::sibling(dst, "flat_etype");
+
+    let mut off_u64_w = StreamingChecksumWriter::create(off_u64_guard.path(), algo)?;
+    let mut adj_w = StreamingChecksumWriter::create(adj_guard.path(), algo)?;
+    let mut etype_w = StreamingChecksumWriter::create(etype_guard.path(), algo)?;
+
+    let mut comp_off_r = BufReader::with_capacity(1 << 18, File::open(src)?);
+    comp_off_r.seek(SeekFrom::Start(comp_off_entry.offset))?;
+    let mut comp_data_r = BufReader::with_capacity(1 << 18, File::open(src)?);
+    comp_data_r.seek(SeekFrom::Start(comp_data_entry.offset))?;
+    let mut src_arc_off_r = match src_arc_off_entry {
+        Some(e) => {
+            let mut r = BufReader::with_capacity(1 << 18, File::open(src)?);
+            r.seek(SeekFrom::Start(e.offset))?;
+            let first = read_u32_or_u64_le(&mut r, e.elem_size)?;
+            if first != 0 {
+                return Err(io::Error::new(ErrorKind::InvalidData, "csr.off[0] is non-zero during decompression"));
+            }
+            Some((r, e.elem_size, 0u64))
+        }
+        None => None,
+    };
+
+    let mut prev_byte_off = read_u32_or_u64_le(&mut comp_off_r, comp_off_entry.elem_size)?;
+    if prev_byte_off != 0 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "csr.comp_off[0] is non-zero"));
+    }
+    let mut arc_cursor = 0u64;
+    off_u64_w.write_all(&0u64.to_le_bytes())?;
+
+    let mut row_buf: Vec<u8> = Vec::new();
+    let mut adj_batch_bytes: Vec<u8> = Vec::with_capacity(csr_codec::DECODE_BATCH * 4);
+    let mut etype_batch: [u8; csr_codec::DECODE_BATCH] = [0u8; csr_codec::DECODE_BATCH];
+
+    for _u in 0..node_count {
+        let next_byte_off = read_u32_or_u64_le(&mut comp_off_r, comp_off_entry.elem_size)?;
+        if next_byte_off < prev_byte_off || next_byte_off > comp_data_total {
+            return Err(io::Error::new(ErrorKind::InvalidData, "corrupted csr.comp_off during decompression"));
+        }
+        let expected_row = match src_arc_off_r {
+            Some((ref mut r, es, ref mut prev_ao)) => {
+                let next_ao = read_u32_or_u64_le(r, es)?;
+                if next_ao < *prev_ao {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "non-monotonic csr.off during decompression"));
+                }
+                let deg = usize::try_from(next_ao - *prev_ao)
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "row degree exceeds usize"))?;
+                *prev_ao = next_ao;
+                Some(deg)
+            }
+            None => None,
+        };
+        let row_len_bytes = (next_byte_off - prev_byte_off) as usize;
+        prev_byte_off = next_byte_off;
+
+        row_buf.resize(row_len_bytes, 0);
+        if row_len_bytes > 0 {
+            comp_data_r.read_exact(&mut row_buf)?;
+        }
+        let validated_arcs = csr_codec::validate_row(&row_buf, node_count as usize, max_et, expected_row)?;
+        let mut decoded_arcs = 0usize;
+        let mut io_err: Option<io::Error> = None;
+
+        for run in RowRuns::new(&row_buf) {
+            etype_batch.fill(run.code);
+            csr_codec::decode_run_batches(run.delta_payload, run.run_len, |batch, _| {
+                adj_batch_bytes.clear();
+                for &v in batch {
+                    adj_batch_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                if let Err(e) = adj_w.write_all(&adj_batch_bytes) {
+                    io_err = Some(e);
+                    return false;
+                }
+                if let Err(e) = etype_w.write_all(&etype_batch[..batch.len()]) {
+                    io_err = Some(e);
+                    return false;
+                }
+                decoded_arcs += batch.len();
+                true
+            });
+            if let Some(e) = io_err {
+                return Err(e);
+            }
+        }
+        if decoded_arcs != validated_arcs {
+            return Err(io::Error::new(ErrorKind::InvalidData, "compressed CSR row decode count mismatch"));
+        }
+        arc_cursor += decoded_arcs as u64;
+        off_u64_w.write_all(&arc_cursor.to_le_bytes())?;
+    }
+    if prev_byte_off != comp_data_total {
+        return Err(io::Error::new(ErrorKind::InvalidData, "csr.comp_off end does not match csr.comp_data length"));
+    }
+    for kind in [SectionKind::CsrArcWeights, SectionKind::CsrArcTimestamps, SectionKind::CsrArcAmounts] {
+        if let Some(e) = find_opt(kind)
+            && e.elem_len > 0
+            && e.elem_len != arc_cursor
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("{} length {} does not match decompressed arc count {arc_cursor}", kind.name(), e.elem_len),
+            ));
+        }
+    }
+    drop(src_arc_off_r);
+
+    let (off_u64_bytes, off_u64_cksum) = off_u64_w.finish()?;
+    let (adj_bytes, adj_cksum) = adj_w.finish()?;
+    let (etype_bytes, etype_cksum) = etype_w.finish()?;
+
+    let (off_path, off_elem_size, off_bytes, off_cksum) = if u32::try_from(arc_cursor).is_ok() {
+        let (b, c) = narrow_u64_offsets_to_u32_file(off_u64_guard.path(), off_u32_guard.path(), node_count + 1, algo)?;
+        (off_u32_guard.path(), 4u32, b, c)
+    } else {
+        (off_u64_guard.path(), 8u32, off_u64_bytes, off_u64_cksum)
+    };
+
+    drop(comp_off_r);
+    drop(comp_data_r);
+    drop(src_file);
+
+    let empty_cksum = algo.hash(&[]);
+    let mut specs: Vec<StreamingSectionSpec<'_>> = Vec::with_capacity(parsed.sections.len() + 6);
+    let mut has_arc_weights = false;
+    let mut has_node_degree = false;
+    let mut has_node_penalty = false;
+
+    for &sec in &parsed.sections {
+        match sec.kind {
+            SectionKind::CsrCompOff => {
+                specs.push(StreamingSectionSpec {
+                    kind: SectionKind::CsrOff,
+                    elem_size: off_elem_size,
+                    elem_len: node_count + 1,
+                    byte_len: off_bytes,
+                    checksum: off_cksum,
+                    source: StreamingSectionSource::TempFile(off_path),
+                });
+                specs.push(StreamingSectionSpec {
+                    kind: SectionKind::CsrAdj,
+                    elem_size: 4,
+                    elem_len: arc_cursor,
+                    byte_len: adj_bytes,
+                    checksum: adj_cksum,
+                    source: StreamingSectionSource::TempFile(adj_guard.path()),
+                });
+                specs.push(StreamingSectionSpec {
+                    kind: SectionKind::CsrEtype,
+                    elem_size: 1,
+                    elem_len: arc_cursor,
+                    byte_len: etype_bytes,
+                    checksum: etype_cksum,
+                    source: StreamingSectionSource::TempFile(etype_guard.path()),
+                });
+            }
+            SectionKind::CsrCompData | SectionKind::CsrOff => {}
+            SectionKind::KeyRadixIndex if !built_key_radix.is_empty() => {}
+            SectionKind::GraphStats if built_graph_stats.is_some() => {}
+            _ => {
+                match sec.kind {
+                    SectionKind::CsrArcWeights => has_arc_weights = true,
+                    SectionKind::NodeDegree => has_node_degree = true,
+                    SectionKind::NodePenalty => has_node_penalty = true,
+                    _ => {}
+                }
+                let byte_len = sec
+                    .checked_byte_len()
+                    .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "section byte length overflow"))?;
+                specs.push(StreamingSectionSpec {
+                    kind: sec.kind,
+                    elem_size: sec.elem_size,
+                    elem_len: sec.elem_len,
+                    byte_len,
+                    checksum: sec.checksum,
+                    source: StreamingSectionSource::FileRange { path: src, offset: sec.offset, byte_len },
+                });
+            }
+        }
+    }
+
+    if !has_arc_weights {
+        specs.push(StreamingSectionSpec {
+            kind: SectionKind::CsrArcWeights,
+            elem_size: 4,
+            elem_len: 0,
+            byte_len: 0,
+            checksum: empty_cksum,
+            source: StreamingSectionSource::Bytes(&[]),
+        });
+    }
+    if !has_node_degree {
+        specs.push(StreamingSectionSpec {
+            kind: SectionKind::NodeDegree,
+            elem_size: 4,
+            elem_len: 0,
+            byte_len: 0,
+            checksum: empty_cksum,
+            source: StreamingSectionSource::Bytes(&[]),
+        });
+    }
+    if !has_node_penalty {
+        specs.push(StreamingSectionSpec {
+            kind: SectionKind::NodePenalty,
+            elem_size: 4,
+            elem_len: 0,
+            byte_len: 0,
+            checksum: empty_cksum,
+            source: StreamingSectionSource::Bytes(&[]),
+        });
+    }
+    if !built_key_radix.is_empty() {
+        let bytes = as_bytes(&built_key_radix);
+        specs.push(StreamingSectionSpec {
+            kind: SectionKind::KeyRadixIndex,
+            elem_size: 8,
+            elem_len: built_key_radix.len() as u64,
+            byte_len: bytes.len() as u64,
+            checksum: algo.hash(bytes),
+            source: StreamingSectionSource::Bytes(bytes),
+        });
+    }
+    if let Some(ref gs) = built_graph_stats {
+        specs.push(StreamingSectionSpec {
+            kind: SectionKind::GraphStats,
+            elem_size: 1,
+            elem_len: gs.len() as u64,
+            byte_len: gs.len() as u64,
+            checksum: algo.hash(gs),
+            source: StreamingSectionSource::Bytes(gs),
+        });
+    }
+
+    let out_flags = (parsed.header_flags & !INCOMPAT_FLAG_COMPRESSED_CSR) | COMPAT_FLAG_SORTED_CSR;
+    let _ = write_streaming_snapshot_with_flags(dst, &parsed.provenance, out_flags, algo, &specs)?;
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1897,7 +3511,7 @@ fn parse_header(buf: &[u8]) -> io::Result<ParsedHeader> {
         ));
     }
     let flags = u32::from_le_bytes(buf[12..16].try_into().unwrap());
-    if (flags & INCOMPAT_FLAGS_MASK) != 0 {
+    if (flags & INCOMPAT_FLAGS_MASK & !KNOWN_INCOMPAT_FLAGS) != 0 {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("unsupported incompatible snapshot header flags {flags:#010x}"),
@@ -2136,8 +3750,8 @@ mod tests {
         assert!(!legacy_snap.graph.is_sorted_csr());
         drop(legacy_snap);
 
-        // Low-16-bit incompatible flag must be rejected.
-        bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
+        // Unknown low-16-bit incompatible flag must be rejected.
+        bytes[12..16].copy_from_slice(&(1u32 << 15).to_le_bytes());
         recompute_header_checksum(&mut bytes);
         fs::write(&path, &bytes).expect("rewrite incompat");
         let err = open_snapshot(&path).unwrap_err();
@@ -2867,5 +4481,521 @@ mod tests {
         let err = open_snapshot_from_bytes(Arc::from(unaligned), false).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(err.to_string().contains("aligned"), "unexpected error: {err}");
+    }
+
+    fn clear_section_len_in_dir(bytes: &mut [u8], target_kind: SectionKind) {
+        let dir_start = header_dir_start(bytes);
+        let section_count = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
+        let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let empty_cksum = ChecksumAlgo::from_header_flags(flags).hash(&[]);
+        for i in 0..section_count {
+            let base = dir_start + i * DIR_ENTRY_BYTES;
+            let raw_kind = u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap());
+            if raw_kind == target_kind as u32 {
+                bytes[base + 16..base + 24].copy_from_slice(&0u64.to_le_bytes());
+                bytes[base + 24..base + 32].copy_from_slice(&empty_cksum.to_le_bytes());
+                recompute_header_checksum(bytes);
+                return;
+            }
+        }
+        panic!("section {target_kind:?} not found");
+    }
+
+    #[test]
+    fn verify_mode_header_only_graph_stats_and_legacy_fallback() {
+        let snap = sample_snapshot();
+        let raw = write_snapshot_to_vec(&snap).expect("serialize");
+
+        // 1. With GraphStats present, HeaderOnly preserves exact min_explicit_weight (0.75) and LabelIndex.
+        let ho = open_snapshot_from_bytes_with_options(
+            Arc::from(raw.clone()),
+            OpenOptions { verify: VerifyMode::HeaderOnly },
+        )
+        .expect("HeaderOnly open");
+        assert!((ho.graph.min_explicit_weight() - 0.75).abs() < 1e-12);
+        assert!(ho.has_label_index());
+        assert_eq!(ho.label_node_count(1), 2);
+        assert_eq!(ho.label_node_count(2), 1);
+
+        // 2. Legacy weighted snapshot WITHOUT GraphStats:
+        //    - HeaderOnly MUST fall back to f64::MIN_POSITIVE (NEVER 0.0) so pruning at rem == 0.0 works.
+        //    - Structural / Full still scan arc_weights and recover exact 0.75.
+        let mut legacy = raw.clone();
+        clear_section_len_in_dir(&mut legacy, SectionKind::GraphStats);
+        let legacy_ho = open_snapshot_from_bytes_with_options(
+            Arc::from(legacy.clone()),
+            OpenOptions { verify: VerifyMode::HeaderOnly },
+        )
+        .expect("legacy HeaderOnly open");
+        assert_eq!(legacy_ho.graph.min_explicit_weight(), f64::MIN_POSITIVE);
+        assert!(legacy_ho.graph.min_explicit_weight() > 0.0);
+        // Verify PairQuery works cleanly with tight cost_cap == 0.0 and exact shortest path cost.
+        let view = legacy_ho.graph.view(legacy_ho.schema.all_edge_types_mask(), 100, crate::Direction::Undirected);
+        let mut sc = crate::Searcher::new(3);
+        let (none_res, _) = crate::PairQuery::new(0, 2).max_hops(4).cost_cap(0.0).run(&mut sc, view);
+        assert!(none_res.is_none());
+        let (ok_res, _) = crate::PairQuery::new(0, 2).max_hops(4).cost_cap(10.0).run(&mut sc, view);
+        assert_eq!(ok_res.unwrap().nodes, vec![0, 1, 2]);
+
+        let legacy_struct =
+            open_snapshot_from_bytes_with_options(Arc::from(legacy), OpenOptions { verify: VerifyMode::Structural })
+                .expect("legacy Structural open");
+        assert!((legacy_struct.graph.min_explicit_weight() - 0.75).abs() < 1e-12);
+
+        // 3. HeaderOnly genuinely skips full-array scans (corrupt adj with valid checksum is rejected
+        //    by Structural/Full, while HeaderOnly succeeds because header+endpoints are valid).
+        let mut bad_adj = raw;
+        patch_section_and_rechecksum(&mut bad_adj, SectionKind::CsrAdj, |sec| {
+            sec[0..4].copy_from_slice(&999u32.to_le_bytes());
+        });
+        assert!(
+            open_snapshot_from_bytes_with_options(
+                Arc::from(bad_adj.clone()),
+                OpenOptions { verify: VerifyMode::Structural },
+            )
+            .is_err()
+        );
+        assert!(
+            open_snapshot_from_bytes_with_options(Arc::from(bad_adj), OpenOptions { verify: VerifyMode::HeaderOnly },)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn optional_node_penalty_empty_when_alpha_zero_and_on_the_fly_when_alpha_positive() {
+        // 1. alpha == 0.0 emits NodePenalty with elem_len == 0.
+        let mut s0 = Schema::new(0.0);
+        let l0 = s0.add_label("Node", true).unwrap();
+        let e0 = s0.add_edge_type("LINK", 1.0, false).unwrap();
+        let g0 = build_csr(&s0, 4, vec![l0; 4], &[(0, 1, e0, None), (1, 2, e0, None), (2, 3, e0, None)], None);
+        let snap0 = Snapshot::from_parts(
+            s0,
+            Provenance { node_count: 4, edge_count: 3, created_at: 0, dataset: "no-pen".into() },
+            g0,
+            NodeAttrs::default(),
+            EdgeAttrs::default(),
+            &["0".into(), "1".into(), "2".into(), "3".into()],
+            &[],
+        );
+        let raw0 = write_snapshot_to_vec(&snap0).expect("write alpha=0");
+        let info0 = inspect_snapshot_bytes(&raw0, true).expect("inspect alpha=0");
+        let pen_sec = info0.sections.iter().find(|s| s.kind == SectionKind::NodePenalty).unwrap();
+        assert_eq!(pen_sec.elem_len, 0, "alpha==0.0 must emit empty node.penalty");
+        let loaded0 = open_snapshot_from_bytes(Arc::from(raw0), true).expect("open alpha=0");
+        for u in 0..4 {
+            assert_eq!(loaded0.graph.penalty(u), 0.0);
+        }
+
+        // 2. alpha > 0.0 with empty NodePenalty computes penalties on the fly bit-identically
+        //    (including explicit degree > 4096 beyond penalty_lut!).
+        let mut s1 = Schema::new(0.65);
+        let lp = s1.add_label("Person", false).unwrap();
+        let lc = s1.add_label("Company", true).unwrap();
+        let ew = s1.add_edge_type("WORKS_AT", 1.5, false).unwrap();
+        let g1 = build_csr(
+            &s1,
+            4,
+            vec![lp, lc, lc, lp],
+            &[(0, 1, ew, None), (1, 2, ew, None), (2, 3, ew, None)],
+            Some(vec![1, 25, 5000, 1]),
+        );
+        let snap1 = Snapshot::from_parts(
+            s1,
+            Provenance { node_count: 4, edge_count: 3, created_at: 0, dataset: "otf-pen".into() },
+            g1,
+            NodeAttrs::default(),
+            EdgeAttrs::default(),
+            &["n0".into(), "n1".into(), "n2".into(), "n3".into()],
+            &[],
+        );
+        let raw1 = write_snapshot_to_vec(&snap1).expect("write alpha>0");
+        let mut stripped = raw1.clone();
+        clear_section_len_in_dir(&mut stripped, SectionKind::NodePenalty);
+        let with_pen = open_snapshot_from_bytes(Arc::from(raw1), true).expect("open precomputed");
+        let otf_pen = open_snapshot_from_bytes(Arc::from(stripped), true).expect("open on-the-fly");
+        for u in 0..4 {
+            assert_eq!(
+                otf_pen.graph.penalty(u).to_bits(),
+                with_pen.graph.penalty(u).to_bits(),
+                "on-the-fly penalty mismatch for node {u}"
+            );
+        }
+        assert_eq!(otf_pen.graph.penalty(0), 0.0);
+        assert!(otf_pen.graph.penalty(1) > 0.0);
+        assert!(otf_pen.graph.penalty(2) > otf_pen.graph.penalty(1));
+
+        let mut sc1 = crate::Searcher::new(4);
+        let mut sc2 = crate::Searcher::new(4);
+        let (p1, _) = crate::PairQuery::new(0, 3).max_hops(4).cost_cap(50.0).run(
+            &mut sc1,
+            with_pen.graph.view(with_pen.schema.all_edge_types_mask(), 10_000, crate::Direction::Undirected),
+        );
+        let (p2, _) = crate::PairQuery::new(0, 3).max_hops(4).cost_cap(50.0).run(
+            &mut sc2,
+            otf_pen.graph.view(otf_pen.schema.all_edge_types_mask(), 10_000, crate::Direction::Undirected),
+        );
+        assert_eq!(p1.unwrap().cost.to_bits(), p2.unwrap().cost.to_bits());
+    }
+
+    #[test]
+    fn key_radix_index_exact_resolution_across_page_boundaries_and_duplicates() {
+        let n = 2500usize;
+        let mut schema = Schema::new(0.0);
+        let la = schema.add_label("A", false).unwrap();
+        let lb = schema.add_label("B", false).unwrap();
+        let e = schema.add_edge_type("E", 1.0, false).unwrap();
+        let mut labels = Vec::with_capacity(n);
+        let mut keys = Vec::with_capacity(n);
+        for i in 0..n {
+            if i == 100 || i == 1500 {
+                // Duplicate key shared across two different labels.
+                labels.push(if i == 100 { la } else { lb });
+                keys.push("shared-dup-key".to_string());
+            } else {
+                labels.push(if i % 2 == 0 { la } else { lb });
+                keys.push(format!("node-key-{i:06}"));
+            }
+        }
+        let g = build_csr(&schema, n, labels, &[(0, 1, e, None)], None);
+        let snap = Snapshot::from_parts(
+            schema,
+            Provenance { node_count: n as u32, edge_count: 1, created_at: 0, dataset: "radix".into() },
+            g,
+            NodeAttrs::default(),
+            EdgeAttrs::default(),
+            &keys,
+            &[],
+        );
+
+        let raw = write_snapshot_to_vec(&snap).expect("write radix");
+        let loaded = open_snapshot_from_bytes(Arc::from(raw.clone()), true).expect("open radix full");
+        assert!(loaded.has_key_radix());
+
+        let loaded_ho = open_snapshot_from_bytes_with_options(
+            Arc::from(raw.clone()),
+            OpenOptions { verify: VerifyMode::HeaderOnly },
+        )
+        .expect("open radix HeaderOnly");
+        assert!(loaded_ho.has_key_radix());
+
+        // Compare against stripped snapshot (no KeyRadixIndex).
+        let mut no_radix_bytes = raw.clone();
+        clear_section_len_in_dir(&mut no_radix_bytes, SectionKind::KeyRadixIndex);
+        let no_radix = open_snapshot_from_bytes(Arc::from(no_radix_bytes), true).expect("open without radix");
+        assert!(!no_radix.has_key_radix());
+
+        for u in [0usize, 1, 510, 511, 512, 513, 1023, 1024, 1535, 1536, 2047, 2048, 2498, 2499] {
+            let k = &keys[u];
+            assert_eq!(loaded.resolve(None, k), no_radix.resolve(None, k), "resolve mismatch for {k}");
+            assert_eq!(loaded_ho.resolve(None, k), no_radix.resolve(None, k), "HeaderOnly resolve mismatch for {k}");
+            assert_eq!(loaded.resolve_all(k), no_radix.resolve_all(k), "resolve_all mismatch for {k}");
+        }
+        assert_eq!(loaded.resolve(Some(la), "shared-dup-key"), Some(100));
+        assert_eq!(loaded.resolve(Some(lb), "shared-dup-key"), Some(1500));
+        assert_eq!(loaded.resolve_all("shared-dup-key").len(), 2);
+        for missing in ["", "000000", "zzzzzz", "node-key-000511x", "not-in-graph"] {
+            assert_eq!(loaded.resolve(None, missing), None);
+            assert!(loaded.resolve_all(missing).is_empty());
+        }
+
+        // Corrupt a fence value -> Full verify must catch it.
+        let mut bad_radix = raw;
+        patch_section_and_rechecksum(&mut bad_radix, SectionKind::KeyRadixIndex, |sec| {
+            sec[0..8].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
+        });
+        assert!(open_snapshot_from_bytes(Arc::from(bad_radix), true).is_err());
+    }
+
+    #[test]
+    fn compress_decompress_roundtrip_unsorted_and_no_csr_off_mode() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let flat_path = dir.join(format!("rgraph_m1a_flat_{pid}.rgraph"));
+        let comp_path = dir.join(format!("rgraph_m1a_comp_{pid}.rgraph"));
+        let resave_path = dir.join(format!("rgraph_m1a_resave_{pid}.rgraph"));
+        let decomp_path = dir.join(format!("rgraph_m1a_decomp_{pid}.rgraph"));
+
+        let snap = sample_snapshot();
+        write_snapshot(&snap, &flat_path).expect("write flat");
+        compress_snapshot_file(&flat_path, &comp_path).expect("compress");
+
+        let info_c = inspect_snapshot(&comp_path, true).expect("inspect compressed");
+        assert!(info_c.compressed_csr);
+        assert!(info_c.sorted_csr);
+        assert!(crate::report::render_snapshot_info(&info_c).contains("Compressed CSR  : true"));
+        assert!(crate::report::snapshot_info_to_json(&info_c, true).contains("\"compressedCsr\":true"));
+
+        let loaded_c = open_snapshot_verified(&comp_path, true).expect("open compressed full");
+        assert!(loaded_c.graph.is_compressed_csr());
+        loaded_c.warm_hybrid();
+        loaded_c.warm_hybrid_with_options(true);
+        assert_eq!(loaded_c.graph.arc_count(), snap.graph.arc_count());
+        assert_eq!(loaded_c.resolve_ref("Person:p-1"), Some(0));
+        assert_eq!(loaded_c.edge_attrs.get(1, 2, 1, "role"), Some(AttrValue::String("Engineer".into())));
+
+        // Re-save compressed snapshot directly without decompressing.
+        write_snapshot(&loaded_c, &resave_path).expect("resave compressed");
+        let info_r = inspect_snapshot(&resave_path, true).expect("inspect resaved");
+        assert!(info_r.compressed_csr);
+
+        // Decompress back to flat.
+        decompress_snapshot_file(&resave_path, &decomp_path).expect("decompress");
+        let info_d = inspect_snapshot(&decomp_path, true).expect("inspect decompressed");
+        assert!(!info_d.compressed_csr);
+        let loaded_d = open_snapshot_verified(&decomp_path, true).expect("open decompressed");
+        assert!(!loaded_d.graph.is_compressed_csr());
+        assert_eq!(loaded_d.graph.arc_count(), snap.graph.arc_count());
+        assert_eq!(loaded_d.graph.arc_explicit_weight(0), Some(0.75));
+        drop(loaded_c);
+        drop(loaded_d);
+        crate::region::evict_file_cache(&comp_path);
+
+        // Unsorted legacy snapshot WITHOUT per-arc columns compresses cleanly; WITH per-arc columns is rejected.
+        let mut unsorted_weighted = fs::read(&flat_path).expect("read flat");
+        let f0 = u32::from_le_bytes(unsorted_weighted[12..16].try_into().unwrap());
+        unsorted_weighted[12..16].copy_from_slice(&(f0 & !COMPAT_FLAG_SORTED_CSR).to_le_bytes());
+        recompute_header_checksum(&mut unsorted_weighted);
+        let unsorted_w_path = dir.join(format!("rgraph_m1a_unsorted_w_{pid}.rgraph"));
+        let unsorted_out_path = dir.join(format!("rgraph_m1a_unsorted_out_{pid}.rgraph"));
+        fs::write(&unsorted_w_path, &unsorted_weighted).expect("write unsorted weighted");
+        assert!(compress_snapshot_file(&unsorted_w_path, &unsorted_out_path).is_err());
+
+        // Unweighted compressed snapshot with CsrOff omitted (NodeDegree only) opens & queries cleanly!
+        let mut s_unw = Schema::new(0.0);
+        let l = s_unw.add_label("N", false).unwrap();
+        let e = s_unw.add_edge_type("E", 1.0, false).unwrap();
+        let g_unw = build_csr(
+            &s_unw,
+            4,
+            vec![l; 4],
+            &[(0, 1, e, None), (1, 2, e, None), (2, 3, e, None)],
+            Some(vec![1, 2, 2, 1]),
+        );
+        let snap_unw = Snapshot::from_parts(
+            s_unw,
+            Provenance { node_count: 4, edge_count: 3, created_at: 0, dataset: "no-off".into() },
+            g_unw,
+            NodeAttrs::default(),
+            EdgeAttrs::default(),
+            &["0".into(), "1".into(), "2".into(), "3".into()],
+            &[],
+        );
+        let unw_flat_path = dir.join(format!("rgraph_m1a_unw_flat_{pid}.rgraph"));
+        let unw_comp_path = dir.join(format!("rgraph_m1a_unw_comp_{pid}.rgraph"));
+        write_snapshot(&snap_unw, &unw_flat_path).expect("write unw flat");
+        compress_snapshot_file(&unw_flat_path, &unw_comp_path).expect("compress unw");
+        let mut no_off_bytes = fs::read(&unw_comp_path).expect("read unw comp");
+        clear_section_len_in_dir(&mut no_off_bytes, SectionKind::CsrOff);
+        for mode in [VerifyMode::Full, VerifyMode::Structural, VerifyMode::HeaderOnly] {
+            let loaded_no_off =
+                open_snapshot_from_bytes_with_options(Arc::from(no_off_bytes.clone()), OpenOptions { verify: mode })
+                    .expect("open compressed without csr.off");
+            assert!(loaded_no_off.graph.is_compressed_csr());
+            assert_eq!(loaded_no_off.graph.degree(1), 2);
+            assert_eq!(loaded_no_off.graph.row_arc_count(1), 2);
+            let view =
+                loaded_no_off.graph.view(loaded_no_off.schema.all_edge_types_mask(), 100, crate::Direction::Undirected);
+            let mut sc = crate::Searcher::new(4);
+            let (p, _) = crate::PairQuery::new(0, 3).max_hops(5).cost_cap(10.0).run(&mut sc, view);
+            assert_eq!(p.unwrap().nodes, vec![0, 1, 2, 3]);
+        }
+
+        for p in [
+            flat_path,
+            comp_path,
+            resave_path,
+            decomp_path,
+            unsorted_w_path,
+            unsorted_out_path,
+            unw_flat_path,
+            unw_comp_path,
+        ] {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn compress_decompress_edge_cases_inplace_and_corrupt_rejection() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+
+        // 1. Empty graph (0 nodes, 0 arcs) & single isolated node (1 node, 0 arcs) round-trip + in-place src == dst.
+        for (tag, n) in [("empty", 0usize), ("singleton", 1usize)] {
+            let mut s = Schema::new(0.0);
+            let l = s.add_label("N", false).unwrap();
+            let _ = s.add_edge_type("E", 1.0, false).unwrap();
+            let g = build_csr(&s, n, vec![l; n], &[], None);
+            let keys: Vec<String> = (0..n).map(|i| format!("k{i}")).collect();
+            let snap = Snapshot::from_parts(
+                s,
+                Provenance { node_count: n as u32, edge_count: 0, created_at: 0, dataset: tag.into() },
+                g,
+                NodeAttrs::default(),
+                EdgeAttrs::default(),
+                &keys,
+                &[],
+            );
+            let p = dir.join(format!("rgraph_m1a_edge_{tag}_{pid}.rgraph"));
+            write_snapshot(&snap, &p).expect("write");
+            // In-place compress (`src == dst`).
+            compress_snapshot_file(&p, &p).expect("in-place compress");
+            for mode in [VerifyMode::Full, VerifyMode::Structural, VerifyMode::HeaderOnly] {
+                let loaded = open_snapshot_with_options(&p, OpenOptions { verify: mode }).expect("open compressed");
+                assert!(loaded.graph.is_compressed_csr());
+                assert_eq!(loaded.graph.node_count(), n);
+                assert_eq!(loaded.graph.arc_count(), 0);
+            }
+            // Idempotent compress of already-compressed file in-place.
+            compress_snapshot_file(&p, &p).expect("idempotent compress");
+            // In-place decompress (`src == dst`).
+            decompress_snapshot_file(&p, &p).expect("in-place decompress");
+            let flat = open_snapshot_verified(&p, true).expect("open decompressed");
+            assert!(!flat.graph.is_compressed_csr());
+            assert_eq!(flat.graph.node_count(), n);
+            drop(flat);
+            let _ = fs::remove_file(&p);
+        }
+
+        // 2. Corrupt flat CSR marked COMPAT_FLAG_SORTED_CSR with unsorted row or bit-6 etype must return Err (no panic!).
+        let mut s = Schema::new(0.0);
+        let l = s.add_label("N", false).unwrap();
+        let e = s.add_edge_type("E", 1.0, false).unwrap();
+        let g = build_csr(&s, 4, vec![l; 4], &[(0, 1, e, None), (0, 2, e, None), (0, 3, e, None)], None);
+        let snap = Snapshot::from_parts(
+            s,
+            Provenance { node_count: 4, edge_count: 3, created_at: 0, dataset: "corrupt".into() },
+            g,
+            NodeAttrs::default(),
+            EdgeAttrs::default(),
+            &["0".into(), "1".into(), "2".into(), "3".into()],
+            &[],
+        );
+        let raw = write_snapshot_to_vec(&snap).expect("write");
+
+        let mut unsorted_claimed = raw.clone();
+        patch_section_and_rechecksum(&mut unsorted_claimed, SectionKind::CsrAdj, |sec| {
+            // Node 0's row has [1, 2, 3]; swap [0] and [1] -> [2, 1, 3] (unsorted!).
+            let a = u32::from_le_bytes(sec[0..4].try_into().unwrap());
+            let b = u32::from_le_bytes(sec[4..8].try_into().unwrap());
+            sec[0..4].copy_from_slice(&b.to_le_bytes());
+            sec[4..8].copy_from_slice(&a.to_le_bytes());
+        });
+        let p_unsorted = dir.join(format!("rgraph_m1a_bad_unsorted_{pid}.rgraph"));
+        let p_out = dir.join(format!("rgraph_m1a_bad_out_{pid}.rgraph"));
+        fs::write(&p_unsorted, &unsorted_claimed).expect("write unsorted");
+        let err = compress_snapshot_file(&p_unsorted, &p_out).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        let mut bad_etype_bit6 = raw;
+        patch_section_and_rechecksum(&mut bad_etype_bit6, SectionKind::CsrEtype, |sec| {
+            sec[0] |= csr_codec::RUN_FLAG_SKIP_TABLE;
+        });
+        let p_bit6 = dir.join(format!("rgraph_m1a_bad_bit6_{pid}.rgraph"));
+        fs::write(&p_bit6, &bad_etype_bit6).expect("write bit6");
+        let err = compress_snapshot_file(&p_bit6, &p_out).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        // 3. Corrupt compressed skip table rejected in Structural mode AND corrupt CsrOff rejected by decompress.
+        let mut s_hub = Schema::new(0.0);
+        let lh = s_hub.add_label("N", false).unwrap();
+        let eh = s_hub.add_edge_type("E", 1.0, true).unwrap();
+        let n_hub = 1050usize;
+        let hub_edges: Vec<_> = (1..n_hub as u32).map(|v| (0, v, eh, None)).collect();
+        let g_hub = build_csr(&s_hub, n_hub, vec![lh; n_hub], &hub_edges, None);
+        let hub_keys: Vec<String> = (0..n_hub).map(|i| format!("h{i}")).collect();
+        let snap_hub = Snapshot::from_parts(
+            s_hub,
+            Provenance {
+                node_count: n_hub as u32,
+                edge_count: hub_edges.len() as u64,
+                created_at: 0,
+                dataset: "hub".into(),
+            },
+            g_hub,
+            NodeAttrs::default(),
+            EdgeAttrs::default(),
+            &hub_keys,
+            &[],
+        );
+        let p_hub_flat = dir.join(format!("rgraph_m1a_hub_flat_{pid}.rgraph"));
+        let p_hub_comp = dir.join(format!("rgraph_m1a_hub_comp_{pid}.rgraph"));
+        write_snapshot(&snap_hub, &p_hub_flat).expect("write hub");
+        compress_snapshot_file(&p_hub_flat, &p_hub_comp).expect("compress hub");
+
+        let mut bad_skip_bytes = fs::read(&p_hub_comp).expect("read hub comp");
+        patch_section_and_rechecksum(&mut bad_skip_bytes, SectionKind::CsrCompData, |sec| {
+            // Node 0's run starts with 1B raw_code + 2B run_len (1049) + 2B payload_bytes, then skip table!
+            // Flip the first skip-table entry's `last_target`.
+            sec[5] ^= 0xFF;
+        });
+        assert!(
+            open_snapshot_from_bytes_with_options(
+                Arc::from(bad_skip_bytes.clone()),
+                OpenOptions { verify: VerifyMode::Structural },
+            )
+            .is_err(),
+            "corrupt skip table MUST be rejected in Structural mode"
+        );
+        let p_bad_comp = dir.join(format!("rgraph_m1a_bad_comp_{pid}.rgraph"));
+        fs::write(&p_bad_comp, &bad_skip_bytes).expect("write bad comp");
+        assert!(decompress_snapshot_file(&p_bad_comp, &p_out).is_err());
+
+        for p in [p_unsorted, p_bit6, p_hub_flat, p_hub_comp, p_bad_comp, p_out] {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn header_only_and_full_reject_malformed_graph_stats_and_label_index() {
+        let snap = sample_snapshot();
+        let raw = write_snapshot_to_vec(&snap).expect("serialize");
+
+        // 1. Wrong version in GraphStats rejected in HeaderOnly and Full.
+        let mut bad_ver = raw.clone();
+        patch_section_and_rechecksum(&mut bad_ver, SectionKind::GraphStats, |sec| {
+            sec[0..4].copy_from_slice(&99u32.to_le_bytes());
+        });
+        for mode in [VerifyMode::HeaderOnly, VerifyMode::Structural, VerifyMode::Full] {
+            assert!(
+                open_snapshot_from_bytes_with_options(Arc::from(bad_ver.clone()), OpenOptions { verify: mode })
+                    .is_err()
+            );
+        }
+
+        // 2. Non-positive (0.0, -1.0) or infinite min_explicit_weight rejected in all modes.
+        for bad_val in [0.0f64, -1.0f64, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad_w = raw.clone();
+            patch_section_and_rechecksum(&mut bad_w, SectionKind::GraphStats, |sec| {
+                sec[8..16].copy_from_slice(&bad_val.to_le_bytes());
+            });
+            assert!(
+                open_snapshot_from_bytes_with_options(Arc::from(bad_w), OpenOptions { verify: VerifyMode::HeaderOnly })
+                    .is_err(),
+                "GraphStats weight {bad_val} must be rejected"
+            );
+        }
+
+        // 3. Mismatched GraphStats (valid positive f64 9.5 vs actual 0.75) caught in VerifyMode::Full.
+        let mut mismatched_w = raw.clone();
+        patch_section_and_rechecksum(&mut mismatched_w, SectionKind::GraphStats, |sec| {
+            sec[8..16].copy_from_slice(&9.5f64.to_le_bytes());
+        });
+        assert!(
+            open_snapshot_from_bytes_with_options(Arc::from(mismatched_w), OpenOptions { verify: VerifyMode::Full },)
+                .is_err(),
+            "Full verify must detect GraphStats mismatch against csr.arc_weights"
+        );
+
+        // 4. Corrupted LabelIndex header version rejected even in HeaderOnly mode.
+        let mut bad_lidx = raw;
+        patch_section_and_rechecksum(&mut bad_lidx, SectionKind::LabelIndex, |sec| {
+            sec[0..4].copy_from_slice(&999u32.to_le_bytes());
+        });
+        assert!(
+            open_snapshot_from_bytes_with_options(Arc::from(bad_lidx), OpenOptions { verify: VerifyMode::HeaderOnly })
+                .is_err(),
+            "HeaderOnly must reject corrupt LabelIndex header"
+        );
     }
 }

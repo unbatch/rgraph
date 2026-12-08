@@ -21,22 +21,29 @@ type windowsLib struct {
 	abiVersion        *syscall.LazyProc
 	lastError         *syscall.LazyProc
 	freeString        *syscall.LazyProc
-	snapshotOpen      *syscall.LazyProc
-	snapshotOpenBytes *syscall.LazyProc
-	snapshotWarm      *syscall.LazyProc
-	snapshotClose     *syscall.LazyProc
-	snapshotNodeCount *syscall.LazyProc
-	snapshotEdgeCount *syscall.LazyProc
-	snapshotInfo      *syscall.LazyProc
-	snapshotSchema    *syscall.LazyProc
-	snapshotResolve   *syscall.LazyProc
-	snapshotNode      *syscall.LazyProc
-	snapshotSearch    *syscall.LazyProc
-	deltaApply        *syscall.LazyProc
-	deltaStats        *syscall.LazyProc
-	deltaClearProc    *syscall.LazyProc
-	pSearcherNew      *syscall.LazyProc
-	pSearcherFree     *syscall.LazyProc
+	snapshotOpen                *syscall.LazyProc
+	snapshotOpenWithMode        *syscall.LazyProc
+	snapshotOpenBytes           *syscall.LazyProc
+	snapshotWarm                *syscall.LazyProc
+	snapshotWarmHybrid          *syscall.LazyProc
+	snapshotClose               *syscall.LazyProc
+	snapshotNodeCount           *syscall.LazyProc
+	snapshotEdgeCount           *syscall.LazyProc
+	snapshotInfo                *syscall.LazyProc
+	snapshotSchema              *syscall.LazyProc
+	snapshotResolve             *syscall.LazyProc
+	snapshotNode                *syscall.LazyProc
+	snapshotSearch              *syscall.LazyProc
+	deltaApply                  *syscall.LazyProc
+	deltaStats                  *syscall.LazyProc
+	deltaClearProc              *syscall.LazyProc
+	pSearcherNew                *syscall.LazyProc
+	pSearcherFree               *syscall.LazyProc
+	pSearcherSetAllowDenseSpill *syscall.LazyProc
+	pSearcherSetSparseMaxCap    *syscall.LazyProc
+	pSearcherSetMaxDenseBytes   *syscall.LazyProc
+	pSearcherRelease            *syscall.LazyProc
+	pSearcherResidentBytes      *syscall.LazyProc
 	pCancelNew        *syscall.LazyProc
 	pCancelTrigger    *syscall.LazyProc
 	pCancelFree       *syscall.LazyProc
@@ -115,22 +122,29 @@ func loadLibrary(explicitPath string) (ffiLib, error) {
 		abiVersion:        dll.NewProc("rgraph_abi_version"),
 		lastError:         dll.NewProc("rgraph_last_error"),
 		freeString:        dll.NewProc("rgraph_free_string"),
-		snapshotOpen:      dll.NewProc("rgraph_snapshot_open"),
-		snapshotOpenBytes: dll.NewProc("rgraph_snapshot_open_bytes"),
-		snapshotWarm:      dll.NewProc("rgraph_snapshot_warm"),
-		snapshotClose:     dll.NewProc("rgraph_snapshot_close"),
-		snapshotNodeCount: dll.NewProc("rgraph_snapshot_node_count"),
-		snapshotEdgeCount: dll.NewProc("rgraph_snapshot_edge_count"),
-		snapshotInfo:      dll.NewProc("rgraph_snapshot_info_json"),
-		snapshotSchema:    dll.NewProc("rgraph_snapshot_schema_json"),
-		snapshotResolve:   dll.NewProc("rgraph_snapshot_resolve_ref"),
-		snapshotNode:      dll.NewProc("rgraph_snapshot_node_json"),
-		snapshotSearch:    dll.NewProc("rgraph_snapshot_search_nodes_json"),
-		deltaApply:        dll.NewProc("rgraph_snapshot_delta_apply_json"),
-		deltaStats:        dll.NewProc("rgraph_snapshot_delta_stats_json"),
-		deltaClearProc:    dll.NewProc("rgraph_snapshot_delta_clear"),
-		pSearcherNew:      dll.NewProc("rgraph_searcher_new"),
-		pSearcherFree:     dll.NewProc("rgraph_searcher_free"),
+		snapshotOpen:                dll.NewProc("rgraph_snapshot_open"),
+		snapshotOpenWithMode:        dll.NewProc("rgraph_snapshot_open_with_mode"),
+		snapshotOpenBytes:           dll.NewProc("rgraph_snapshot_open_bytes"),
+		snapshotWarm:                dll.NewProc("rgraph_snapshot_warm"),
+		snapshotWarmHybrid:          dll.NewProc("rgraph_snapshot_warm_hybrid"),
+		snapshotClose:               dll.NewProc("rgraph_snapshot_close"),
+		snapshotNodeCount:           dll.NewProc("rgraph_snapshot_node_count"),
+		snapshotEdgeCount:           dll.NewProc("rgraph_snapshot_edge_count"),
+		snapshotInfo:                dll.NewProc("rgraph_snapshot_info_json"),
+		snapshotSchema:              dll.NewProc("rgraph_snapshot_schema_json"),
+		snapshotResolve:             dll.NewProc("rgraph_snapshot_resolve_ref"),
+		snapshotNode:                dll.NewProc("rgraph_snapshot_node_json"),
+		snapshotSearch:              dll.NewProc("rgraph_snapshot_search_nodes_json"),
+		deltaApply:                  dll.NewProc("rgraph_snapshot_delta_apply_json"),
+		deltaStats:                  dll.NewProc("rgraph_snapshot_delta_stats_json"),
+		deltaClearProc:              dll.NewProc("rgraph_snapshot_delta_clear"),
+		pSearcherNew:                dll.NewProc("rgraph_searcher_new"),
+		pSearcherFree:               dll.NewProc("rgraph_searcher_free"),
+		pSearcherSetAllowDenseSpill: dll.NewProc("rgraph_searcher_set_allow_dense_spill"),
+		pSearcherSetSparseMaxCap:    dll.NewProc("rgraph_searcher_set_sparse_max_cap"),
+		pSearcherSetMaxDenseBytes:   dll.NewProc("rgraph_searcher_set_max_dense_bytes"),
+		pSearcherRelease:            dll.NewProc("rgraph_searcher_release"),
+		pSearcherResidentBytes:      dll.NewProc("rgraph_searcher_resident_bytes"),
 		pCancelNew:        dll.NewProc("rgraph_cancel_new"),
 		pCancelTrigger:    dll.NewProc("rgraph_cancel_trigger"),
 		pCancelFree:       dll.NewProc("rgraph_cancel_free"),
@@ -151,8 +165,10 @@ func loadLibrary(explicitPath string) (ffiLib, error) {
 		l.lastError,
 		l.freeString,
 		l.snapshotOpen,
+		l.snapshotOpenWithMode,
 		l.snapshotOpenBytes,
 		l.snapshotWarm,
+		l.snapshotWarmHybrid,
 		l.snapshotClose,
 		l.snapshotNodeCount,
 		l.snapshotEdgeCount,
@@ -166,6 +182,11 @@ func loadLibrary(explicitPath string) (ffiLib, error) {
 		l.deltaClearProc,
 		l.pSearcherNew,
 		l.pSearcherFree,
+		l.pSearcherSetAllowDenseSpill,
+		l.pSearcherSetSparseMaxCap,
+		l.pSearcherSetMaxDenseBytes,
+		l.pSearcherRelease,
+		l.pSearcherResidentBytes,
 		l.pCancelNew,
 		l.pCancelTrigger,
 		l.pCancelFree,
@@ -265,6 +286,21 @@ func (l *windowsLib) openSnapshot(path string, verify bool) (uintptr, error) {
 	return h, nil
 }
 
+func (l *windowsLib) openSnapshotWithMode(path string, verifyMode uint8) (uintptr, error) {
+	pp, err := cBytePtr(path)
+	if err != nil {
+		return 0, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	h, _, _ := l.snapshotOpenWithMode.Call(uintptr(unsafe.Pointer(pp)), uintptr(verifyMode))
+	runtime.KeepAlive(pp)
+	if h == 0 {
+		return 0, errors.New(l.lastErrString())
+	}
+	return h, nil
+}
+
 func (l *windowsLib) openSnapshotBytes(data []byte, verify bool) (uintptr, error) {
 	if len(data) == 0 {
 		return 0, errors.New("snapshot byte buffer is empty")
@@ -281,6 +317,10 @@ func (l *windowsLib) openSnapshotBytes(data []byte, verify bool) (uintptr, error
 
 func (l *windowsLib) warmSnapshot(snap uintptr) {
 	_, _, _ = l.snapshotWarm.Call(snap)
+}
+
+func (l *windowsLib) warmHybridSnapshot(snap uintptr) {
+	_, _, _ = l.snapshotWarmHybrid.Call(snap)
 }
 
 func (l *windowsLib) closeSnapshot(snap uintptr) {
@@ -391,6 +431,27 @@ func (l *windowsLib) searcherNew(nodeCount uint32) uintptr {
 
 func (l *windowsLib) searcherFree(sc uintptr) {
 	_, _, _ = l.pSearcherFree.Call(sc)
+}
+
+func (l *windowsLib) searcherSetAllowDenseSpill(sc uintptr, allow bool) {
+	_, _, _ = l.pSearcherSetAllowDenseSpill.Call(sc, boolU8(allow))
+}
+
+func (l *windowsLib) searcherSetSparseMaxCap(sc uintptr, cap uintptr) {
+	_, _, _ = l.pSearcherSetSparseMaxCap.Call(sc, cap)
+}
+
+func (l *windowsLib) searcherSetMaxDenseBytes(sc uintptr, maxBytes uintptr) {
+	_, _, _ = l.pSearcherSetMaxDenseBytes.Call(sc, maxBytes)
+}
+
+func (l *windowsLib) searcherRelease(sc uintptr) {
+	_, _, _ = l.pSearcherRelease.Call(sc)
+}
+
+func (l *windowsLib) searcherResidentBytes(sc uintptr) uintptr {
+	r, _, _ := l.pSearcherResidentBytes.Call(sc)
+	return r
 }
 
 func (l *windowsLib) cancelNew() uintptr {

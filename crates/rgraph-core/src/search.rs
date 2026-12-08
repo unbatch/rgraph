@@ -26,7 +26,8 @@
 use std::collections::{BinaryHeap, HashSet};
 use std::hash::BuildHasher;
 
-use crate::graph::{CancelToken, FORWARD, Graph, HopFilter, HopRules, NodeId, TYPE_MASK, View, arc_code};
+use crate::csr_codec::{self, RowRuns};
+use crate::graph::{CancelToken, CsrStorage, FORWARD, Graph, HopFilter, HopRules, NodeId, TYPE_MASK, View, arc_code};
 use crate::hash::FastMap;
 use crate::schema::{Direction, EdgeTypeId, MAX_EDGE_TYPES};
 
@@ -506,7 +507,7 @@ impl Potential {
             }
             if pot_get(&table, mask, t).is_none() {
                 let d_len = gv.delta().map_or(0, |d| d.delta_arcs(t).len());
-                target_arcs = target_arcs.saturating_add(gv.arcs(t).len() + d_len);
+                target_arcs = target_arcs.saturating_add(gv.row_arc_count(t) + d_len);
                 if target_arcs > max_arcs {
                     return None;
                 }
@@ -527,10 +528,7 @@ impl Potential {
         }
 
         let g = gv.graph();
-        let adj = g.raw_adj();
-        let etype = g.raw_etype();
         let eff_base = g.eff_base();
-        let penalty = g.raw_penalty();
         let has_penalties = g.has_penalties();
         let endpoint_pen_both_mask = g.endpoint_pen_both_mask();
         let endpoint_pen_any_mask = g.endpoint_pen_any_mask();
@@ -571,17 +569,17 @@ impl Potential {
             if !at_target && gv.is_hub(u) {
                 continue;
             }
-            let arcs = gv.arcs(u);
+            let row_arc_len = g.row_arc_count(u);
             let delta_arcs = gv.delta().map_or(&[][..], |d| d.delta_arcs(u));
-            if settled >= max_settled || scanned_arcs + arcs.len() + delta_arcs.len() > max_arcs {
+            if settled >= max_settled || scanned_arcs + row_arc_len + delta_arcs.len() > max_arcs {
                 radius = d;
                 stopped_early = true;
                 break;
             }
             settled += 1;
-            scanned_arcs += arcs.len() + delta_arcs.len();
+            scanned_arcs += row_arc_len + delta_arcs.len();
 
-            let u_pen_f32 = if has_penalties { penalty[u as usize] } else { 0.0 };
+            let u_pen_f32 = if has_penalties { g.penalty(u) } else { 0.0 };
             let rem = max_radius - d - f64::from(u_pen_f32) + max_radius_eps;
             let (mut masks, mut capped_any) = thresholds.masks_for(rem);
             skipped_cap |= capped_any;
@@ -625,60 +623,262 @@ impl Potential {
                 continue;
             }
 
-            let adj_row = &adj[arcs.start..arcs.end];
-            let etype_row = &etype[arcs.start..arcs.end];
+            match g.csr_storage() {
+                CsrStorage::Flat { off, adj, etype } => {
+                    let arcs = off.arcs(u);
+                    let adj_row = &adj[arcs.start..arcs.end];
+                    let etype_row = &etype[arcs.start..arcs.end];
 
-            if pot_fast {
-                let use_sorted_codes = is_sorted_csr
-                    && arcs.len() >= 64
-                    && (capped_any || (masks[0].count_ones() + masks[1].count_ones()) <= 4);
-                if use_sorted_codes {
-                    for (is_fwd, &dir_mask) in masks.iter().enumerate() {
-                        let mut m = dir_mask;
-                        while m != 0 {
-                            let t = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            let code = arc_code(t as EdgeTypeId, is_fwd != 0);
-                            let sub = g.arcs_of_code(u, code);
-                            if sub.is_empty() {
-                                continue;
+                    if pot_fast {
+                        let use_sorted_codes = is_sorted_csr
+                            && arcs.len() >= 64
+                            && (capped_any || (masks[0].count_ones() + masks[1].count_ones()) <= 4);
+                        if use_sorted_codes {
+                            for (is_fwd, &dir_mask) in masks.iter().enumerate() {
+                                let mut m = dir_mask;
+                                while m != 0 {
+                                    let t = m.trailing_zeros() as usize;
+                                    m &= m - 1;
+                                    let code = arc_code(t as EdgeTypeId, is_fwd != 0);
+                                    let sub = g.arcs_of_code(u, code);
+                                    if sub.is_empty() {
+                                        continue;
+                                    }
+                                    let bit = 1u64 << t;
+                                    let base_w = eff_base[is_fwd ^ 1][t];
+                                    let is_ep = has_endpoint_penalties && (endpoint_pen_any_mask & bit) != 0;
+                                    let is_both = is_ep && (endpoint_pen_both_mask & bit) != 0;
+                                    let penalize_u = is_both || (is_ep && is_fwd == 0);
+                                    let penalize_w = is_both || (is_ep && is_fwd != 0);
+                                    let u_eff = if penalize_u { u_biz_pen } else { u_pen_f32 };
+                                    if d + (base_w + f64::from(u_eff)) > max_radius {
+                                        skipped_cap = true;
+                                        continue;
+                                    }
+                                    let w_deg_cap = if is_fwd != 0 && (limited_mask & bit) != 0 {
+                                        hub_threshold.min(rules.unwrap().limit[t])
+                                    } else {
+                                        hub_threshold
+                                    };
+                                    for &w in &adj[sub.start..sub.end] {
+                                        if w == u {
+                                            continue;
+                                        }
+                                        let mut w_deg_cached = u32::MAX;
+                                        let pen = if has_penalties {
+                                            let w_pen = g.penalty(w);
+                                            if penalize_w && w_pen <= 0.0 {
+                                                let deg = g.degree(w);
+                                                w_deg_cached = deg;
+                                                f64::from(u_eff.max(g.penalty_of_degree(deg)))
+                                            } else {
+                                                f64::from(u_eff.max(w_pen))
+                                            }
+                                        } else {
+                                            0.0
+                                        };
+                                        let nc = d + (base_w + pen);
+                                        if nc > max_radius {
+                                            skipped_cap = true;
+                                            continue;
+                                        }
+                                        if w_deg_cap != u32::MAX {
+                                            let w_deg =
+                                                if w_deg_cached == u32::MAX { g.degree(w) } else { w_deg_cached };
+                                            if w_deg > w_deg_cap {
+                                                continue;
+                                            }
+                                        }
+                                        relaxed += 1;
+                                        pot_relax(
+                                            &mut table,
+                                            &mut cap,
+                                            &mut mask,
+                                            &mut len,
+                                            &mut heap,
+                                            w,
+                                            f64_to_f32_floor(nc),
+                                        );
+                                    }
+                                }
                             }
-                            let bit = 1u64 << t;
-                            let base_w = eff_base[is_fwd ^ 1][t];
-                            let is_ep = has_endpoint_penalties && (endpoint_pen_any_mask & bit) != 0;
-                            let is_both = is_ep && (endpoint_pen_both_mask & bit) != 0;
-                            let penalize_u = is_both || (is_ep && is_fwd == 0);
-                            let penalize_w = is_both || (is_ep && is_fwd != 0);
-                            let u_eff = if penalize_u { u_biz_pen } else { u_pen_f32 };
-                            if d + (base_w + f64::from(u_eff)) > max_radius {
-                                skipped_cap = true;
-                                continue;
-                            }
-                            let w_deg_cap = if is_fwd != 0 && (limited_mask & bit) != 0 {
-                                hub_threshold.min(rules.unwrap().limit[t])
-                            } else {
-                                hub_threshold
-                            };
-                            for &w in &adj[sub.start..sub.end] {
+                        } else {
+                            for idx in 0..etype_row.len() {
+                                let code = etype_row[idx];
+                                let t = (code & TYPE_MASK) as usize;
+                                let is_fwd = (code >> 7) as usize;
+                                let bit = 1u64 << t;
+                                if (masks[is_fwd] & bit) == 0 {
+                                    continue;
+                                }
+                                let w = adj_row[idx];
                                 if w == u {
                                     continue;
                                 }
                                 let mut w_deg_cached = u32::MAX;
                                 let pen = if has_penalties {
-                                    let w_pen = penalty[w as usize];
-                                    if penalize_w && w_pen <= 0.0 {
-                                        let deg = g.degree(w);
-                                        w_deg_cached = deg;
-                                        f64::from(u_eff.max(g.penalty_of_degree(deg)))
+                                    let w_pen = g.penalty(w);
+                                    if !has_endpoint_penalties || (endpoint_pen_any_mask & bit) == 0 {
+                                        f64::from(u_pen_f32.max(w_pen))
                                     } else {
-                                        f64::from(u_eff.max(w_pen))
+                                        let is_both = (endpoint_pen_both_mask & bit) != 0;
+                                        let u_eff = if is_both || is_fwd == 0 { u_biz_pen } else { u_pen_f32 };
+                                        if (is_both || is_fwd != 0) && w_pen <= 0.0 {
+                                            let deg = g.degree(w);
+                                            w_deg_cached = deg;
+                                            f64::from(u_eff.max(g.penalty_of_degree(deg)))
+                                        } else {
+                                            f64::from(u_eff.max(w_pen))
+                                        }
                                     }
                                 } else {
                                     0.0
                                 };
-                                let nc = d + (base_w + pen);
+                                let nc = d + (eff_base[is_fwd ^ 1][t] + pen);
                                 if nc > max_radius {
                                     skipped_cap = true;
+                                    continue;
+                                }
+                                let w_deg_cap = if is_fwd != 0 && (limited_mask & bit) != 0 {
+                                    hub_threshold.min(rules.unwrap().limit[t])
+                                } else {
+                                    hub_threshold
+                                };
+                                if w_deg_cap != u32::MAX {
+                                    let w_deg = if w_deg_cached == u32::MAX { g.degree(w) } else { w_deg_cached };
+                                    if w_deg > w_deg_cap {
+                                        continue;
+                                    }
+                                }
+                                relaxed += 1;
+                                pot_relax(
+                                    &mut table,
+                                    &mut cap,
+                                    &mut mask,
+                                    &mut len,
+                                    &mut heap,
+                                    w,
+                                    f64_to_f32_floor(nc),
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
+                    // General slow path: explicit weights, delta overlay, label filter, or custom HopFilter.
+                    for idx in 0..etype_row.len() {
+                        let code = etype_row[idx];
+                        let t = (code & TYPE_MASK) as usize;
+                        let is_fwd = (code >> 7) as usize;
+                        let bit = 1u64 << t;
+                        if (masks[is_fwd] & bit) == 0 {
+                            continue;
+                        }
+                        let w = adj_row[idx];
+                        if w == u {
+                            continue;
+                        }
+                        if let Some(delta) = gv.delta()
+                            && delta.is_base_arc_deleted(w, u, t as EdgeTypeId, is_fwd == 0)
+                        {
+                            continue;
+                        }
+                        let weight = if has_explicit_weights {
+                            gv.reverse_arc_weight_decoded(u, w, code, arcs.start + idx)
+                        } else {
+                            let pen = if has_penalties {
+                                if has_endpoint_penalties {
+                                    f64::from(g.hop_penalty(u, w, t, is_fwd != 0, u_pen_f32, u_biz_pen))
+                                } else {
+                                    f64::from(u_pen_f32.max(g.penalty(w)))
+                                }
+                            } else {
+                                0.0
+                            };
+                            eff_base[is_fwd ^ 1][t] + pen
+                        };
+                        let nc = d + weight;
+                        if nc > max_radius {
+                            skipped_cap = true;
+                            continue;
+                        }
+                        if has_label_filter && !gv.is_label_allowed(g.label(w)) {
+                            continue;
+                        }
+                        let w_deg_cap = if is_fwd != 0 && (limited_mask & bit) != 0 {
+                            hub_threshold.min(rules.unwrap().limit[t])
+                        } else {
+                            hub_threshold
+                        };
+                        if w_deg_cap != u32::MAX && g.degree(w) > w_deg_cap {
+                            continue;
+                        }
+                        relaxed += 1;
+                        pot_relax(&mut table, &mut cap, &mut mask, &mut len, &mut heap, w, f64_to_f32_floor(nc));
+                    }
+                }
+                CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                    let row_range = byte_off.arcs(u);
+                    let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
+                    for run in RowRuns::new(&data[row_range]) {
+                        let code = run.code;
+                        let t = (code & TYPE_MASK) as usize;
+                        let is_fwd = (code >> 7) as usize;
+                        let bit = 1u64 << t;
+                        if (masks[is_fwd] & bit) == 0 {
+                            continue;
+                        }
+                        let base_w = eff_base[is_fwd ^ 1][t];
+                        let is_ep = has_endpoint_penalties && (endpoint_pen_any_mask & bit) != 0;
+                        let is_both = is_ep && (endpoint_pen_both_mask & bit) != 0;
+                        let penalize_u = is_both || (is_ep && is_fwd == 0);
+                        let penalize_w = is_both || (is_ep && is_fwd != 0);
+                        let u_eff = if penalize_u { u_biz_pen } else { u_pen_f32 };
+                        if pot_fast && d + (base_w + f64::from(u_eff)) > max_radius {
+                            skipped_cap = true;
+                            continue;
+                        }
+                        let w_deg_cap = if is_fwd != 0 && (limited_mask & bit) != 0 {
+                            hub_threshold.min(rules.unwrap().limit[t])
+                        } else {
+                            hub_threshold
+                        };
+                        let run_arc_base = arc_base + run.arc_offset;
+                        csr_codec::decode_run_batches(run.delta_payload, run.run_len, |batch, rel_start| {
+                            for (k, &w) in batch.iter().enumerate() {
+                                if w == u {
+                                    continue;
+                                }
+                                if !pot_fast
+                                    && let Some(delta) = gv.delta()
+                                    && delta.is_base_arc_deleted(w, u, t as EdgeTypeId, is_fwd == 0)
+                                {
+                                    continue;
+                                }
+                                let mut w_deg_cached = u32::MAX;
+                                let weight = if has_explicit_weights {
+                                    gv.reverse_arc_weight_decoded(u, w, code, run_arc_base + rel_start + k)
+                                } else {
+                                    let pen = if has_penalties {
+                                        let w_pen = g.penalty(w);
+                                        if penalize_w && w_pen <= 0.0 {
+                                            let deg = g.degree(w);
+                                            w_deg_cached = deg;
+                                            f64::from(u_eff.max(g.penalty_of_degree(deg)))
+                                        } else {
+                                            f64::from(u_eff.max(w_pen))
+                                        }
+                                    } else {
+                                        0.0
+                                    };
+                                    base_w + pen
+                                };
+                                let nc = d + weight;
+                                if nc > max_radius {
+                                    skipped_cap = true;
+                                    continue;
+                                }
+                                if has_label_filter && !gv.is_label_allowed(g.label(w)) {
                                     continue;
                                 }
                                 if w_deg_cap != u32::MAX {
@@ -698,113 +898,13 @@ impl Potential {
                                     f64_to_f32_floor(nc),
                                 );
                             }
-                        }
+                            true
+                        });
                     }
-                } else {
-                    for idx in 0..etype_row.len() {
-                        let code = etype_row[idx];
-                        let t = (code & TYPE_MASK) as usize;
-                        let is_fwd = (code >> 7) as usize;
-                        let bit = 1u64 << t;
-                        if (masks[is_fwd] & bit) == 0 {
-                            continue;
-                        }
-                        let w = adj_row[idx];
-                        if w == u {
-                            continue;
-                        }
-                        let mut w_deg_cached = u32::MAX;
-                        let pen = if has_penalties {
-                            let w_pen = penalty[w as usize];
-                            if !has_endpoint_penalties || (endpoint_pen_any_mask & bit) == 0 {
-                                f64::from(u_pen_f32.max(w_pen))
-                            } else {
-                                let is_both = (endpoint_pen_both_mask & bit) != 0;
-                                let u_eff = if is_both || is_fwd == 0 { u_biz_pen } else { u_pen_f32 };
-                                if (is_both || is_fwd != 0) && w_pen <= 0.0 {
-                                    let deg = g.degree(w);
-                                    w_deg_cached = deg;
-                                    f64::from(u_eff.max(g.penalty_of_degree(deg)))
-                                } else {
-                                    f64::from(u_eff.max(w_pen))
-                                }
-                            }
-                        } else {
-                            0.0
-                        };
-                        let nc = d + (eff_base[is_fwd ^ 1][t] + pen);
-                        if nc > max_radius {
-                            skipped_cap = true;
-                            continue;
-                        }
-                        let w_deg_cap = if is_fwd != 0 && (limited_mask & bit) != 0 {
-                            hub_threshold.min(rules.unwrap().limit[t])
-                        } else {
-                            hub_threshold
-                        };
-                        if w_deg_cap != u32::MAX {
-                            let w_deg = if w_deg_cached == u32::MAX { g.degree(w) } else { w_deg_cached };
-                            if w_deg > w_deg_cap {
-                                continue;
-                            }
-                        }
-                        relaxed += 1;
-                        pot_relax(&mut table, &mut cap, &mut mask, &mut len, &mut heap, w, f64_to_f32_floor(nc));
+                    if pot_fast {
+                        continue;
                     }
                 }
-                continue;
-            }
-
-            // General slow path: explicit weights, delta overlay, label filter, or custom HopFilter.
-            for idx in 0..etype_row.len() {
-                let code = etype_row[idx];
-                let t = (code & TYPE_MASK) as usize;
-                let is_fwd = (code >> 7) as usize;
-                let bit = 1u64 << t;
-                if (masks[is_fwd] & bit) == 0 {
-                    continue;
-                }
-                let w = adj_row[idx];
-                if w == u {
-                    continue;
-                }
-                if let Some(delta) = gv.delta()
-                    && delta.is_base_arc_deleted(w, u, t as EdgeTypeId, is_fwd == 0)
-                {
-                    continue;
-                }
-                let weight = if has_explicit_weights {
-                    gv.reverse_arc_weight(u, arcs.start + idx)
-                } else {
-                    let pen = if has_penalties {
-                        if has_endpoint_penalties {
-                            f64::from(g.hop_penalty(u, w, t, is_fwd != 0, u_pen_f32, u_biz_pen))
-                        } else {
-                            f64::from(u_pen_f32.max(penalty[w as usize]))
-                        }
-                    } else {
-                        0.0
-                    };
-                    eff_base[is_fwd ^ 1][t] + pen
-                };
-                let nc = d + weight;
-                if nc > max_radius {
-                    skipped_cap = true;
-                    continue;
-                }
-                if has_label_filter && !gv.is_label_allowed(g.label(w)) {
-                    continue;
-                }
-                let w_deg_cap = if is_fwd != 0 && (limited_mask & bit) != 0 {
-                    hub_threshold.min(rules.unwrap().limit[t])
-                } else {
-                    hub_threshold
-                };
-                if w_deg_cap != u32::MAX && g.degree(w) > w_deg_cap {
-                    continue;
-                }
-                relaxed += 1;
-                pot_relax(&mut table, &mut cap, &mut mask, &mut len, &mut heap, w, f64_to_f32_floor(nc));
             }
 
             for darc in delta_arcs {
@@ -891,13 +991,28 @@ fn sparse_hash(node: NodeId) -> usize {
     ((u64::from(node).wrapping_mul(0x517c_c1b7_2722_0a95)) >> 32) as usize
 }
 
+const PAGE_SHIFT: u32 = 8;
+const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
+const PAGE_MASK: usize = PAGE_SIZE - 1;
+const UNALLOC_PAGE: u32 = u32::MAX;
+
+/// One 256-node page (`2,304 B = 2.25 KiB`) in the 2-level paged dense arena.
+struct DensePage {
+    dist: [f64; PAGE_SIZE],
+    level: [u8; PAGE_SIZE],
+}
+
+impl DensePage {
+    #[inline]
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self { dist: [f64::INFINITY; PAGE_SIZE], level: [0; PAGE_SIZE] })
+    }
+}
+
 /// Read-only context hoisted once per search for [`Searcher::relax_row_fast`].
 struct FastSearchCtx<'a, S: BuildHasher> {
     g: &'a Graph,
-    adj: &'a [NodeId],
-    etype: &'a [u8],
     eff_base: &'a [[f64; MAX_EDGE_TYPES]; 2],
-    penalty: &'a [f32],
     has_penalties: bool,
     has_endpoint_penalties: bool,
     endpoint_pen_both_mask: u64,
@@ -914,13 +1029,21 @@ struct FastSearchCtx<'a, S: BuildHasher> {
     has_cancel: bool,
 }
 
-/// Reusable search arena (lazily allocates `9 * N` dense buffers only when a query spills past sparse mode).
+/// Reusable search arena with a 2-level paged dense layout (`256` nodes / `2.25 KiB` per page,
+/// lazily allocated only when a query spills past sparse mode).
 ///
 /// Allocate one per worker thread / pool slot and reuse across queries.
 pub struct Searcher {
     n: usize,
-    dist: Vec<f64>,
-    level: Vec<u8>,
+    /// Directory mapping `page_idx = node >> 8` to an index in `page_pool` (`UNALLOC_PAGE` = absent).
+    page_dir: Vec<u32>,
+    /// Allocated 256-node dense pages (`page_pool[0..dirty_pages.len()]` are active in the current search).
+    #[allow(clippy::vec_box)]
+    page_pool: Vec<Box<DensePage>>,
+    /// `page_idx` values dirtied in the current search (`dirty_pages[pool_idx] == page_idx`).
+    dirty_pages: Vec<u32>,
+    /// Upper bound on total dense memory (`page_dir + page_pool`), defaulting to `usize::MAX`.
+    max_dense_bytes: usize,
     sparse: Vec<SparseSlot>,
     rehash_buf: Vec<SparseSlot>,
     sparse_active_cap: usize,
@@ -930,9 +1053,6 @@ pub struct Searcher {
     spill_blocked: bool,
     frontier: Vec<(NodeId, f64)>,
     next: Vec<NodeId>,
-    touched: Vec<NodeId>,
-    evicted_cap: usize,
-    dense_reset: bool,
     retained_cap: usize,
     superseded: Vec<(NodeId, u8, f64)>,
     superseded_cap: usize,
@@ -948,7 +1068,8 @@ impl std::fmt::Debug for Searcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Searcher")
             .field("capacity", &self.n)
-            .field("dense_allocated", &(!self.dist.is_empty()))
+            .field("dense_allocated", &self.dense_allocated())
+            .field("dense_pages", &self.page_pool.len())
             .field("frontier", &self.frontier.len())
             .field("sparse_mode", &(self.sparse_active_cap > 0))
             .field("source", &self.source)
@@ -959,14 +1080,16 @@ impl std::fmt::Debug for Searcher {
 impl Searcher {
     /// Allocate a search arena sized for a graph with `node_count` nodes.
     ///
-    /// Dense `dist`/`level` arrays (`9 * node_count` bytes) are allocated lazily on first
-    /// dense fallback so sparse local queries stay in O(settled) memory.
+    /// Dense page directory and `2.25 KiB` pages are allocated lazily on first dense spill so
+    /// sparse local queries stay in O(settled) memory.
     #[must_use]
     pub fn new(node_count: usize) -> Self {
         Self {
             n: node_count,
-            dist: Vec::new(),
-            level: Vec::new(),
+            page_dir: Vec::new(),
+            page_pool: Vec::new(),
+            dirty_pages: Vec::new(),
+            max_dense_bytes: usize::MAX,
             sparse: Vec::new(),
             rehash_buf: Vec::new(),
             sparse_active_cap: 0,
@@ -976,9 +1099,6 @@ impl Searcher {
             spill_blocked: false,
             frontier: Vec::new(),
             next: Vec::new(),
-            touched: Vec::new(),
-            evicted_cap: DEFAULT_EVICTED_CAP,
-            dense_reset: false,
             retained_cap: DEFAULT_RETAINED_CAP,
             superseded: Vec::new(),
             superseded_cap: DEFAULT_SUPERSEDED_CAP,
@@ -1017,28 +1137,70 @@ impl Searcher {
         cap * std::mem::size_of::<SparseSlot>() * 2
     }
 
-    /// Control whether this arena may spill from its L2-resident sparse table into `9 * N` dense
-    /// arrays. When `false`, any search that would exceed `sparse_max_cap` aborts immediately with
+    /// Control whether this arena may spill from its L2-resident sparse table into paged dense
+    /// storage. When `false`, any search that would exceed `sparse_max_cap` aborts immediately with
     /// [`SearchStats::spilled_blocked`] set to `true` and allocates zero dense memory.
     pub fn set_allow_dense_spill(&mut self, allow: bool) {
         self.allow_dense_spill = allow;
     }
 
-    /// Returns `true` if this arena is permitted to spill into `9 * N` dense arrays.
+    /// Returns `true` if this arena is permitted to spill into paged dense storage.
     #[must_use]
     pub const fn allow_dense_spill(&self) -> bool {
         self.allow_dense_spill
     }
 
-    /// Returns `true` if the `9 * N` dense arrays have been allocated in this arena.
-    #[must_use]
-    pub fn dense_allocated(&self) -> bool {
-        !self.dist.is_empty()
+    /// Bound total dense arena memory (`page_dir + page_pool`) in bytes.
+    ///
+    /// When a spill or dense relaxation would exceed `max_bytes`, the search aborts cleanly with
+    /// [`SearchStats::spilled_blocked`] set to `true`. Defaults to `usize::MAX`.
+    /// Any idle dense pages exceeding the new budget are released immediately (active search
+    /// pages are retained until the next `reset()` / `release()`).
+    pub fn set_max_dense_bytes(&mut self, max_bytes: usize) {
+        self.max_dense_bytes = max_bytes;
+        self.trim_dense_to_budget();
     }
 
-    pub fn set_evicted_cap(&mut self, entries: usize) {
-        self.evicted_cap = entries;
+    fn trim_dense_to_budget(&mut self) {
+        if self.max_dense_bytes == usize::MAX {
+            return;
+        }
+        let dir_bytes = self.page_dir.len().saturating_mul(std::mem::size_of::<u32>());
+        if self.dirty_pages.is_empty() && dir_bytes > self.max_dense_bytes {
+            self.page_pool = Vec::new();
+            self.page_dir = Vec::new();
+            self.dirty_pages = Vec::new();
+            return;
+        }
+        let page_bytes = std::mem::size_of::<DensePage>();
+        let allowed_pages = self.max_dense_bytes.saturating_sub(dir_bytes) / page_bytes;
+        let keep = allowed_pages.max(self.dirty_pages.len());
+        if self.page_pool.len() > keep {
+            self.page_pool.truncate(keep);
+            self.page_pool.shrink_to_fit();
+        }
     }
+
+    /// Current dense arena byte ceiling (`usize::MAX` when unbounded).
+    #[must_use]
+    pub const fn max_dense_bytes(&self) -> usize {
+        self.max_dense_bytes
+    }
+
+    /// Returns `true` if any paged dense directory or pages are currently allocated in this arena.
+    #[must_use]
+    pub fn dense_allocated(&self) -> bool {
+        !self.page_dir.is_empty() || !self.page_pool.is_empty()
+    }
+
+    /// Number of `256`-node dense pages currently allocated in this arena's pool.
+    #[must_use]
+    pub fn dense_pages_allocated(&self) -> usize {
+        self.page_pool.len()
+    }
+
+    /// Retained for backwards compatibility (paged dense mode resets in `O(dirty_pages)` directly).
+    pub fn set_evicted_cap(&mut self, _entries: usize) {}
 
     pub fn set_retained_cap(&mut self, entries: usize) {
         self.retained_cap = entries;
@@ -1063,12 +1225,13 @@ impl Searcher {
 
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
-        self.dist.capacity() * std::mem::size_of::<f64>()
-            + self.level.capacity() * std::mem::size_of::<u8>()
+        self.page_dir.capacity() * std::mem::size_of::<u32>()
+            + self.page_pool.capacity() * std::mem::size_of::<Box<DensePage>>()
+            + self.page_pool.len() * std::mem::size_of::<DensePage>()
+            + self.dirty_pages.capacity() * std::mem::size_of::<u32>()
             + self.frontier.capacity() * std::mem::size_of::<(NodeId, f64)>()
             + self.superseded.capacity() * std::mem::size_of::<(NodeId, u8, f64)>()
             + self.next.capacity() * std::mem::size_of::<NodeId>()
-            + self.touched.capacity() * std::mem::size_of::<NodeId>()
             + self.sparse.capacity() * std::mem::size_of::<SparseSlot>()
             + self.rehash_buf.capacity() * std::mem::size_of::<SparseSlot>()
     }
@@ -1078,18 +1241,24 @@ impl Searcher {
         self.fallbacks
     }
 
-    /// Trim overgrown scratch buffers when returning this arena to a pool.
+    /// Clear transient state, free dense pages/directory, drop `rehash_buf`, and trim overgrown
+    /// scratch buffers when returning this arena to a pool.
     pub fn release(&mut self) {
         self.reset();
+        self.page_pool = Vec::new();
+        self.page_dir = Vec::new();
+        self.dirty_pages = Vec::new();
+        self.rehash_buf = Vec::new();
         let cap = self.retained_cap;
         shrink_retained(&mut self.frontier, cap);
         shrink_retained(&mut self.superseded, cap);
         shrink_retained(&mut self.next, cap);
-        shrink_retained(&mut self.touched, cap);
-        shrink_retained(&mut self.rehash_buf, cap);
         if self.sparse.capacity() > cap {
             self.sparse.clear();
             self.sparse.shrink_to(cap);
+        }
+        if self.terminal_best.capacity() > cap {
+            self.terminal_best = FastMap::default();
         }
     }
 
@@ -1098,17 +1267,17 @@ impl Searcher {
             self.sparse[..self.sparse_active_cap].fill(SparseSlot::EMPTY);
             self.sparse_active_cap = 0;
             self.sparse_len = 0;
-        } else if self.dense_reset {
-            self.dist.fill(f64::INFINITY);
-            self.dense_reset = false;
-        } else {
-            for &v in &self.touched {
-                self.dist[v as usize] = f64::INFINITY;
-            }
         }
+        if !self.dirty_pages.is_empty() {
+            for (pool_idx, &page_idx) in self.dirty_pages.iter().enumerate() {
+                self.page_pool[pool_idx].dist.fill(f64::INFINITY);
+                self.page_dir[page_idx as usize] = UNALLOC_PAGE;
+            }
+            self.dirty_pages.clear();
+        }
+        self.trim_dense_to_budget();
         self.frontier.clear();
         self.next.clear();
-        self.touched.clear();
         self.superseded.clear();
         self.rehash_buf.clear();
         self.terminal_best.clear();
@@ -1133,14 +1302,16 @@ impl Searcher {
     }
 
     #[inline]
-    fn record_touched(&mut self, v: NodeId) {
-        if !self.dense_reset {
-            if self.touched.len() < self.evicted_cap {
-                self.touched.push(v);
-            } else {
-                self.dense_reset = true;
-                self.touched = Vec::new();
-            }
+    fn dense_dist(&self, v: NodeId) -> f64 {
+        let page_idx = (v as usize) >> PAGE_SHIFT;
+        if page_idx >= self.page_dir.len() {
+            return f64::INFINITY;
+        }
+        let pool_idx = self.page_dir[page_idx];
+        if pool_idx == UNALLOC_PAGE {
+            f64::INFINITY
+        } else {
+            self.page_pool[pool_idx as usize].dist[(v as usize) & PAGE_MASK]
         }
     }
 
@@ -1160,11 +1331,18 @@ impl Searcher {
                 idx = (idx + 1) & mask;
             }
         }
-        if self.dist.is_empty() {
+        let page_idx = (v as usize) >> PAGE_SHIFT;
+        if page_idx >= self.page_dir.len() {
             return (f64::INFINITY, 0);
         }
-        let d = self.dist[v as usize];
-        if d.is_infinite() { (f64::INFINITY, 0) } else { (d, self.level[v as usize]) }
+        let pool_idx = self.page_dir[page_idx];
+        if pool_idx == UNALLOC_PAGE {
+            return (f64::INFINITY, 0);
+        }
+        let page = &self.page_pool[pool_idx as usize];
+        let off = (v as usize) & PAGE_MASK;
+        let d = page.dist[off];
+        if d.is_infinite() { (f64::INFINITY, 0) } else { (d, page.level[off]) }
     }
 
     #[inline]
@@ -1219,11 +1397,7 @@ impl Searcher {
             return;
         }
         let old_cap = self.sparse_active_cap;
-        if self.rehash_buf.len() < new_cap {
-            self.rehash_buf.resize(new_cap, SparseSlot::EMPTY);
-        } else {
-            self.rehash_buf[..new_cap].fill(SparseSlot::EMPTY);
-        }
+        self.rehash_buf = vec![SparseSlot::EMPTY; new_cap];
         let mask = new_cap - 1;
         for slot in &mut self.sparse[..old_cap] {
             if slot.node != EMPTY_SLOT {
@@ -1237,29 +1411,75 @@ impl Searcher {
             }
         }
         std::mem::swap(&mut self.sparse, &mut self.rehash_buf);
+        // Drop old table capacity immediately so sparse mode never retains a 2x mirror buffer.
+        self.rehash_buf = Vec::new();
         self.sparse_active_cap = new_cap;
     }
 
     #[cold]
-    fn ensure_dense(&mut self) {
-        if self.dist.len() < self.n {
-            self.dist.resize(self.n, f64::INFINITY);
-            self.level.resize(self.n, 0);
+    fn ensure_dense_dir(&mut self) -> bool {
+        let num_pages = self.n.div_ceil(PAGE_SIZE);
+        let dir_bytes = num_pages.saturating_mul(std::mem::size_of::<u32>());
+        if dir_bytes > self.max_dense_bytes {
+            self.spill_blocked = true;
+            return false;
         }
+        if self.page_dir.len() < num_pages {
+            self.page_dir.resize(num_pages, UNALLOC_PAGE);
+        }
+        true
+    }
+
+    #[cold]
+    fn alloc_page(&mut self, page_idx: usize) -> Option<usize> {
+        let existing = self.page_dir[page_idx];
+        if existing != UNALLOC_PAGE {
+            return Some(existing as usize);
+        }
+        let pool_idx = self.dirty_pages.len();
+        let dir_bytes = self.page_dir.len().saturating_mul(std::mem::size_of::<u32>());
+        let needed = dir_bytes.saturating_add((pool_idx + 1).saturating_mul(std::mem::size_of::<DensePage>()));
+        if needed > self.max_dense_bytes {
+            self.spill_blocked = true;
+            return None;
+        }
+        if pool_idx == self.page_pool.len() {
+            self.page_pool.push(DensePage::new_boxed());
+        }
+        self.page_dir[page_idx] = pool_idx as u32;
+        self.dirty_pages.push(page_idx as u32);
+        Some(pool_idx)
     }
 
     #[cold]
     fn spill_to_dense(&mut self) {
-        self.ensure_dense();
+        if !self.ensure_dense_dir() {
+            return;
+        }
         let active = self.sparse_active_cap;
         for i in 0..active {
             let slot = self.sparse[i];
             if slot.node != EMPTY_SLOT {
                 let u = slot.node;
-                self.dist[u as usize] = slot.dist;
-                self.level[u as usize] = slot.level;
+                let page_idx = (u as usize) >> PAGE_SHIFT;
+                let off = (u as usize) & PAGE_MASK;
+                let pool_idx = match self.page_dir[page_idx] {
+                    UNALLOC_PAGE => {
+                        let Some(p) = self.alloc_page(page_idx) else {
+                            // Clean remaining sparse entries so the next `reset()` starts fresh.
+                            self.sparse[i..active].fill(SparseSlot::EMPTY);
+                            self.sparse_active_cap = 0;
+                            self.sparse_len = 0;
+                            return;
+                        };
+                        p
+                    }
+                    existing => existing as usize,
+                };
+                let page = &mut self.page_pool[pool_idx];
+                page.dist[off] = slot.dist;
+                page.level[off] = slot.level;
                 self.sparse[i] = SparseSlot::EMPTY;
-                self.record_touched(u);
             }
         }
         self.sparse_active_cap = 0;
@@ -1268,22 +1488,32 @@ impl Searcher {
 
     #[inline]
     fn relax_label_dense<const PUSH_NEXT: bool>(&mut self, v: NodeId, nc: f64, round: u8, settled: &mut u64) -> bool {
-        let idx = v as usize;
-        let dv = self.dist[idx];
+        let page_idx = (v as usize) >> PAGE_SHIFT;
+        let off = (v as usize) & PAGE_MASK;
+        let pool_idx = match self.page_dir[page_idx] {
+            UNALLOC_PAGE => {
+                let Some(p) = self.alloc_page(page_idx) else {
+                    return false;
+                };
+                p
+            }
+            existing => existing as usize,
+        };
+        let page = &mut self.page_pool[pool_idx];
+        let dv = page.dist[off];
         if nc < dv {
-            self.dist[idx] = nc;
+            page.dist[off] = nc;
             if dv.is_infinite() {
                 *settled += 1;
-                self.record_touched(v);
-                self.level[idx] = round;
+                page.level[off] = round;
                 if PUSH_NEXT {
                     self.next.push(v);
                 }
             } else {
-                let lv = self.level[idx];
+                let lv = page.level[off];
                 if lv != round {
+                    page.level[off] = round;
                     self.supersede(v, lv, dv);
-                    self.level[idx] = round;
                     if PUSH_NEXT {
                         self.next.push(v);
                     }
@@ -1459,10 +1689,7 @@ impl Searcher {
             return (None, false);
         }
         let g = gv.graph();
-        let adj = g.raw_adj();
-        let etype = g.raw_etype();
         let eff_base = g.eff_base();
-        let penalty = g.raw_penalty();
         let has_penalties = g.has_penalties();
         let endpoint_pen_both_mask = g.endpoint_pen_both_mask();
         let endpoint_pen_any_mask = g.endpoint_pen_any_mask();
@@ -1472,7 +1699,7 @@ impl Searcher {
         let has_cancel = cancel.is_enabled();
         let cur_d = self.best_terminal_label(t).0;
         let mut best_nc = cur_d;
-        let t_pen_f32 = if has_penalties { penalty[t as usize] } else { 0.0 };
+        let t_pen_f32 = if has_penalties { g.penalty(t) } else { 0.0 };
         let (mut masks, _) = rev_thresholds.masks_for(eff_cap - f64::from(t_pen_f32) + cost_eps(eff_cap));
         if let Some(r) = gv.rules() {
             masks[0] &= !r.rev_blocked_mask(g.degree(t), r.exempt_endpoints);
@@ -1508,66 +1735,144 @@ impl Searcher {
         let reject_ge = if strict_cap { eff_cap } else { eff_cap.next_up() };
         let prev_round = round - 1;
         let mut ops = 0u64;
-        let arcs = gv.arcs(t);
-        let adj_row = &adj[arcs.start..arcs.end];
-        let etype_row = &etype[arcs.start..arcs.end];
+        let mut cancelled = false;
 
-        for idx in 0..etype_row.len() {
-            if has_cancel {
-                ops += 1;
-                if ops.trailing_zeros() >= 10 && cancel.is_cancelled() {
-                    return (None, true);
-                }
-            }
-            let code = etype_row[idx];
-            let et = code & TYPE_MASK;
-            let is_fwd = (code >> 7) as usize;
-            if (masks[is_fwd] & (1u64 << et)) == 0 {
-                continue;
-            }
-            let u = adj_row[idx];
-            if u == t {
-                continue;
-            }
-            let (du, lu) = self.get_label(u);
-            if du.is_infinite() || lu != prev_round || du >= reject_ge {
-                continue;
-            }
-            let at_source = u == source;
-            if !at_source && gv.is_hub(u) {
-                continue;
-            }
-            let is_fwd_ut = (code & FORWARD) == 0;
-            if at_source && mask.bans_first_hop(t, et, is_fwd_ut) {
-                continue;
-            }
-            let weight = if has_explicit_weights {
-                gv.reverse_arc_weight(t, arcs.start + idx)
-            } else {
-                let pen = if has_penalties {
-                    if has_endpoint_penalties {
-                        f64::from(g.hop_penalty(t, u, et as usize, is_fwd != 0, t_pen_f32, t_biz_pen))
-                    } else {
-                        f64::from(t_pen_f32.max(penalty[u as usize]))
+        match g.csr_storage() {
+            CsrStorage::Flat { off, adj, etype } => {
+                let arcs = off.arcs(t);
+                let adj_row = &adj[arcs.start..arcs.end];
+                let etype_row = &etype[arcs.start..arcs.end];
+
+                for idx in 0..etype_row.len() {
+                    if has_cancel {
+                        ops += 1;
+                        if ops.trailing_zeros() >= 10 && cancel.is_cancelled() {
+                            return (None, true);
+                        }
                     }
-                } else {
-                    0.0
-                };
-                eff_base[is_fwd ^ 1][et as usize] + pen
-            };
-            let nc = du + weight;
-            if nc >= reject_ge {
-                continue;
-            }
-            if has_rules_or_filter {
-                let u_is_source = at_source && !mask.source_is_spur;
-                if !gv.hop_allowed_reverse(t, u, arcs.start + idx, u_is_source, true) {
-                    continue;
+                    let code = etype_row[idx];
+                    let et = code & TYPE_MASK;
+                    let is_fwd = (code >> 7) as usize;
+                    if (masks[is_fwd] & (1u64 << et)) == 0 {
+                        continue;
+                    }
+                    let u = adj_row[idx];
+                    if u == t {
+                        continue;
+                    }
+                    let (du, lu) = self.get_label(u);
+                    if du.is_infinite() || lu != prev_round || du >= reject_ge {
+                        continue;
+                    }
+                    let at_source = u == source;
+                    if !at_source && gv.is_hub(u) {
+                        continue;
+                    }
+                    let is_fwd_ut = (code & FORWARD) == 0;
+                    if at_source && mask.bans_first_hop(t, et, is_fwd_ut) {
+                        continue;
+                    }
+                    let weight = if has_explicit_weights {
+                        gv.reverse_arc_weight_decoded(t, u, code, arcs.start + idx)
+                    } else {
+                        let pen = if has_penalties {
+                            if has_endpoint_penalties {
+                                f64::from(g.hop_penalty(t, u, et as usize, is_fwd != 0, t_pen_f32, t_biz_pen))
+                            } else {
+                                f64::from(t_pen_f32.max(g.penalty(u)))
+                            }
+                        } else {
+                            0.0
+                        };
+                        eff_base[is_fwd ^ 1][et as usize] + pen
+                    };
+                    let nc = du + weight;
+                    if nc >= reject_ge {
+                        continue;
+                    }
+                    if has_rules_or_filter {
+                        let u_is_source = at_source && !mask.source_is_spur;
+                        if !gv.hop_allowed_reverse_decoded(t, u, code, arcs.start + idx, u_is_source, true) {
+                            continue;
+                        }
+                    }
+                    *relaxed += 1;
+                    if nc < best_nc {
+                        best_nc = nc;
+                    }
                 }
             }
-            *relaxed += 1;
-            if nc < best_nc {
-                best_nc = nc;
+            CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                let row_range = byte_off.arcs(t);
+                let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(t as usize) as usize);
+                for run in RowRuns::new(&data[row_range]) {
+                    let code = run.code;
+                    let et = code & TYPE_MASK;
+                    let is_fwd = (code >> 7) as usize;
+                    if (masks[is_fwd] & (1u64 << et)) == 0 {
+                        continue;
+                    }
+                    let is_fwd_ut = (code & FORWARD) == 0;
+                    let run_arc_base = arc_base + run.arc_offset;
+                    csr_codec::decode_run_batches(run.delta_payload, run.run_len, |batch, rel_start| {
+                        for (k, &u) in batch.iter().enumerate() {
+                            if has_cancel {
+                                ops += 1;
+                                if ops.trailing_zeros() >= 10 && cancel.is_cancelled() {
+                                    cancelled = true;
+                                    return false;
+                                }
+                            }
+                            if u == t {
+                                continue;
+                            }
+                            let (du, lu) = self.get_label(u);
+                            if du.is_infinite() || lu != prev_round || du >= reject_ge {
+                                continue;
+                            }
+                            let at_source = u == source;
+                            if !at_source && gv.is_hub(u) {
+                                continue;
+                            }
+                            if at_source && mask.bans_first_hop(t, et, is_fwd_ut) {
+                                continue;
+                            }
+                            let arc_id = run_arc_base + rel_start + k;
+                            let weight = if has_explicit_weights {
+                                gv.reverse_arc_weight_decoded(t, u, code, arc_id)
+                            } else {
+                                let pen = if has_penalties {
+                                    if has_endpoint_penalties {
+                                        f64::from(g.hop_penalty(t, u, et as usize, is_fwd != 0, t_pen_f32, t_biz_pen))
+                                    } else {
+                                        f64::from(t_pen_f32.max(g.penalty(u)))
+                                    }
+                                } else {
+                                    0.0
+                                };
+                                eff_base[is_fwd ^ 1][et as usize] + pen
+                            };
+                            let nc = du + weight;
+                            if nc >= reject_ge {
+                                continue;
+                            }
+                            if has_rules_or_filter {
+                                let u_is_source = at_source && !mask.source_is_spur;
+                                if !gv.hop_allowed_reverse_decoded(t, u, code, arc_id, u_is_source, true) {
+                                    continue;
+                                }
+                            }
+                            *relaxed += 1;
+                            if nc < best_nc {
+                                best_nc = nc;
+                            }
+                        }
+                        true
+                    });
+                    if cancelled {
+                        return (None, true);
+                    }
+                }
             }
         }
         if let Some(delta) = gv.delta() {
@@ -1618,8 +1923,8 @@ impl Searcher {
         ((best_nc < cur_d).then_some(best_nc), false)
     }
 
-    /// Fast specialized row relaxation for `!last_round && !has_explicit_weights && !has_delta
-    /// && F::IS_NOOP && !has_label_filter && !has_mask`.
+    /// Fast specialized row relaxation for flat CSR when `!last_round && !has_explicit_weights
+    /// && !has_delta && F::IS_NOOP && !has_label_filter && !has_mask`.
     ///
     /// Handles `pair`, `pair + A*`, profiled `HopRules`, `EndpointPenalty`, `cross`, and Yen's
     /// initial pass with compile-time dense/sparse dispatch and sorted-CSR code-range slicing.
@@ -1627,6 +1932,8 @@ impl Searcher {
     fn relax_row_fast<const BOUNDED: bool, const DENSE: bool, S: BuildHasher>(
         &mut self,
         ctx: &FastSearchCtx<'_, S>,
+        adj: &[NodeId],
+        etype: &[u8],
         u: NodeId,
         du: f64,
         u_pen_f32: f32,
@@ -1640,10 +1947,7 @@ impl Searcher {
         ops: &mut u64,
     ) {
         let g = ctx.g;
-        let adj = ctx.adj;
-        let etype = ctx.etype;
         let eff_base = ctx.eff_base;
-        let penalty = ctx.penalty;
         let has_penalties = ctx.has_penalties;
         let has_endpoint_penalties = ctx.has_endpoint_penalties;
         let endpoint_pen_both_mask = ctx.endpoint_pen_both_mask;
@@ -1708,7 +2012,7 @@ impl Searcher {
                         }
                         let mut v_deg_cached = u32::MAX;
                         let pen = if has_penalties {
-                            let v_pen = penalty[v as usize];
+                            let v_pen = g.penalty(v);
                             if penalize_v && v_pen <= 0.0 {
                                 let deg = g.degree(v);
                                 v_deg_cached = deg;
@@ -1759,7 +2063,7 @@ impl Searcher {
                                 eff_cur_plus_eps = bound_plus_eps;
                             }
                         }
-                        if !DENSE && self.spill_blocked {
+                        if self.spill_blocked {
                             stats.spilled_blocked = true;
                             break 'codes;
                         }
@@ -1790,7 +2094,7 @@ impl Searcher {
                 }
                 let mut v_deg_cached = u32::MAX;
                 let pen = if has_penalties {
-                    let v_pen = penalty[v as usize];
+                    let v_pen = g.penalty(v);
                     if !has_endpoint_penalties || (endpoint_pen_any_mask & bit) == 0 {
                         f64::from(u_pen_f32.max(v_pen))
                     } else {
@@ -1847,10 +2151,153 @@ impl Searcher {
                         eff_cur_plus_eps = bound_plus_eps;
                     }
                 }
-                if !DENSE && self.spill_blocked {
+                if self.spill_blocked {
                     stats.spilled_blocked = true;
                     break;
                 }
+            }
+        }
+
+        *bound = cur_bound;
+        stats.relaxed += row_relaxed;
+    }
+
+    /// Fast specialized row relaxation for compressed CSR: skips non-matching `(etype, dir)` runs
+    /// in `O(1)` and decodes matching runs into L1-resident `[NodeId; 64]` stack batches.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn relax_row_fast_compressed<const BOUNDED: bool, const DENSE: bool, S: BuildHasher>(
+        &mut self,
+        ctx: &FastSearchCtx<'_, S>,
+        row_bytes: &[u8],
+        u: NodeId,
+        du: f64,
+        u_pen_f32: f32,
+        u_biz_pen: f32,
+        masks: [u64; 2],
+        round: u8,
+        bound: &mut f64,
+        stats: &mut SearchStats,
+        ops: &mut u64,
+    ) {
+        let g = ctx.g;
+        let eff_base = ctx.eff_base;
+        let has_penalties = ctx.has_penalties;
+        let has_endpoint_penalties = ctx.has_endpoint_penalties;
+        let endpoint_pen_both_mask = ctx.endpoint_pen_both_mask;
+        let endpoint_pen_any_mask = ctx.endpoint_pen_any_mask;
+        let rules = ctx.rules;
+        let has_rules = rules.is_some();
+        let limited_mask = rules.map_or(0, |r| r.limited_mask);
+        let exempt_endpoints = rules.is_some_and(|r| r.exempt_endpoints);
+        let terminals = ctx.terminals;
+        let potential = ctx.potential;
+        let pot_radius = ctx.pot_radius;
+        let cost_cap = ctx.cost_cap;
+        let cost_cap_plus_eps = ctx.cost_cap_plus_eps;
+        let target = ctx.target;
+        let cancel = ctx.cancel;
+        let has_cancel = ctx.has_cancel;
+
+        let mut cur_bound = *bound;
+        let mut bound_plus_eps = if BOUNDED { cur_bound + cost_eps(cur_bound) } else { f64::INFINITY };
+        let mut reject_ge = if BOUNDED && cur_bound <= cost_cap { cur_bound } else { cost_cap.next_up() };
+        let mut eff_cur_plus_eps = if BOUNDED && cur_bound < cost_cap { bound_plus_eps } else { cost_cap_plus_eps };
+        let mut row_relaxed = 0u64;
+
+        for run in RowRuns::new(row_bytes) {
+            let code = run.code;
+            let t = (code & TYPE_MASK) as usize;
+            let is_fwd = (code >> 7) as usize;
+            let bit = 1u64 << t;
+            if (masks[is_fwd] & bit) == 0 {
+                continue;
+            }
+            let base_w = eff_base[is_fwd][t];
+            let is_ep = has_endpoint_penalties && (endpoint_pen_any_mask & bit) != 0;
+            let is_both = is_ep && (endpoint_pen_both_mask & bit) != 0;
+            let penalize_u = is_both || (is_ep && is_fwd == 0);
+            let penalize_v = is_both || (is_ep && is_fwd != 0);
+            let u_eff = if penalize_u { u_biz_pen } else { u_pen_f32 };
+            if du + (base_w + f64::from(u_eff)) >= reject_ge {
+                continue;
+            }
+            let type_limited = has_rules && is_fwd != 0 && (limited_mask & bit) != 0;
+            let lim = if type_limited { rules.unwrap().limit[t] } else { u32::MAX };
+
+            csr_codec::decode_run_batches(run.delta_payload, run.run_len, |batch, _| {
+                for &v in batch {
+                    if has_cancel {
+                        *ops += 1;
+                        if ops.trailing_zeros() >= 10 && cancel.is_cancelled() {
+                            stats.cancelled = true;
+                            return false;
+                        }
+                    }
+                    if v == u {
+                        continue;
+                    }
+                    let mut v_deg_cached = u32::MAX;
+                    let pen = if has_penalties {
+                        let v_pen = g.penalty(v);
+                        if penalize_v && v_pen <= 0.0 {
+                            let deg = g.degree(v);
+                            v_deg_cached = deg;
+                            f64::from(u_eff.max(g.penalty_of_degree(deg)))
+                        } else {
+                            f64::from(u_eff.max(v_pen))
+                        }
+                    } else {
+                        0.0
+                    };
+                    let nc = du + (base_w + pen);
+                    if nc >= reject_ge {
+                        continue;
+                    }
+                    if type_limited {
+                        let v_deg = if v_deg_cached == u32::MAX { g.degree(v) } else { v_deg_cached };
+                        if v_deg > lim {
+                            if exempt_endpoints && terminals.may_end(v) {
+                                if !BOUNDED {
+                                    row_relaxed += 1;
+                                    self.record_terminal_only(v, nc, round);
+                                    continue;
+                                }
+                            } else {
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(pot) = potential
+                        && nc + pot_radius >= eff_cur_plus_eps
+                    {
+                        let est = nc + pot.lower_bound(v);
+                        if est > cost_cap_plus_eps || (BOUNDED && est >= bound_plus_eps && v != target) {
+                            continue;
+                        }
+                    }
+                    row_relaxed += 1;
+                    let updated = if DENSE {
+                        self.relax_label_dense::<true>(v, nc, round, &mut stats.settled)
+                    } else {
+                        self.relax_label::<true>(v, nc, round, &mut stats.settled)
+                    };
+                    if updated && BOUNDED && v == target {
+                        cur_bound = nc;
+                        bound_plus_eps = cur_bound + cost_eps(cur_bound);
+                        if cur_bound <= cost_cap {
+                            reject_ge = cur_bound;
+                            eff_cur_plus_eps = bound_plus_eps;
+                        }
+                    }
+                    if self.spill_blocked {
+                        stats.spilled_blocked = true;
+                        return false;
+                    }
+                }
+                true
+            });
+            if stats.cancelled || stats.spilled_blocked {
+                break;
             }
         }
 
@@ -1909,18 +2356,22 @@ impl Searcher {
             stats.spilled_blocked = true;
             return stats;
         } else {
-            self.ensure_dense();
-            self.dist[source as usize] = 0.0;
-            self.level[source as usize] = 0;
-            self.record_touched(source);
+            if !self.ensure_dense_dir() {
+                stats.spilled_blocked = true;
+                return stats;
+            }
+            let Some(pool_idx) = self.alloc_page((source as usize) >> PAGE_SHIFT) else {
+                stats.spilled_blocked = true;
+                return stats;
+            };
+            let off = (source as usize) & PAGE_MASK;
+            self.page_pool[pool_idx].dist[off] = 0.0;
+            self.page_pool[pool_idx].level[off] = 0;
         }
         self.frontier.push((source, 0.0));
 
         let g = gv.graph();
-        let adj = g.raw_adj();
-        let etype = g.raw_etype();
         let eff_base = g.eff_base();
-        let penalty = g.raw_penalty();
         let has_penalties = g.has_penalties();
         let endpoint_pen_both_mask = g.endpoint_pen_both_mask();
         let endpoint_pen_any_mask = g.endpoint_pen_any_mask();
@@ -1939,10 +2390,7 @@ impl Searcher {
         }
         let fast_ctx = FastSearchCtx {
             g,
-            adj,
-            etype,
             eff_base,
-            penalty,
             has_penalties,
             has_endpoint_penalties,
             endpoint_pen_both_mask,
@@ -1976,11 +2424,11 @@ impl Searcher {
             // Last-round pull-back optimization when scanning target arcs is cheaper than frontier.
             if last_round {
                 if BOUNDED {
-                    let target_deg = gv.arcs(target).len() + gv.delta().map_or(0, |d| d.delta_arcs(target).len());
+                    let target_deg = g.row_arc_count(target) + gv.delta().map_or(0, |d| d.delta_arcs(target).len());
                     let mut f_arcs = 0usize;
                     let mut pull = false;
                     for &(u, _) in &self.frontier {
-                        f_arcs += gv.arcs(u).len() + gv.delta().map_or(0, |d| d.delta_arcs(u).len());
+                        f_arcs += g.row_arc_count(u) + gv.delta().map_or(0, |d| d.delta_arcs(u).len());
                         if f_arcs > target_deg {
                             pull = true;
                             break;
@@ -2020,14 +2468,14 @@ impl Searcher {
                     for &t in set {
                         if (t as usize) < node_count {
                             t_arcs = t_arcs
-                                .saturating_add(gv.arcs(t).len() + gv.delta().map_or(0, |d| d.delta_arcs(t).len()));
+                                .saturating_add(g.row_arc_count(t) + gv.delta().map_or(0, |d| d.delta_arcs(t).len()));
                         }
                     }
                     let mut f_arcs = 0usize;
                     let mut pull = false;
                     for &(u, _) in &self.frontier {
                         f_arcs =
-                            f_arcs.saturating_add(gv.arcs(u).len() + gv.delta().map_or(0, |d| d.delta_arcs(u).len()));
+                            f_arcs.saturating_add(g.row_arc_count(u) + gv.delta().map_or(0, |d| d.delta_arcs(u).len()));
                         if f_arcs > t_arcs {
                             pull = true;
                             break;
@@ -2100,7 +2548,7 @@ impl Searcher {
                     }
                 }
                 let u_is_source = at_source && !mask.source_is_spur;
-                let u_pen_f32 = if has_penalties { penalty[u as usize] } else { 0.0 };
+                let u_pen_f32 = if has_penalties { g.penalty(u) } else { 0.0 };
                 let (mut masks, mut capped_any) =
                     thresholds.masks_for(eff_cap - du - f64::from(u_pen_f32) + cost_eps(eff_cap));
                 if let Some(r) = rules {
@@ -2141,21 +2589,38 @@ impl Searcher {
                     continue;
                 }
 
-                let arcs = gv.arcs(u);
-
                 // Specialized ultra-tight fast path covering all unweighted, delta-free, no-mask,
                 // no-custom-filter, non-last-round queries (including A*, HopRules, EndpointPenalty).
                 if fast_path {
-                    if self.sparse_active_cap == 0 {
-                        self.relax_row_fast::<BOUNDED, true, S>(
-                            &fast_ctx, u, du, u_pen_f32, u_biz_pen, masks, capped_any, arcs, round, &mut bound,
-                            &mut stats, &mut ops,
-                        );
-                    } else {
-                        self.relax_row_fast::<BOUNDED, false, S>(
-                            &fast_ctx, u, du, u_pen_f32, u_biz_pen, masks, capped_any, arcs, round, &mut bound,
-                            &mut stats, &mut ops,
-                        );
+                    match g.csr_storage() {
+                        CsrStorage::Flat { off, adj, etype } => {
+                            let arcs = off.arcs(u);
+                            if self.sparse_active_cap == 0 {
+                                self.relax_row_fast::<BOUNDED, true, S>(
+                                    &fast_ctx, adj, etype, u, du, u_pen_f32, u_biz_pen, masks, capped_any, arcs, round,
+                                    &mut bound, &mut stats, &mut ops,
+                                );
+                            } else {
+                                self.relax_row_fast::<BOUNDED, false, S>(
+                                    &fast_ctx, adj, etype, u, du, u_pen_f32, u_biz_pen, masks, capped_any, arcs, round,
+                                    &mut bound, &mut stats, &mut ops,
+                                );
+                            }
+                        }
+                        CsrStorage::Compressed { byte_off, data, .. } => {
+                            let row_bytes = &data[byte_off.arcs(u)];
+                            if self.sparse_active_cap == 0 {
+                                self.relax_row_fast_compressed::<BOUNDED, true, S>(
+                                    &fast_ctx, row_bytes, u, du, u_pen_f32, u_biz_pen, masks, round, &mut bound,
+                                    &mut stats, &mut ops,
+                                );
+                            } else {
+                                self.relax_row_fast_compressed::<BOUNDED, false, S>(
+                                    &fast_ctx, row_bytes, u, du, u_pen_f32, u_biz_pen, masks, round, &mut bound,
+                                    &mut stats, &mut ops,
+                                );
+                            }
+                        }
                     }
                     if stats.cancelled || stats.spilled_blocked {
                         break;
@@ -2163,106 +2628,259 @@ impl Searcher {
                     continue;
                 }
 
-                let adj_row = &adj[arcs.start..arcs.end];
-                let etype_row = &etype[arcs.start..arcs.end];
-
                 // General path: handles last_round, explicit weights, delta overlay, custom HopFilter,
                 // label filters, and Yen Mask exclusions.
                 let mut reject_ge = if BOUNDED && bound <= cost_cap { bound } else { cost_cap.next_up() };
 
-                for idx in 0..etype_row.len() {
-                    if has_cancel {
-                        ops += 1;
-                        if ops.trailing_zeros() >= 10 && cancel.is_cancelled() {
-                            stats.cancelled = true;
-                            break;
-                        }
-                    }
-                    let code = etype_row[idx];
-                    let t = code & TYPE_MASK;
-                    let is_fwd = (code >> 7) as usize;
-                    if (masks[is_fwd] & (1u64 << t)) == 0 {
-                        continue;
-                    }
-                    let v = adj_row[idx];
-                    if v == u {
-                        continue;
-                    }
-                    if last_round {
-                        if BOUNDED && v != target {
-                            continue;
-                        }
-                        if let Terminals::Set(set) = terminals
-                            && !set.contains(&v)
-                        {
-                            continue;
-                        }
-                    }
-                    if has_mask && (mask.bans_node(v) || (at_source && mask.bans_first_hop(v, t, is_fwd != 0))) {
-                        continue;
-                    }
-                    let weight = if has_explicit_weights {
-                        gv.arc_weight(u, arcs.start + idx)
-                    } else {
-                        let pen = if has_penalties {
-                            if has_endpoint_penalties {
-                                f64::from(g.hop_penalty(u, v, t as usize, is_fwd != 0, u_pen_f32, u_biz_pen))
-                            } else {
-                                f64::from(u_pen_f32.max(penalty[v as usize]))
+                match g.csr_storage() {
+                    CsrStorage::Flat { off, adj, etype } => {
+                        let arcs = off.arcs(u);
+                        let adj_row = &adj[arcs.start..arcs.end];
+                        let etype_row = &etype[arcs.start..arcs.end];
+
+                        for idx in 0..etype_row.len() {
+                            if has_cancel {
+                                ops += 1;
+                                if ops.trailing_zeros() >= 10 && cancel.is_cancelled() {
+                                    stats.cancelled = true;
+                                    break;
+                                }
                             }
-                        } else {
-                            0.0
-                        };
-                        eff_base[is_fwd][t as usize] + pen
-                    };
-                    let nc = du + weight;
-                    if nc >= reject_ge {
-                        continue;
-                    }
-                    let terminal_only = if !has_rules_or_filter
-                        || gv.hop_rules_and_filter_allowed(u, v, arcs.start + idx, t, is_fwd != 0, u_is_source, false)
-                    {
-                        false
-                    } else if terminals.may_end(v)
-                        && gv.hop_rules_and_filter_allowed(u, v, arcs.start + idx, t, is_fwd != 0, u_is_source, true)
-                    {
-                        true
-                    } else {
-                        continue;
-                    };
-                    if terminal_only && !BOUNDED {
-                        stats.relaxed += 1;
-                        self.record_terminal_only(v, nc, round);
-                        continue;
-                    }
-                    if let Some(pot) = potential
-                        && !last_round
-                    {
-                        let eff_cur = if BOUNDED { cost_cap.min(bound) } else { cost_cap };
-                        if nc + pot_radius >= eff_cur + cost_eps(eff_cur) {
-                            let est = nc + pot.lower_bound(v);
-                            if est > cost_cap + cost_eps(cost_cap)
-                                || (BOUNDED && est >= bound + cost_eps(bound) && v != target)
+                            let code = etype_row[idx];
+                            let t = code & TYPE_MASK;
+                            let is_fwd = (code >> 7) as usize;
+                            if (masks[is_fwd] & (1u64 << t)) == 0 {
+                                continue;
+                            }
+                            let v = adj_row[idx];
+                            if v == u {
+                                continue;
+                            }
+                            if last_round {
+                                if BOUNDED && v != target {
+                                    continue;
+                                }
+                                if let Terminals::Set(set) = terminals
+                                    && !set.contains(&v)
+                                {
+                                    continue;
+                                }
+                            }
+                            if has_mask && (mask.bans_node(v) || (at_source && mask.bans_first_hop(v, t, is_fwd != 0)))
                             {
                                 continue;
                             }
+                            let weight = if has_explicit_weights {
+                                gv.arc_weight_decoded(u, v, code, arcs.start + idx)
+                            } else {
+                                let pen = if has_penalties {
+                                    if has_endpoint_penalties {
+                                        f64::from(g.hop_penalty(u, v, t as usize, is_fwd != 0, u_pen_f32, u_biz_pen))
+                                    } else {
+                                        f64::from(u_pen_f32.max(g.penalty(v)))
+                                    }
+                                } else {
+                                    0.0
+                                };
+                                eff_base[is_fwd][t as usize] + pen
+                            };
+                            let nc = du + weight;
+                            if nc >= reject_ge {
+                                continue;
+                            }
+                            let terminal_only = if !has_rules_or_filter
+                                || gv.hop_rules_and_filter_allowed(
+                                    u,
+                                    v,
+                                    arcs.start + idx,
+                                    t,
+                                    is_fwd != 0,
+                                    u_is_source,
+                                    false,
+                                ) {
+                                false
+                            } else if terminals.may_end(v)
+                                && gv.hop_rules_and_filter_allowed(
+                                    u,
+                                    v,
+                                    arcs.start + idx,
+                                    t,
+                                    is_fwd != 0,
+                                    u_is_source,
+                                    true,
+                                )
+                            {
+                                true
+                            } else {
+                                continue;
+                            };
+                            if terminal_only && !BOUNDED {
+                                stats.relaxed += 1;
+                                self.record_terminal_only(v, nc, round);
+                                continue;
+                            }
+                            if let Some(pot) = potential
+                                && !last_round
+                            {
+                                let eff_cur = if BOUNDED { cost_cap.min(bound) } else { cost_cap };
+                                if nc + pot_radius >= eff_cur + cost_eps(eff_cur) {
+                                    let est = nc + pot.lower_bound(v);
+                                    if est > cost_cap + cost_eps(cost_cap)
+                                        || (BOUNDED && est >= bound + cost_eps(bound) && v != target)
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
+                            stats.relaxed += 1;
+                            let updated = if last_round {
+                                self.relax_label::<false>(v, nc, round, &mut stats.settled)
+                            } else {
+                                self.relax_label::<true>(v, nc, round, &mut stats.settled)
+                            };
+                            if updated && BOUNDED && v == target {
+                                bound = nc;
+                                if bound <= cost_cap {
+                                    reject_ge = bound;
+                                }
+                            }
+                            if self.spill_blocked {
+                                stats.spilled_blocked = true;
+                                break;
+                            }
                         }
                     }
-                    stats.relaxed += 1;
-                    let updated = if last_round {
-                        self.relax_label::<false>(v, nc, round, &mut stats.settled)
-                    } else {
-                        self.relax_label::<true>(v, nc, round, &mut stats.settled)
-                    };
-                    if updated && BOUNDED && v == target {
-                        bound = nc;
-                        if bound <= cost_cap {
-                            reject_ge = bound;
+                    CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                        let row_range = byte_off.arcs(u);
+                        let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
+                        for run in RowRuns::new(&data[row_range]) {
+                            let code = run.code;
+                            let t = code & TYPE_MASK;
+                            let is_fwd = (code >> 7) as usize;
+                            if (masks[is_fwd] & (1u64 << t)) == 0 {
+                                continue;
+                            }
+                            let run_arc_base = arc_base + run.arc_offset;
+                            csr_codec::decode_run_batches(run.delta_payload, run.run_len, |batch, rel_start| {
+                                for (k, &v) in batch.iter().enumerate() {
+                                    if has_cancel {
+                                        ops += 1;
+                                        if ops.trailing_zeros() >= 10 && cancel.is_cancelled() {
+                                            stats.cancelled = true;
+                                            return false;
+                                        }
+                                    }
+                                    if v == u {
+                                        continue;
+                                    }
+                                    if last_round {
+                                        if BOUNDED && v != target {
+                                            continue;
+                                        }
+                                        if let Terminals::Set(set) = terminals
+                                            && !set.contains(&v)
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                    if has_mask
+                                        && (mask.bans_node(v) || (at_source && mask.bans_first_hop(v, t, is_fwd != 0)))
+                                    {
+                                        continue;
+                                    }
+                                    let arc_id = run_arc_base + rel_start + k;
+                                    let weight = if has_explicit_weights {
+                                        gv.arc_weight_decoded(u, v, code, arc_id)
+                                    } else {
+                                        let pen = if has_penalties {
+                                            if has_endpoint_penalties {
+                                                f64::from(g.hop_penalty(
+                                                    u,
+                                                    v,
+                                                    t as usize,
+                                                    is_fwd != 0,
+                                                    u_pen_f32,
+                                                    u_biz_pen,
+                                                ))
+                                            } else {
+                                                f64::from(u_pen_f32.max(g.penalty(v)))
+                                            }
+                                        } else {
+                                            0.0
+                                        };
+                                        eff_base[is_fwd][t as usize] + pen
+                                    };
+                                    let nc = du + weight;
+                                    if nc >= reject_ge {
+                                        continue;
+                                    }
+                                    let terminal_only = if !has_rules_or_filter
+                                        || gv.hop_rules_and_filter_allowed(
+                                            u,
+                                            v,
+                                            arc_id,
+                                            t,
+                                            is_fwd != 0,
+                                            u_is_source,
+                                            false,
+                                        ) {
+                                        false
+                                    } else if terminals.may_end(v)
+                                        && gv.hop_rules_and_filter_allowed(
+                                            u,
+                                            v,
+                                            arc_id,
+                                            t,
+                                            is_fwd != 0,
+                                            u_is_source,
+                                            true,
+                                        )
+                                    {
+                                        true
+                                    } else {
+                                        continue;
+                                    };
+                                    if terminal_only && !BOUNDED {
+                                        stats.relaxed += 1;
+                                        self.record_terminal_only(v, nc, round);
+                                        continue;
+                                    }
+                                    if let Some(pot) = potential
+                                        && !last_round
+                                    {
+                                        let eff_cur = if BOUNDED { cost_cap.min(bound) } else { cost_cap };
+                                        if nc + pot_radius >= eff_cur + cost_eps(eff_cur) {
+                                            let est = nc + pot.lower_bound(v);
+                                            if est > cost_cap + cost_eps(cost_cap)
+                                                || (BOUNDED && est >= bound + cost_eps(bound) && v != target)
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    stats.relaxed += 1;
+                                    let updated = if last_round {
+                                        self.relax_label::<false>(v, nc, round, &mut stats.settled)
+                                    } else {
+                                        self.relax_label::<true>(v, nc, round, &mut stats.settled)
+                                    };
+                                    if updated && BOUNDED && v == target {
+                                        bound = nc;
+                                        if bound <= cost_cap {
+                                            reject_ge = bound;
+                                        }
+                                    }
+                                    if self.spill_blocked {
+                                        stats.spilled_blocked = true;
+                                        return false;
+                                    }
+                                }
+                                true
+                            });
+                            if stats.cancelled || stats.spilled_blocked {
+                                break;
+                            }
                         }
-                    }
-                    if self.spill_blocked {
-                        stats.spilled_blocked = true;
-                        break;
                     }
                 }
                 if !stats.cancelled
@@ -2378,7 +2996,7 @@ impl Searcher {
                     if (BOUNDED && v == target) || gv.is_hub(v) {
                         continue;
                     }
-                    let d = self.dist[v as usize];
+                    let d = self.dense_dist(v);
                     if !BOUNDED || d < bound {
                         self.frontier.push((v, d));
                     }
@@ -2390,7 +3008,7 @@ impl Searcher {
     }
 
     /// Collect all nodes settled during the last search as `(node, cost, hops)`.
-    /// Runs in `O(|settled|)` in sparse mode or when `touched` tracking did not overflow.
+    /// Runs in `O(|settled|)` in sparse mode and `O(dirty_pages * 256)` in paged dense mode.
     #[must_use]
     pub fn settled_entries(&self) -> Vec<(NodeId, f64, u8)> {
         let mut out = Vec::new();
@@ -2401,18 +3019,16 @@ impl Searcher {
                     out.push((slot.node, slot.dist, slot.level));
                 }
             }
-        } else if self.dense_reset {
-            for (i, &d) in self.dist.iter().enumerate() {
-                if d.is_finite() {
-                    out.push((i as NodeId, d, self.level[i]));
-                }
-            }
         } else {
-            out.reserve(self.touched.len());
-            for &v in &self.touched {
-                let d = self.dist[v as usize];
-                if d.is_finite() {
-                    out.push((v, d, self.level[v as usize]));
+            for (pool_idx, &page_idx) in self.dirty_pages.iter().enumerate() {
+                let page = &self.page_pool[pool_idx];
+                let base = (page_idx as usize) << PAGE_SHIFT;
+                let count = PAGE_SIZE.min(self.n.saturating_sub(base));
+                for off in 0..count {
+                    let d = page.dist[off];
+                    if d.is_finite() {
+                        out.push(((base + off) as NodeId, d, page.level[off]));
+                    }
                 }
             }
         }
@@ -2484,33 +3100,26 @@ impl Searcher {
             // Deterministic tie-break: smallest level, then smallest node id, then edge_type, then direction.
             let mut step: Option<(u8, NodeId, EdgeTypeId, bool, f64)> = None;
             let g = view.graph();
-            let etype = g.raw_etype();
-            let adj = g.raw_adj();
-            for arc in view.arcs(v) {
-                let code = etype[arc];
-                if !view.code_allowed(code ^ FORWARD) {
-                    continue;
-                }
-                let u = adj[arc];
-                if u == v {
-                    continue;
+            g.for_each_arc(v, |u, code, arc| {
+                if !view.code_allowed(code ^ FORWARD) || u == v {
+                    return true;
                 }
                 let (du, lu) = self.get_label(u);
                 if du.is_infinite() || lu >= lv {
-                    continue;
+                    return true;
                 }
                 let u_is_source = u == self.source && !mask.source_is_spur;
                 if (u != self.source && view.is_hub(u))
-                    || !view.hop_allowed_reverse(v, u, arc, u_is_source, v == target)
+                    || !view.hop_allowed_reverse_decoded(v, u, code, arc, u_is_source, v == target)
                 {
-                    continue;
+                    return true;
                 }
                 let t = code & TYPE_MASK;
                 let is_fwd_uv = (code & FORWARD) == 0;
                 if u == self.source && mask.bans_first_hop(v, t, is_fwd_uv) {
-                    continue;
+                    return true;
                 }
-                let w = view.reverse_arc_weight(v, arc);
+                let w = view.reverse_arc_weight_decoded(v, u, code, arc);
                 if (du + w - dv).abs() <= cost_eps(dv) {
                     let candidate = (lu, u, t, is_fwd_uv, du);
                     if step.is_none_or(|best| {
@@ -2519,7 +3128,8 @@ impl Searcher {
                         step = Some(candidate);
                     }
                 }
-            }
+                true
+            });
             if let Some(delta) = view.delta() {
                 for darc in delta.delta_arcs(v) {
                     let code = darc.code;
@@ -2578,26 +3188,26 @@ impl Searcher {
                 return None;
             }
             let mut step: Option<(u8, NodeId, EdgeTypeId, bool, f64)> = None;
-            for arc in view.arcs(v) {
-                let u = view.arc_target(arc);
+            let g = view.graph();
+            g.for_each_arc(v, |u, code, arc| {
                 if u == v {
-                    continue;
+                    return true;
                 }
                 let u_is_source = u == self.source && !mask.source_is_spur;
                 if (u != self.source && view.relay_blocked(u))
-                    || !view.hop_allowed_reverse(v, u, arc, u_is_source, v == target)
+                    || !view.hop_allowed_reverse_decoded(v, u, code, arc, u_is_source, v == target)
                 {
-                    continue;
+                    return true;
                 }
-                let t = view.arc_type(arc);
-                let is_fwd_uv = !view.arc_forward(arc);
+                let t = code & TYPE_MASK;
+                let is_fwd_uv = (code & FORWARD) == 0;
                 if u == self.source && mask.bans_first_hop(v, t, is_fwd_uv) {
-                    continue;
+                    return true;
                 }
                 let Some((lu, ru)) = self.published(u, lv - 1) else {
-                    continue;
+                    return true;
                 };
-                let w = view.reverse_arc_weight(v, arc);
+                let w = view.reverse_arc_weight_decoded(v, u, code, arc);
                 if (lu + w - dv).abs() <= cost_eps(dv) {
                     let candidate = (ru, u, t, is_fwd_uv, lu);
                     if step.is_none_or(|best| {
@@ -2606,7 +3216,8 @@ impl Searcher {
                         step = Some(candidate);
                     }
                 }
-            }
+                true
+            });
             if let Some(delta) = view.delta() {
                 for darc in delta.delta_arcs(v) {
                     let u = darc.target;
@@ -2772,23 +3383,25 @@ mod tests {
         assert!(sc.settled_entries().is_empty());
         sc.release();
 
-        // Sparse query must NOT allocate dense 900 KiB arrays.
+        // Sparse query must NOT allocate paged dense structures.
         sc.run_to(view, 0, 3, 10.0, 4, Mask::default());
         assert_eq!(sc.cost(3), Some(3.0));
-        assert!(sc.dist.is_empty());
-        assert!(sc.level.is_empty());
+        assert!(!sc.dense_allocated());
+        assert_eq!(sc.dense_pages_allocated(), 0);
         assert!(sc.resident_bytes() < 64_000);
         sc.release();
-        assert!(sc.dist.is_empty());
+        assert!(!sc.dense_allocated());
 
-        // Forcing spill to dense allocates `dist` and `level` lazily and returns identical results.
+        // Forcing spill to paged dense allocates only touched 256-node pages (far less than 9 * N!).
         sc.set_sparse_max_cap(16);
         sc.run_to(view, 0, 25, 40.0, 30, Mask::default());
         assert_eq!(sc.cost(25), Some(25.0));
-        assert_eq!(sc.dist.len(), 100_000);
-        assert_eq!(sc.level.len(), 100_000);
-        assert!(sc.resident_bytes() >= Searcher::fixed_bytes(100_000));
+        assert!(sc.dense_allocated());
+        assert_eq!(sc.dense_pages_allocated(), 1);
+        assert!(sc.resident_bytes() < 32_000, "paged dense should stay tiny, got {}", sc.resident_bytes());
         sc.release();
+        assert!(!sc.dense_allocated());
+        assert_eq!(sc.dense_pages_allocated(), 0);
 
         // After spilling to dense and releasing, subsequent sparse queries work cleanly.
         sc.set_sparse_max_cap(SPARSE_MAX_CAP);
@@ -2798,12 +3411,14 @@ mod tests {
 
         // Direct-dense mode (`sparse_max_cap == 0`) lazily allocates on first run and resets cleanly.
         let mut dense_sc = Searcher::new(n);
-        assert!(dense_sc.dist.is_empty());
+        assert!(!dense_sc.dense_allocated());
         dense_sc.set_sparse_max_cap(0);
         dense_sc.run_to(view, 0, 5, 10.0, 6, Mask::default());
-        assert_eq!(dense_sc.dist.len(), n);
+        assert!(dense_sc.dense_allocated());
+        assert_eq!(dense_sc.dense_pages_allocated(), 1);
         assert_eq!(dense_sc.cost(5), Some(5.0));
         dense_sc.release();
+        assert!(!dense_sc.dense_allocated());
         assert!(dense_sc.cost(5).is_none());
         assert!(dense_sc.settled_entries().is_empty());
 
@@ -2845,8 +3460,7 @@ mod tests {
         assert!(blocked.spilled_blocked);
         assert!(!blocked.cancelled);
         assert!(!sc.dense_allocated());
-        assert!(sc.dist.is_empty());
-        assert!(sc.level.is_empty());
+        assert_eq!(sc.dense_pages_allocated(), 0);
 
         // Subsequent small sparse search after a blocked spill resets cleanly and succeeds.
         let after = sc.run_to(view, 0, 4, 10.0, 5, Mask::default());
@@ -2942,5 +3556,92 @@ mod tests {
 
         // fixed_bytes saturates instead of overflowing on 32-bit/extreme inputs.
         assert_eq!(Searcher::fixed_bytes(usize::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn paged_dense_max_dense_bytes_enforced_across_all_paths() {
+        // Chain of 1024 nodes spanning 4 dense pages (256 nodes/page * 2304 B = 9216 B + 16 B dir).
+        let mut s = Schema::new(0.0);
+        s.tie_break_eps = 0.0;
+        let l = s.add_label("N", false).unwrap();
+        let e = s.add_edge_type("E", 1.0, false).unwrap();
+        let n = 1024usize;
+        let edges: Vec<_> = (0..n as NodeId - 1).map(|u| (u, u + 1, e, None)).collect();
+        let g = build_csr(&s, n, vec![l; n], &edges, None);
+        let view = g.view(s.all_edge_types_mask(), 1000, Direction::Undirected);
+
+        // 1. Direct dense mode (`sparse_max_cap == 0`) with tiny cap blocks at directory allocation.
+        let mut sc = Searcher::new(n);
+        sc.set_sparse_max_cap(0);
+        sc.set_max_dense_bytes(8); // smaller than 4*4 = 16 B page_dir
+        let st_dir = sc.run(view, 0, 1000.0, 10);
+        assert!(st_dir.spilled_blocked);
+        assert!(!sc.dense_allocated());
+
+        // 2. Direct dense mode with budget for 1 page (16 B dir + 2304 B = 2320 B) aborts cleanly
+        //    mid-search inside `relax_label_dense` when crossing into page 1 (node 256)!
+        sc.set_max_dense_bytes(16 + std::mem::size_of::<DensePage>());
+        let st_mid = sc.run(view, 0, 1000.0, 255);
+        assert!(!st_mid.spilled_blocked, "255 hops stays inside page 0 (nodes 0..=255)");
+        assert_eq!(sc.dense_pages_allocated(), 1);
+        assert_eq!(sc.cost(255), Some(255.0));
+
+        let st_cross = sc.run(view, 0, 1000.0, 255); // sanity repeat with recycled page
+        assert!(!st_cross.spilled_blocked);
+
+        // Now connect 0 -> 300 so a 2-hop search touches page 0 and page 1 inside `relax_row_fast`.
+        let mut edges2 = edges.clone();
+        edges2.push((1, 300, e, None));
+        let g2 = build_csr(&s, n, vec![l; n], &edges2, None);
+        let view2 = g2.view(s.all_edge_types_mask(), 1000, Direction::Undirected);
+        let st_dense_abort = sc.run(view2, 0, 1000.0, 3);
+        assert!(st_dense_abort.spilled_blocked, "dense relax_row_fast MUST abort when hitting max_dense_bytes");
+        assert_eq!(sc.dense_pages_allocated(), 1);
+
+        // 3. Spill-from-sparse path hitting max_dense_bytes mid-spill resets cleanly and recovers.
+        let mut sc_spill = Searcher::new(n);
+        sc_spill.set_sparse_max_cap(16);
+        sc_spill.set_max_dense_bytes(16 + std::mem::size_of::<DensePage>());
+        // Build edges touching nodes across 2 different pages before spill triggers (page 0 and page 2).
+        let mut spread_edges = Vec::new();
+        for k in 1..20u32 {
+            spread_edges.push((0, k * 30, e, None)); // spans nodes 30..570 -> pages 0, 1, 2
+        }
+        let g_spread = build_csr(&s, n, vec![l; n], &spread_edges, None);
+        let v_spread = g_spread.view(s.all_edge_types_mask(), 1000, Direction::Undirected);
+        let st_spill_abort = sc_spill.run(v_spread, 0, 100.0, 2);
+        assert!(st_spill_abort.spilled_blocked);
+        // Raising the budget allows the very next run on the same Searcher to succeed cleanly!
+        sc_spill.set_max_dense_bytes(usize::MAX);
+        let st_ok = sc_spill.run(v_spread, 0, 100.0, 2);
+        assert!(!st_ok.spilled_blocked);
+        assert_eq!(sc_spill.cost(570), Some(1.0));
+        assert_eq!(sc_spill.settled_entries().len(), 20);
+        sc_spill.release();
+        assert!(!sc_spill.dense_allocated());
+        assert_eq!(sc_spill.dense_pages_allocated(), 0);
+
+        // 4. Lowering max_dense_bytes between searches trims idle pooled pages, and growing onto a
+        //    larger graph after dense allocation resizes page_dir safely.
+        let mut sc_reuse = Searcher::new(256);
+        sc_reuse.set_sparse_max_cap(0);
+        let st_small = sc_reuse.run(v_spread, 0, 100.0, 2); // graph has 1024 nodes -> grows from 256 to 1024!
+        assert!(!st_small.spilled_blocked);
+        assert!(sc_reuse.dense_pages_allocated() >= 3);
+        assert_eq!(sc_reuse.cost(570), Some(1.0));
+
+        // Lower budget to 1 page: next run resets dirty pages and trims page_pool down to <= 1 page.
+        sc_reuse.set_max_dense_bytes(16 + std::mem::size_of::<DensePage>());
+        let st_trimmed = sc_reuse.run(view, 0, 100.0, 10);
+        assert!(!st_trimmed.spilled_blocked);
+        assert_eq!(sc_reuse.dense_pages_allocated(), 1);
+        assert_eq!(sc_reuse.cost(10), Some(10.0));
+
+        // Lower budget to 0: next run drops dense directory & pages and aborts cleanly.
+        sc_reuse.set_max_dense_bytes(0);
+        let st_zero = sc_reuse.run(view, 0, 100.0, 10);
+        assert!(st_zero.spilled_blocked);
+        assert!(!sc_reuse.dense_allocated());
+        assert_eq!(sc_reuse.dense_pages_allocated(), 0);
     }
 }

@@ -13,7 +13,22 @@ use std::collections::BinaryHeap;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use crate::graph::{CancelToken, FORWARD, HopFilter, NodeId, TYPE_MASK, View};
+use crate::csr_codec::{self, RowRuns};
+use crate::graph::{CancelToken, CsrStorage, FORWARD, Graph, HopFilter, NodeId, TYPE_MASK, View};
+use crate::schema::Direction;
+
+/// Compact summary of weakly connected components computed using `4 * N` bytes in-place for
+/// graphs with fewer than `2^31` (`2.14B`) nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComponentSummary {
+    /// Total number of connected components (including isolated nodes).
+    pub count: usize,
+    /// Number of isolated nodes (component size == 1).
+    pub isolated: u64,
+    /// Up to `top_k` largest components as `(representative_node, size)`, sorted descending by
+    /// size and tie-broken by ascending representative `NodeId`.
+    pub largest: Vec<(NodeId, u32)>,
+}
 
 /// Partition of a graph's nodes into weakly connected components.
 #[derive(Debug, Clone)]
@@ -91,6 +106,121 @@ impl Components {
     }
 }
 
+/// Compute a compact weakly connected component summary (`count`, `isolated`, `largest(top_k)`)
+/// using `4 * N` bytes in-place (half the memory of [`compute`]) for graphs with `< 2^31` nodes.
+#[must_use]
+pub fn compute_summary(graph: &Graph, filter_mask: Option<u64>, top_k: usize) -> ComponentSummary {
+    let et_count = graph.edge_type_count();
+    let all_mask = if et_count >= 64 { u64::MAX } else { (1u64 << et_count) - 1 };
+    let mask = filter_mask.unwrap_or(all_mask);
+    let view = graph.view(mask, u32::MAX, Direction::Undirected);
+    compute_summary_view(view, top_k, CancelToken::none()).unwrap_or_default()
+}
+
+/// Compute a [`ComponentSummary`] over an arbitrary [`View`] with cooperative cancellation,
+/// using `4 * N` bytes in-place for `N < 2^31` (falling back to `8 * N` for `N >= 2^31`).
+#[must_use]
+pub fn compute_summary_view<F: HopFilter>(
+    gv: View<'_, F>,
+    top_k: usize,
+    cancel: CancelToken<'_>,
+) -> Option<ComponentSummary> {
+    let n = gv.node_count();
+    if n == 0 {
+        return Some(ComponentSummary::default());
+    }
+    if cancel.is_cancelled() {
+        return None;
+    }
+
+    let g = gv.graph();
+    let allowed_mask = gv.allowed_types();
+    let et_count = g.edge_type_count();
+    let all_types_mask = if et_count >= 64 { u64::MAX } else { (1u64 << et_count) - 1 };
+    let all_allowed = (allowed_mask & all_types_mask) == all_types_mask;
+
+    #[cfg(target_family = "wasm")]
+    let parent = compute_parent_serial(gv, allowed_mask, all_allowed, cancel)?;
+    #[cfg(not(target_family = "wasm"))]
+    let parent = if n < 65_536 {
+        compute_parent_serial(gv, allowed_mask, all_allowed, cancel)?
+    } else {
+        let (parent_vec, _, _, _) = compute_parent_parallel(gv, allowed_mask, all_allowed, cancel)?;
+        // In-place specialization reuses the `Vec<AtomicU32>` buffer with 0 extra bytes.
+        parent_vec.into_iter().map(AtomicU32::into_inner).collect()
+    };
+
+    Some(summarize_compressed_parents(parent, top_k))
+}
+
+fn summarize_compressed_parents(mut parent: Vec<NodeId>, top_k: usize) -> ComponentSummary {
+    let n = parent.len();
+    if n == 0 {
+        return ComponentSummary::default();
+    }
+    let mut heap: BinaryHeap<Reverse<(u32, Reverse<NodeId>)>> = BinaryHeap::with_capacity(top_k.min(n) + 1);
+    let push_top = |heap: &mut BinaryHeap<Reverse<(u32, Reverse<NodeId>)>>, r: NodeId, sz: u32| {
+        if top_k == 0 {
+            return;
+        }
+        let entry = Reverse((sz, Reverse(r)));
+        if heap.len() < top_k {
+            heap.push(entry);
+        } else if let Some(&min_top) = heap.peek()
+            && entry.0 > min_top.0
+        {
+            heap.pop();
+            heap.push(entry);
+        }
+    };
+
+    let mut count = 0usize;
+    let mut isolated = 0u64;
+
+    if n < (1usize << 31) {
+        // Exact `4 * N` in-place accumulation: every non-root `u` has compressed root `r < u < 2^31`.
+        // Walking downward `u = (n-1)..=0`, non-roots increment `parent[r]` using MSB tag `0x8000_0000 | c`.
+        // When we reach root `u`, all members `v > u` have already updated `parent[u]`.
+        const SIZE_TAG: u32 = 0x8000_0000;
+        for u in (0..n).rev() {
+            let val = parent[u];
+            if (val & SIZE_TAG) != 0 {
+                let sz = (val & !SIZE_TAG) + 1;
+                count += 1;
+                push_top(&mut heap, u as NodeId, sz);
+            } else if val == u as NodeId {
+                count += 1;
+                isolated += 1;
+                push_top(&mut heap, u as NodeId, 1);
+            } else {
+                let r = val as usize;
+                let cur = parent[r];
+                parent[r] = if (cur & SIZE_TAG) != 0 { cur + 1 } else { SIZE_TAG | 1 };
+            }
+        }
+    } else {
+        // Fallback for `N >= 2^31` where node IDs use bit 31.
+        let mut size: Vec<u32> = vec![0; n];
+        for &r in &parent {
+            size[r as usize] = size[r as usize].saturating_add(1);
+        }
+        for (i, &r) in parent.iter().enumerate() {
+            if i as NodeId == r {
+                let sz = size[i];
+                count += 1;
+                if sz == 1 {
+                    isolated += 1;
+                }
+                push_top(&mut heap, r, sz);
+            }
+        }
+    }
+
+    let mut largest: Vec<(NodeId, u32)> = heap.into_iter().map(|Reverse((sz, Reverse(r)))| (r, sz)).collect();
+    largest.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ComponentSummary { count, isolated, largest }
+}
+
 /// Compute weakly connected components over all edges permitted by `gv`'s edge-type mask.
 #[must_use]
 pub fn compute<F: HopFilter>(gv: View<'_, F>) -> Components {
@@ -110,8 +240,6 @@ pub fn compute_with_cancel<F: HopFilter>(gv: View<'_, F>, cancel: CancelToken<'_
     }
 
     let g = gv.graph();
-    let adj = g.raw_adj();
-    let etype = g.raw_etype();
     let allowed_mask = gv.allowed_types();
     let et_count = g.edge_type_count();
     let all_types_mask = if et_count >= 64 { u64::MAX } else { (1u64 << et_count) - 1 };
@@ -120,27 +248,25 @@ pub fn compute_with_cancel<F: HopFilter>(gv: View<'_, F>, cancel: CancelToken<'_
     // Small graphs and WASM targets run fastest single-threaded without thread-spawn overhead.
     #[cfg(target_family = "wasm")]
     {
-        compute_serial(gv, adj, etype, allowed_mask, all_allowed, cancel)
+        compute_serial(gv, allowed_mask, all_allowed, cancel)
     }
     #[cfg(not(target_family = "wasm"))]
     {
         if n < 65_536 {
-            return compute_serial(gv, adj, etype, allowed_mask, all_allowed, cancel);
+            return compute_serial(gv, allowed_mask, all_allowed, cancel);
         }
-        compute_parallel(gv, adj, etype, allowed_mask, all_allowed, cancel)
+        compute_parallel(gv, allowed_mask, all_allowed, cancel)
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
 #[allow(clippy::too_many_lines)]
-fn compute_parallel<F: HopFilter>(
+fn compute_parent_parallel<F: HopFilter>(
     gv: View<'_, F>,
-    adj: &[NodeId],
-    etype: &[u8],
     allowed_mask: u64,
     all_allowed: bool,
     cancel: CancelToken<'_>,
-) -> Option<Components> {
+) -> Option<(Vec<AtomicU32>, Option<NodeId>, usize, usize)> {
     let n = gv.node_count();
     let g = gv.graph();
     let delta = gv.delta();
@@ -172,38 +298,63 @@ fn compute_parallel<F: HopFilter>(
                 if start >= end {
                     continue;
                 }
-                s.spawn(move || {
-                    for u_idx in start..end {
-                        if has_cancel
-                            && u_idx.trailing_zeros() >= 16
-                            && (cancelled_ref.load(Ordering::Relaxed) || cancel.is_cancelled())
-                        {
-                            cancelled_ref.store(true, Ordering::Relaxed);
-                            return;
-                        }
-                        let u = u_idx as NodeId;
-                        if has_extra_filter && !gv_ref.component_node_allowed(u) {
-                            continue;
-                        }
-                        let arcs = g.arcs(u);
-                        if has_extra_filter {
-                            let mut seen = 0usize;
-                            for a in arcs {
-                                let v = adj[a];
-                                if v == u || !gv_ref.component_arc_allowed(u, v, a) {
-                                    continue;
-                                }
-                                if seen == sample_round {
-                                    link_atomic(parent, u, v);
-                                    break;
-                                }
-                                seen += 1;
+                s.spawn(move || match g.csr_storage() {
+                    CsrStorage::Flat { off, adj, etype } => {
+                        for u_idx in start..end {
+                            if has_cancel
+                                && u_idx.trailing_zeros() >= 16
+                                && (cancelled_ref.load(Ordering::Relaxed) || cancel.is_cancelled())
+                            {
+                                cancelled_ref.store(true, Ordering::Relaxed);
+                                return;
                             }
-                        } else if all_allowed && !has_tombstones {
-                            let mut seen = 0usize;
-                            for a in arcs {
-                                let v = adj[a];
-                                if v != u {
+                            let u = u_idx as NodeId;
+                            if has_extra_filter && !gv_ref.component_node_allowed(u) {
+                                continue;
+                            }
+                            let arcs = off.arcs(u);
+                            if has_extra_filter {
+                                let mut seen = 0usize;
+                                for a in arcs {
+                                    let v = adj[a];
+                                    if v == u || !gv_ref.component_arc_allowed_decoded(u, v, etype[a], a) {
+                                        continue;
+                                    }
+                                    if seen == sample_round {
+                                        link_atomic(parent, u, v);
+                                        break;
+                                    }
+                                    seen += 1;
+                                }
+                            } else if all_allowed && !has_tombstones {
+                                let mut seen = 0usize;
+                                for a in arcs {
+                                    let v = adj[a];
+                                    if v != u {
+                                        if seen == sample_round {
+                                            link_atomic(parent, u, v);
+                                            break;
+                                        }
+                                        seen += 1;
+                                    }
+                                }
+                            } else {
+                                let mut seen = 0usize;
+                                for a in arcs {
+                                    let code = etype[a];
+                                    let et = code & TYPE_MASK;
+                                    if !all_allowed && (allowed_mask & (1u64 << et)) == 0 {
+                                        continue;
+                                    }
+                                    let v = adj[a];
+                                    if v == u {
+                                        continue;
+                                    }
+                                    if let Some(d) = delta
+                                        && d.is_base_arc_deleted(u, v, et, (code & FORWARD) != 0)
+                                    {
+                                        continue;
+                                    }
                                     if seen == sample_round {
                                         link_atomic(parent, u, v);
                                         break;
@@ -211,28 +362,64 @@ fn compute_parallel<F: HopFilter>(
                                     seen += 1;
                                 }
                             }
-                        } else {
+                        }
+                    }
+                    CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                        for u_idx in start..end {
+                            if has_cancel
+                                && u_idx.trailing_zeros() >= 16
+                                && (cancelled_ref.load(Ordering::Relaxed) || cancel.is_cancelled())
+                            {
+                                cancelled_ref.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            let u = u_idx as NodeId;
+                            if has_extra_filter && !gv_ref.component_node_allowed(u) {
+                                continue;
+                            }
+                            let row_bytes = &data[byte_off.arcs(u)];
+                            let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u_idx) as usize);
                             let mut seen = 0usize;
-                            for a in arcs {
-                                let code = etype[a];
+                            let mut linked = false;
+                            for run in RowRuns::new(row_bytes) {
+                                let code = run.code;
                                 let et = code & TYPE_MASK;
                                 if !all_allowed && (allowed_mask & (1u64 << et)) == 0 {
                                     continue;
                                 }
-                                let v = adj[a];
-                                if v == u {
-                                    continue;
-                                }
-                                if let Some(d) = delta
-                                    && d.is_base_arc_deleted(u, v, et, (code & FORWARD) != 0)
-                                {
-                                    continue;
-                                }
-                                if seen == sample_round {
-                                    link_atomic(parent, u, v);
+                                let is_fwd = (code & FORWARD) != 0;
+                                let run_arc_base = arc_base + run.arc_offset;
+                                csr_codec::decode_run_batches(run.delta_payload, run.run_len, |batch, rel_start| {
+                                    for (k, &v) in batch.iter().enumerate() {
+                                        if v == u {
+                                            continue;
+                                        }
+                                        if has_extra_filter {
+                                            if !gv_ref.component_arc_allowed_decoded(
+                                                u,
+                                                v,
+                                                code,
+                                                run_arc_base + rel_start + k,
+                                            ) {
+                                                continue;
+                                            }
+                                        } else if let Some(d) = delta
+                                            && d.is_base_arc_deleted(u, v, et, is_fwd)
+                                        {
+                                            continue;
+                                        }
+                                        if seen == sample_round {
+                                            link_atomic(parent, u, v);
+                                            linked = true;
+                                            return false;
+                                        }
+                                        seen += 1;
+                                    }
+                                    true
+                                });
+                                if linked {
                                     break;
                                 }
-                                seen += 1;
                             }
                         }
                     }
@@ -260,57 +447,119 @@ fn compute_parallel<F: HopFilter>(
             if start >= end {
                 continue;
             }
-            s.spawn(move || {
-                for u_idx in start..end {
-                    if has_cancel
-                        && u_idx.trailing_zeros() >= 14
-                        && (cancelled_ref.load(Ordering::Relaxed) || cancel.is_cancelled())
-                    {
-                        cancelled_ref.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                    if let Some(gc) = giant
-                        && parent[u_idx].load(Ordering::Relaxed) == gc
-                    {
-                        continue;
-                    }
-                    let u = u_idx as NodeId;
-                    if has_extra_filter && !gv_ref.component_node_allowed(u) {
-                        continue;
-                    }
-                    let arcs = g.arcs(u);
-                    if has_extra_filter {
-                        for a in arcs {
-                            let v = adj[a];
-                            if v != u && gv_ref.component_arc_allowed(u, v, a) {
+            s.spawn(move || match g.csr_storage() {
+                CsrStorage::Flat { off, adj, etype } => {
+                    for u_idx in start..end {
+                        if has_cancel
+                            && u_idx.trailing_zeros() >= 14
+                            && (cancelled_ref.load(Ordering::Relaxed) || cancel.is_cancelled())
+                        {
+                            cancelled_ref.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        if let Some(gc) = giant
+                            && parent[u_idx].load(Ordering::Relaxed) == gc
+                        {
+                            continue;
+                        }
+                        let u = u_idx as NodeId;
+                        if has_extra_filter && !gv_ref.component_node_allowed(u) {
+                            continue;
+                        }
+                        let arcs = off.arcs(u);
+                        if has_extra_filter {
+                            for a in arcs {
+                                let v = adj[a];
+                                if v != u && gv_ref.component_arc_allowed_decoded(u, v, etype[a], a) {
+                                    link_atomic(parent, u, v);
+                                }
+                            }
+                        } else if all_allowed && !has_tombstones {
+                            for &v in &adj[arcs.start..arcs.end] {
+                                if v != u {
+                                    link_atomic(parent, u, v);
+                                }
+                            }
+                        } else {
+                            let adj_row = &adj[arcs.start..arcs.end];
+                            let etype_row = &etype[arcs.start..arcs.end];
+                            for idx in 0..etype_row.len() {
+                                let code = etype_row[idx];
+                                let et = code & TYPE_MASK;
+                                if !all_allowed && (allowed_mask & (1u64 << et)) == 0 {
+                                    continue;
+                                }
+                                let v = adj_row[idx];
+                                if v == u {
+                                    continue;
+                                }
+                                if let Some(d) = delta
+                                    && d.is_base_arc_deleted(u, v, et, (code & FORWARD) != 0)
+                                {
+                                    continue;
+                                }
                                 link_atomic(parent, u, v);
                             }
                         }
-                    } else if all_allowed && !has_tombstones {
-                        for &v in &adj[arcs.start..arcs.end] {
-                            if v != u {
-                                link_atomic(parent, u, v);
-                            }
+                    }
+                }
+                CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+                    for u_idx in start..end {
+                        if has_cancel
+                            && u_idx.trailing_zeros() >= 14
+                            && (cancelled_ref.load(Ordering::Relaxed) || cancel.is_cancelled())
+                        {
+                            cancelled_ref.store(true, Ordering::Relaxed);
+                            return;
                         }
-                    } else {
-                        let adj_row = &adj[arcs.start..arcs.end];
-                        let etype_row = &etype[arcs.start..arcs.end];
-                        for idx in 0..etype_row.len() {
-                            let code = etype_row[idx];
+                        if let Some(gc) = giant
+                            && parent[u_idx].load(Ordering::Relaxed) == gc
+                        {
+                            continue;
+                        }
+                        let u = u_idx as NodeId;
+                        if has_extra_filter && !gv_ref.component_node_allowed(u) {
+                            continue;
+                        }
+                        let row_bytes = &data[byte_off.arcs(u)];
+                        let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u_idx) as usize);
+                        for run in RowRuns::new(row_bytes) {
+                            let code = run.code;
                             let et = code & TYPE_MASK;
                             if !all_allowed && (allowed_mask & (1u64 << et)) == 0 {
                                 continue;
                             }
-                            let v = adj_row[idx];
-                            if v == u {
-                                continue;
-                            }
-                            if let Some(d) = delta
-                                && d.is_base_arc_deleted(u, v, et, (code & FORWARD) != 0)
-                            {
-                                continue;
-                            }
-                            link_atomic(parent, u, v);
+                            let is_fwd = (code & FORWARD) != 0;
+                            let run_arc_base = arc_base + run.arc_offset;
+                            csr_codec::decode_run_batches(run.delta_payload, run.run_len, |batch, rel_start| {
+                                if has_extra_filter {
+                                    for (k, &v) in batch.iter().enumerate() {
+                                        if v != u
+                                            && gv_ref.component_arc_allowed_decoded(
+                                                u,
+                                                v,
+                                                code,
+                                                run_arc_base + rel_start + k,
+                                            )
+                                        {
+                                            link_atomic(parent, u, v);
+                                        }
+                                    }
+                                } else if !has_tombstones {
+                                    for &v in batch {
+                                        if v != u {
+                                            link_atomic(parent, u, v);
+                                        }
+                                    }
+                                } else {
+                                    for &v in batch {
+                                        if v != u && !delta.is_some_and(|d| d.is_base_arc_deleted(u, v, et, is_fwd)) {
+                                            link_atomic(parent, u, v);
+                                        }
+                                    }
+                                }
+                                true
+                            });
                         }
                     }
                 }
@@ -350,6 +599,20 @@ fn compute_parallel<F: HopFilter>(
 
     // Final full parallel path compression.
     compress_parallel(parent, n, threads, chunk);
+    Some((parent_vec, giant, threads, chunk))
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[allow(clippy::too_many_lines)]
+fn compute_parallel<F: HopFilter>(
+    gv: View<'_, F>,
+    allowed_mask: u64,
+    all_allowed: bool,
+    cancel: CancelToken<'_>,
+) -> Option<Components> {
+    let n = gv.node_count();
+    let (parent_vec, giant, threads, chunk) = compute_parent_parallel(gv, allowed_mask, all_allowed, cancel)?;
+    let parent: &[AtomicU32] = &parent_vec;
 
     // Parallel component size counting (with thread-local accumulator for the giant root
     // to avoid atomic cache-line contention on 80%+ of nodes).
@@ -455,15 +718,15 @@ fn sample_frequent_component(parent: &[AtomicU32], n: usize) -> Option<NodeId> {
     if best_cnt * 10 >= total { Some(best_root) } else { None }
 }
 
-fn compute_serial<F: HopFilter>(
+#[allow(clippy::too_many_lines)]
+fn compute_parent_serial<F: HopFilter>(
     gv: View<'_, F>,
-    adj: &[NodeId],
-    etype: &[u8],
     allowed_mask: u64,
     all_allowed: bool,
     cancel: CancelToken<'_>,
-) -> Option<Components> {
+) -> Option<Vec<NodeId>> {
     let n = gv.node_count();
+    let g = gv.graph();
     let mut parent: Vec<NodeId> = (0..n as NodeId).collect();
     let has_cancel = cancel.is_enabled();
     let delta = gv.delta();
@@ -471,46 +734,94 @@ fn compute_serial<F: HopFilter>(
     let has_label_filter = gv.has_label_filter();
     let has_extra_filter = has_label_filter || !F::IS_NOOP;
 
-    for u in 0..n as NodeId {
-        if has_cancel && u.trailing_zeros() >= 12 && cancel.is_cancelled() {
-            return None;
-        }
-        if has_extra_filter && !gv.component_node_allowed(u) {
-            continue;
-        }
-        let arcs = gv.arcs(u);
-        if has_extra_filter {
-            for a in arcs {
-                let v = adj[a];
-                if v != u && gv.component_arc_allowed(u, v, a) {
-                    union_min(&mut parent, u, v);
+    match g.csr_storage() {
+        CsrStorage::Flat { off, adj, etype } => {
+            for u in 0..n as NodeId {
+                if has_cancel && u.trailing_zeros() >= 12 && cancel.is_cancelled() {
+                    return None;
+                }
+                if has_extra_filter && !gv.component_node_allowed(u) {
+                    continue;
+                }
+                let arcs = off.arcs(u);
+                if has_extra_filter {
+                    for a in arcs {
+                        let v = adj[a];
+                        if v != u && gv.component_arc_allowed_decoded(u, v, etype[a], a) {
+                            union_min(&mut parent, u, v);
+                        }
+                    }
+                } else if all_allowed && !has_tombstones {
+                    for &v in &adj[arcs.start..arcs.end] {
+                        if v > u {
+                            union_min(&mut parent, u, v);
+                        }
+                    }
+                } else {
+                    let adj_row = &adj[arcs.start..arcs.end];
+                    let etype_row = &etype[arcs.start..arcs.end];
+                    for idx in 0..etype_row.len() {
+                        let code = etype_row[idx];
+                        let et = code & TYPE_MASK;
+                        if !all_allowed && (allowed_mask & (1u64 << et)) == 0 {
+                            continue;
+                        }
+                        let v = adj_row[idx];
+                        if v <= u {
+                            continue;
+                        }
+                        if let Some(d) = delta
+                            && d.is_base_arc_deleted(u, v, et, (code & FORWARD) != 0)
+                        {
+                            continue;
+                        }
+                        union_min(&mut parent, u, v);
+                    }
                 }
             }
-        } else if all_allowed && !has_tombstones {
-            for &v in &adj[arcs.start..arcs.end] {
-                if v > u {
-                    union_min(&mut parent, u, v);
+        }
+        CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
+            for u in 0..n as NodeId {
+                if has_cancel && u.trailing_zeros() >= 12 && cancel.is_cancelled() {
+                    return None;
                 }
-            }
-        } else {
-            let adj_row = &adj[arcs.start..arcs.end];
-            let etype_row = &etype[arcs.start..arcs.end];
-            for idx in 0..etype_row.len() {
-                let code = etype_row[idx];
-                let et = code & TYPE_MASK;
-                if !all_allowed && (allowed_mask & (1u64 << et)) == 0 {
+                if has_extra_filter && !gv.component_node_allowed(u) {
                     continue;
                 }
-                let v = adj_row[idx];
-                if v <= u {
-                    continue;
+                let row_bytes = &data[byte_off.arcs(u)];
+                let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
+                for run in RowRuns::new(row_bytes) {
+                    let code = run.code;
+                    let et = code & TYPE_MASK;
+                    if !all_allowed && (allowed_mask & (1u64 << et)) == 0 {
+                        continue;
+                    }
+                    let is_fwd = (code & FORWARD) != 0;
+                    let run_arc_base = arc_base + run.arc_offset;
+                    csr_codec::decode_run_batches(run.delta_payload, run.run_len, |batch, rel_start| {
+                        if has_extra_filter {
+                            for (k, &v) in batch.iter().enumerate() {
+                                if v != u && gv.component_arc_allowed_decoded(u, v, code, run_arc_base + rel_start + k)
+                                {
+                                    union_min(&mut parent, u, v);
+                                }
+                            }
+                        } else if !has_tombstones {
+                            for &v in batch {
+                                if v > u {
+                                    union_min(&mut parent, u, v);
+                                }
+                            }
+                        } else {
+                            for &v in batch {
+                                if v > u && !delta.is_some_and(|d| d.is_base_arc_deleted(u, v, et, is_fwd)) {
+                                    union_min(&mut parent, u, v);
+                                }
+                            }
+                        }
+                        true
+                    });
                 }
-                if let Some(d) = delta
-                    && d.is_base_arc_deleted(u, v, et, (code & FORWARD) != 0)
-                {
-                    continue;
-                }
-                union_min(&mut parent, u, v);
             }
         }
     }
@@ -542,10 +853,22 @@ fn compute_serial<F: HopFilter>(
         }
     }
 
-    let mut size: Vec<u32> = vec![0; n];
     for u in 0..n as NodeId {
         let r = find(&mut parent, u);
         parent[u as usize] = r;
+    }
+    Some(parent)
+}
+
+fn compute_serial<F: HopFilter>(
+    gv: View<'_, F>,
+    allowed_mask: u64,
+    all_allowed: bool,
+    cancel: CancelToken<'_>,
+) -> Option<Components> {
+    let parent = compute_parent_serial(gv, allowed_mask, all_allowed, cancel)?;
+    let mut size: Vec<u32> = vec![0; parent.len()];
+    for &r in &parent {
         size[r as usize] += 1;
     }
     Some(Components { root: parent, size })
@@ -658,8 +981,7 @@ mod tests {
 
         let view = g.view(1u64 << e, u32::MAX, Direction::Undirected).with_delta(&delta);
         let cc_par = compute(view);
-        let cc_ser = compute_serial(view, g.raw_adj(), g.raw_etype(), 1u64 << e, true, CancelToken::none())
-            .expect("serial components");
+        let cc_ser = compute_serial(view, 1u64 << e, true, CancelToken::none()).expect("serial components");
 
         assert_eq!(cc_par.count(), 5_001);
         assert_eq!(cc_par.isolated(), 4_999);
@@ -735,5 +1057,71 @@ mod tests {
         assert!(!cc_par.connected(30_000, 30_001));
         assert!(cc_par.connected(30_001, 65_999));
         assert_eq!(cc_par.count(), 2);
+    }
+
+    #[test]
+    fn compute_summary_matches_compute_bit_for_bit_on_random_disconnected_and_large_graphs() {
+        let mut s = Schema::new(0.0);
+        let l = s.add_label("N", false).unwrap();
+        let e0 = s.add_edge_type("E0", 1.0, false).unwrap();
+        let e1 = s.add_edge_type("E1", 1.0, false).unwrap();
+
+        // 1. Empty graph.
+        let g0 = build_csr(&s, 0, Vec::new(), &[], None);
+        assert_eq!(compute_summary(&g0, None, 10), ComponentSummary::default());
+
+        // 2. All-isolated graph (tests size==1 tie-breaking by ascending NodeId).
+        let g_iso = build_csr(&s, 20, vec![l; 20], &[], None);
+        let full_iso = compute(g_iso.view(s.all_edge_types_mask(), u32::MAX, Direction::Undirected));
+        let sum_iso = compute_summary(&g_iso, None, 5);
+        assert_eq!(sum_iso.count, full_iso.count());
+        assert_eq!(sum_iso.isolated, full_iso.isolated());
+        assert_eq!(sum_iso.largest, full_iso.largest(5));
+        assert_eq!(sum_iso.largest, vec![(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]);
+
+        // 3. Deterministic pseudo-random multi-type graph with ties and disconnected clusters.
+        let n = 5_000usize;
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_u32 = || -> u32 {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 32) as u32
+        };
+        let mut edges = Vec::new();
+        for _ in 0..4_000 {
+            let u = next_u32() % (n as u32);
+            let v = next_u32() % (n as u32);
+            let et = if (next_u32() & 1) == 0 { e0 } else { e1 };
+            edges.push((u, v, et, None));
+        }
+        let g_rand = build_csr(&s, n, vec![l; n], &edges, None);
+        for mask in [None, Some(1u64 << e0), Some(1u64 << e1)] {
+            let m = mask.unwrap_or_else(|| s.all_edge_types_mask());
+            let full = compute(g_rand.view(m, u32::MAX, Direction::Undirected));
+            for top_k in [0, 1, 5, 25] {
+                let sum = compute_summary(&g_rand, mask, top_k);
+                assert_eq!(sum.count, full.count(), "count mismatch mask={mask:?} top_k={top_k}");
+                assert_eq!(sum.isolated, full.isolated(), "isolated mismatch mask={mask:?} top_k={top_k}");
+                assert_eq!(sum.largest, full.largest(top_k), "largest mismatch mask={mask:?} top_k={top_k}");
+            }
+        }
+
+        // 4. Large parallel Afforest graph (n >= 65_536) with giant + medium + equal-size + isolated.
+        let big_n = 70_000usize;
+        let mut big_edges = Vec::with_capacity(big_n);
+        for i in 0..50_000u32 {
+            big_edges.push((i, i + 1, e0, None));
+        }
+        for i in 55_000..57_000u32 {
+            big_edges.push((i, i + 1, e0, None));
+        }
+        for i in 60_000..62_000u32 {
+            big_edges.push((i, i + 1, e0, None));
+        }
+        let g_big = build_csr(&s, big_n, vec![l; big_n], &big_edges, None);
+        let full_big = compute(g_big.view(1u64 << e0, u32::MAX, Direction::Undirected));
+        let sum_big = compute_summary(&g_big, Some(1u64 << e0), 10);
+        assert_eq!(sum_big.count, full_big.count());
+        assert_eq!(sum_big.isolated, full_big.isolated());
+        assert_eq!(sum_big.largest, full_big.largest(10));
     }
 }

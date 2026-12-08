@@ -32,6 +32,7 @@ pub mod accel;
 pub mod analytics;
 pub mod attrs;
 pub mod components;
+pub(crate) mod csr_codec;
 pub mod delta;
 pub mod engine;
 pub mod enumerate;
@@ -54,7 +55,7 @@ pub mod yen;
 
 pub use accel::{AccelScratch, ProfileAccelerator};
 pub use attrs::AttrValue;
-pub use components::Components;
+pub use components::{ComponentSummary, Components};
 pub use delta::{DeltaArc, DeltaEdge, DeltaError, DeltaLimits, DeltaOverlay, DeltaStats};
 pub use engine::{
     DeltaAddEdgeSpec, DeltaDeleteEdgeSpec, DeltaMutation, DeltaPatchNodeSpec, EngineError, HopStageSpec,
@@ -65,8 +66,10 @@ pub use enumerate::Enumerated;
 pub use expand::Neighbourhood;
 pub use external_build::{
     ChunkedStrRef, ChunkedStringDictBuilder, ExternalBuildConfig, ExternalBuildStats, ExternalCsrBuilder,
-    FinishedStringDict, StagedNodeAttrs, external_import_csv, external_import_csv_with_edges_reader,
-    external_import_jsonl, external_import_jsonl_with_edges_reader,
+    ExternalNodeBuilder, FinalizedExternalNodes, FinishedStringDict, StagedNodeAttrs, external_import_csv,
+    external_import_csv_with_edges_reader, external_import_csv_with_readers, external_import_edges_only_csv,
+    external_import_edges_only_csv_reader, external_import_edges_only_jsonl, external_import_edges_only_jsonl_reader,
+    external_import_jsonl, external_import_jsonl_with_edges_reader, external_import_jsonl_with_readers,
 };
 pub use graph::{
     ALL_LABELS, ArcId, CancelToken, Graph, HopFilter, HopRules, NodeId, NoopHopFilter, NoopPathFilter, PathFilter, View,
@@ -75,12 +78,16 @@ pub use hot_cols::{
     EdgePredicate, HotColBound, HotColData, HotColMeta, HotColScope, HotColType, NamedEdgeHotInput, NamedHotCol,
     NamedHotPredicate, PredicateFilter,
 };
-pub use label_index::{LabelIndex, LabelNodesIter};
+pub use ingest::IdMode;
+pub use label_index::{LabelIndex, LabelNodesIter, StreamingLabelIndexBuilder};
 pub use pack::{
-    ChecksumAlgo, PackOptions, inspect_snapshot, open_snapshot, open_snapshot_from_bytes, open_snapshot_from_vec,
-    open_snapshot_verified, write_snapshot,
+    ChecksumAlgo, OpenOptions, PackOptions, VerifyMode, compress_snapshot_file, decompress_snapshot_file,
+    inspect_snapshot, open_snapshot, open_snapshot_from_bytes, open_snapshot_from_bytes_with_options,
+    open_snapshot_from_vec, open_snapshot_from_vec_with_options, open_snapshot_verified, open_snapshot_with_options,
+    write_snapshot,
 };
 pub use query::{CyclesQuery, EnumerateQuery, ExpandQuery, MeetQuery, PairQuery, PprQuery, ReachQuery, YenQuery};
+pub use region::evict_file_cache;
 pub use schema::{Direction, EdgeTypeId, EndpointPenalty, LabelId, Profile, Schema};
 pub use search::{Hop, Mask, Path, Potential, SearchStats, Searcher, Terminals};
 pub use snapshot::{Provenance, Snapshot};

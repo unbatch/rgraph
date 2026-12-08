@@ -24,7 +24,9 @@ use std::time::Instant;
 use rgraph_core::delta::DeltaOverlay;
 use rgraph_core::engine::{DeltaMutation, QueryEngine, QuerySpec, delta_stats_to_json};
 use rgraph_core::graph::{CancelToken, NodeId};
-use rgraph_core::pack::{open_snapshot_from_bytes, open_snapshot_verified};
+use rgraph_core::pack::{
+    OpenOptions, VerifyMode, open_snapshot_from_bytes, open_snapshot_verified, open_snapshot_with_options,
+};
 use rgraph_core::report;
 use rgraph_core::search::Searcher;
 use rgraph_core::snapshot::Snapshot;
@@ -233,11 +235,51 @@ pub unsafe extern "C" fn rgraph_snapshot_open_bytes(data: *const u8, len: usize,
     }
 }
 
+/// Open an `RGRAPH01` snapshot file zero-copy from disk with an explicit verification mode:
+/// `0 = Structural`, `1 = Full`, `2 = HeaderOnly`. Returns `NULL` on error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgraph_snapshot_open_with_mode(path: *const c_char, verify_mode: u8) -> *mut RgraphSnapshot {
+    clear_error();
+    match catch_unwind(AssertUnwindSafe(|| -> Result<Snapshot, String> {
+        let p = unsafe { cstr_to_str(path, "path") }?;
+        let verify = match verify_mode {
+            0 => VerifyMode::Structural,
+            1 => VerifyMode::Full,
+            2 => VerifyMode::HeaderOnly,
+            other => {
+                return Err(format!(
+                    "invalid verify_mode {other}: expected 0 (Structural), 1 (Full), or 2 (HeaderOnly)"
+                ));
+            }
+        };
+        open_snapshot_with_options(Path::new(p), OpenOptions { verify }).map_err(|e| e.to_string())
+    })) {
+        Ok(Ok(snap)) => Box::into_raw(Box::new(RgraphSnapshot::new(snap))),
+        Ok(Err(err)) => {
+            set_error(err);
+            ptr::null_mut()
+        }
+        Err(_) => {
+            set_error("panic in rgraph_snapshot_open_with_mode");
+            ptr::null_mut()
+        }
+    }
+}
+
 /// Prefault hot CSR arrays into page cache and advise random access on cold sections.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgraph_snapshot_warm(snap: *const RgraphSnapshot) {
     if let Some(s) = unsafe { snap.as_ref() } {
         let _ = catch_unwind(AssertUnwindSafe(|| s.inner.warm()));
+    }
+}
+
+/// Hybrid `NVMe`/RAM warmup: advise `MADV_RANDOM` on large CSR payloads and prefault only tiny
+/// index metadata (`KeyRadixIndex` and `LabelIndex` headers).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgraph_snapshot_warm_hybrid(snap: *const RgraphSnapshot) {
+    if let Some(s) = unsafe { snap.as_ref() } {
+        let _ = catch_unwind(AssertUnwindSafe(|| s.inner.warm_hybrid()));
     }
 }
 
@@ -417,6 +459,51 @@ pub unsafe extern "C" fn rgraph_searcher_free(searcher: *mut RgraphSearcher) {
         let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             drop(Box::from_raw(searcher));
         }));
+    }
+}
+
+/// Control whether `sc` may spill from its sparse table into paged dense storage (`allow != 0`).
+/// No-op on `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgraph_searcher_set_allow_dense_spill(sc: *mut RgraphSearcher, allow: u8) {
+    if let Some(s) = unsafe { sc.as_mut() } {
+        let _ = catch_unwind(AssertUnwindSafe(|| s.inner.set_allow_dense_spill(allow != 0)));
+    }
+}
+
+/// Override the sparse table slot ceiling on `sc` (values `< 16` disable sparse mode; `>= 16`
+/// rounded down to a power of two). No-op on `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgraph_searcher_set_sparse_max_cap(sc: *mut RgraphSearcher, cap: usize) {
+    if let Some(s) = unsafe { sc.as_mut() } {
+        let _ = catch_unwind(AssertUnwindSafe(|| s.inner.set_sparse_max_cap(cap)));
+    }
+}
+
+/// Bound total paged dense arena memory (`page_dir + page_pool`) on `sc` in bytes.
+/// No-op on `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgraph_searcher_set_max_dense_bytes(sc: *mut RgraphSearcher, max_bytes: usize) {
+    if let Some(s) = unsafe { sc.as_mut() } {
+        let _ = catch_unwind(AssertUnwindSafe(|| s.inner.set_max_dense_bytes(max_bytes)));
+    }
+}
+
+/// Reset transient state, free paged dense allocations, and trim scratch buffers on `sc`.
+/// No-op on `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgraph_searcher_release(sc: *mut RgraphSearcher) {
+    if let Some(s) = unsafe { sc.as_mut() } {
+        let _ = catch_unwind(AssertUnwindSafe(|| s.inner.release()));
+    }
+}
+
+/// Return current resident heap bytes held by `sc` (`0` if `sc` is `NULL`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgraph_searcher_resident_bytes(sc: *const RgraphSearcher) -> usize {
+    match unsafe { sc.as_ref() } {
+        Some(s) => catch_unwind(AssertUnwindSafe(|| s.inner.resident_bytes())).unwrap_or(0),
+        None => 0,
     }
 }
 
@@ -912,5 +999,69 @@ mod tests {
             rgraph_searcher_free(sc);
             rgraph_snapshot_close(snap);
         }
+    }
+
+    #[test]
+    fn ffi_milestone_1c_open_with_mode_warm_hybrid_and_searcher_controls() {
+        let snap_obj = sample_snapshot();
+        let path = std::env::temp_dir().join(format!("rgraph_ffi_m1c_{}.rgraph", std::process::id()));
+        write_snapshot(&snap_obj, &path).expect("write file");
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+
+        unsafe {
+            // 1. All 3 valid verify modes (0=Structural, 1=Full, 2=HeaderOnly) succeed.
+            for mode in [0u8, 1u8, 2u8] {
+                let s = rgraph_snapshot_open_with_mode(c_path.as_ptr(), mode);
+                assert!(!s.is_null(), "mode={mode} failed");
+                rgraph_snapshot_warm_hybrid(s);
+                assert_eq!(rgraph_snapshot_node_count(s), 5);
+                assert_eq!(rgraph_snapshot_edge_count(s), 5);
+                rgraph_snapshot_close(s);
+            }
+
+            // 2. Invalid verify mode returns NULL and records thread-local error.
+            let bad = rgraph_snapshot_open_with_mode(c_path.as_ptr(), 9);
+            assert!(bad.is_null());
+            let err_ptr = rgraph_last_error();
+            assert!(!err_ptr.is_null());
+            let err_msg = CStr::from_ptr(err_ptr).to_string_lossy();
+            assert!(err_msg.contains("invalid verify_mode"), "{err_msg}");
+
+            // 3. Searcher tuning, resident_bytes, and release() free dense allocations.
+            let snap = rgraph_snapshot_open_with_mode(c_path.as_ptr(), 2);
+            assert!(!snap.is_null());
+            let sc = rgraph_searcher_new(5);
+            assert!(!sc.is_null());
+            assert_eq!(rgraph_searcher_resident_bytes(ptr::null()), 0);
+            assert_eq!(rgraph_searcher_resident_bytes(sc), 0);
+
+            // Force dense mode (sparse_max_cap = 0), run query, observe resident_bytes > 0, then release().
+            rgraph_searcher_set_sparse_max_cap(sc, 0);
+            rgraph_searcher_set_allow_dense_spill(sc, 1);
+            rgraph_searcher_set_max_dense_bytes(sc, 1 << 20);
+            let opts = CString::new(r#"{"maxHops":4,"costCap":10.0}"#).unwrap();
+            let pair = take_json(rgraph_pair_json(snap, sc, 0, 3, opts.as_ptr(), ptr::null()));
+            assert!(pair.contains("\"found\":true"), "{pair}");
+            let before_release = rgraph_searcher_resident_bytes(sc);
+            assert!(before_release > 0, "expected resident bytes after dense search");
+
+            rgraph_searcher_release(sc);
+            let after_release = rgraph_searcher_resident_bytes(sc);
+            assert!(
+                after_release < before_release,
+                "release() should free dense pages: before={before_release} after={after_release}"
+            );
+
+            // Null safety on all new void functions.
+            rgraph_snapshot_warm_hybrid(ptr::null());
+            rgraph_searcher_set_allow_dense_spill(ptr::null_mut(), 0);
+            rgraph_searcher_set_sparse_max_cap(ptr::null_mut(), 64);
+            rgraph_searcher_set_max_dense_bytes(ptr::null_mut(), 1024);
+            rgraph_searcher_release(ptr::null_mut());
+
+            rgraph_searcher_free(sc);
+            rgraph_snapshot_close(snap);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
