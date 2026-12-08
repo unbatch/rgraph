@@ -3,6 +3,20 @@
 All notable changes to `rgraph` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-08
+
+### Added
+- **Zero-copy external CSR construction (`rgraph_core::Graph::from_u32_regions`)**: Validated public constructor allowing embedders to mount externally memory-mapped `u32`-offset CSR `Region`s directly into `rgraph-core` without copying.
+- **Symmetric `HopFilter` fast path (`HopFilter::is_symmetric`)**: Custom symmetric hop filters now preserve degree-based source/target flipping in bidirectional/Yen queries and evaluate `View::hop_allowed_reverse` in `O(1)` without searching `u`'s CSR row.
+- **Filter-aware & budget-bounded optional `ProfileAccelerator` (`rgraph_core::accel`, `rgraph-service`)**:
+  - `ProfileAccelerator::estimate_bytes` and `estimate_bytes_with_filter` perform a zero-allocation parallel counting pass to predict exact resident RAM footprint before allocating CSR arrays.
+  - `ProfileAccelerator::build_with_filter`, `try_build_with_budget`, `pair_with_filter_and_cancel`, and `cross_with_filter_and_cancel` embed static `HopFilter` predicates directly into Tier 2 projections and path reconstruction, aborting cleanly before CSR allocation when projected memory exceeds a caller's budget.
+  - Automatic `left`/`right` side-flipping in `ProfileAccelerator::cross_with_filter_and_cancel` when `|right| < |left|` on bidirectional-eligible profiles.
+  - Optional `accelerate_max_mb` (`--accelerate-max-mb` / `RGRAPHD_ACCELERATE_MAX_MB`) in `rgraphd` and `rgraph-mcp`: defaults to `0` extra RAM when `accelerate_profiles` is unset, or caps total Tier 2 RAM with graceful Tier 0/1 fallback (setting `0` disables accelerators completely).
+
+### Changed
+- **Faster `[min_hops..=max_hops]` pattern enumeration (`rgraph_core::enumerate`)**: Pre-indexes incoming target arcs (`target_adj`) for `O(1)` final-hop lookup and swaps mega-hub sources with smaller targets on symmetric queries.
+
 ## [0.1.0] - 2026-12-08
 
 ### Added

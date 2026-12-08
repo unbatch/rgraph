@@ -44,7 +44,7 @@ pub mod ingest;
 pub mod label_index;
 pub mod pack;
 pub mod query;
-pub(crate) mod region;
+pub mod region;
 pub mod report;
 pub mod schema;
 pub mod search;

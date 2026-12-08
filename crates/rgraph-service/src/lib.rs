@@ -182,6 +182,9 @@ pub struct Config {
     pub default_profile: String,
     /// Profile names to pre-materialize into RAM-boosted [`ProfileAccelerator`] CSRs for the default dataset.
     pub accelerate_profiles: Vec<String>,
+    /// Optional total RAM budget (bytes) for pre-materialized [`ProfileAccelerator`]s across all
+    /// datasets. Profiles exceeding the remaining budget are skipped cleanly and served via Tier 0/1.
+    pub accelerate_max_bytes: Option<u64>,
     pub snapshot_dir: PathBuf,
     /// Optional hot CSR memory quota for the default single-snapshot dataset.
     pub max_hot_bytes: Option<u64>,
@@ -243,6 +246,7 @@ impl Config {
             request_timeout: Duration::from_secs(30),
             default_profile: "default".to_string(),
             accelerate_profiles: Vec::new(),
+            accelerate_max_bytes: None,
             snapshot_dir,
             max_hot_bytes: None,
             manifest_url: None,
@@ -437,26 +441,53 @@ pub(crate) fn validate_accelerate_profiles(dataset: &str, snap: &Snapshot, profi
     Ok(())
 }
 
-/// Build all configured [`ProfileAccelerator`]s for `snap` after validating profile names.
+/// Build configured [`ProfileAccelerator`]s for `snap` after validating profile names.
+///
+/// When `max_bytes` is `Some(budget)`, each profile is built only if its projected RAM footprint
+/// fits inside the remaining budget; profiles that would exceed the budget are skipped cleanly
+/// (transparent fallback to Tier 0/1 with zero extra RAM allocated for their CSR arrays).
 pub(crate) fn build_accelerators(
     dataset: &str,
     snap: &Snapshot,
     profile_names: &[String],
+    max_bytes: Option<u64>,
 ) -> io::Result<(BTreeMap<String, Arc<ProfileAccelerator>>, usize)> {
     validate_accelerate_profiles(dataset, snap, profile_names)?;
     let mut accelerators = BTreeMap::new();
     let mut accelerator_bytes = 0usize;
+    let mut remaining = max_bytes.map(|b| usize::try_from(b).unwrap_or(usize::MAX));
     for name in profile_names {
         if accelerators.contains_key(name) {
             continue;
         }
-        let accel = snap.build_profile_accelerator(name).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("dataset '{dataset}': unknown profile '{name}' in accelerate_profiles"),
-            )
-        })?;
-        accelerator_bytes = accelerator_bytes.saturating_add(accel.resident_bytes());
+        let accel = if let Some(rem) = remaining {
+            if rem == 0 {
+                eprintln!(
+                    "rgraphd: skipping profile accelerator '{dataset}/{name}' (accelerate_max_mb budget exhausted)"
+                );
+                continue;
+            }
+            let Some(a) = snap.try_build_profile_accelerator_with_budget(name, rem) else {
+                eprintln!(
+                    "rgraphd: skipping profile accelerator '{dataset}/{name}' (projected RAM exceeds remaining budget of {} MiB)",
+                    rem >> 20
+                );
+                continue;
+            };
+            a
+        } else {
+            snap.build_profile_accelerator(name).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("dataset '{dataset}': unknown profile '{name}' in accelerate_profiles"),
+                )
+            })?
+        };
+        let used = accel.resident_bytes();
+        if let Some(ref mut rem) = remaining {
+            *rem = rem.saturating_sub(used);
+        }
+        accelerator_bytes = accelerator_bytes.saturating_add(used);
         accelerators.insert(name.clone(), Arc::new(accel));
     }
     Ok((accelerators, accelerator_bytes))
@@ -956,10 +987,15 @@ impl State {
         let mut max_nodes = 0usize;
         let mut total_hot_snap_bytes = 0u64;
         let mut total_accel_bytes = 0u64;
+        let mut remaining_accel_budget = config.accelerate_max_bytes;
         let mut prepared: Vec<(GraphConfig, Loaded)> = Vec::with_capacity(snapshots.len());
         for (gc, snap) in snapshots {
             check_dataset_hot_quota(&gc.name, gc.max_hot_bytes, &snap)?;
-            let (accelerators, accelerator_bytes) = build_accelerators(&gc.name, &snap, &gc.accelerate_profiles)?;
+            let (accelerators, accelerator_bytes) =
+                build_accelerators(&gc.name, &snap, &gc.accelerate_profiles, remaining_accel_budget)?;
+            if let Some(ref mut rem) = remaining_accel_budget {
+                *rem = rem.saturating_sub(accelerator_bytes as u64);
+            }
             max_nodes = max_nodes.max(snap.graph.node_count());
             total_hot_snap_bytes = total_hot_snap_bytes.saturating_add(snap.hot_bytes() as u64);
             total_accel_bytes = total_accel_bytes.saturating_add(accelerator_bytes as u64);
@@ -1049,6 +1085,18 @@ impl State {
     #[must_use]
     pub fn graph(&self, name: &str) -> Option<&Arc<GraphSlot>> {
         self.graphs.get(name)
+    }
+
+    /// Remaining accelerator RAM budget (in bytes) available when replacing `dataset`.
+    #[must_use]
+    pub(crate) fn remaining_accel_budget_excluding(&self, dataset: &str) -> Option<u64> {
+        let cap = self.config.accelerate_max_bytes?;
+        let other_accel: u64 = self
+            .graphs
+            .iter()
+            .filter(|(k, _)| k.as_str() != dataset)
+            .fold(0u64, |acc, (_, s)| acc.saturating_add(s.loaded().accelerator_bytes as u64));
+        Some(cap.saturating_sub(other_accel))
     }
 
     /// Iterate over all configured dataset slots ordered by dataset name.

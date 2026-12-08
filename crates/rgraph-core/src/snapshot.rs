@@ -657,6 +657,39 @@ impl Snapshot {
         Some(ProfileAccelerator::build_parallel(&self.graph, profile))
     }
 
+    /// Estimate the resident RAM footprint (in bytes) of a [`ProfileAccelerator`] for
+    /// `profile_name` without allocating CSR arrays.
+    ///
+    /// Returns `None` if no profile with `profile_name` exists in [`Self::schema`].
+    #[must_use]
+    pub fn estimate_profile_accelerator_bytes(&self, profile_name: &str) -> Option<usize> {
+        let profile = self.schema.profile_by_name(profile_name)?;
+        Some(ProfileAccelerator::estimate_bytes(&self.graph, profile))
+    }
+
+    /// Attempt to build a [`ProfileAccelerator`] for `profile_name` only if its projected RAM
+    /// footprint fits within `max_bytes`.
+    ///
+    /// Returns `None` if `profile_name` is unknown OR if its projected footprint exceeds
+    /// `max_bytes` (checked before allocating the CSR arc arrays).
+    #[must_use]
+    pub fn try_build_profile_accelerator_with_budget(
+        &self,
+        profile_name: &str,
+        max_bytes: usize,
+    ) -> Option<ProfileAccelerator> {
+        let profile = self.schema.profile_by_name(profile_name)?;
+        #[cfg(not(target_family = "wasm"))]
+        let threads = if self.graph.node_count() >= 100_000 {
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(16)
+        } else {
+            1
+        };
+        #[cfg(target_family = "wasm")]
+        let threads = 1;
+        ProfileAccelerator::try_build_with_budget(&self.graph, profile, NoopHopFilter, max_bytes, threads)
+    }
+
     #[must_use]
     pub fn mapped_bytes(&self) -> usize {
         self.mapped_bytes

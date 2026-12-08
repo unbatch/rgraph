@@ -17,7 +17,9 @@
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::graph::{CancelToken, CsrOff, FORWARD, Graph, HopRules, NodeId, TYPE_MASK, arc_code};
+use crate::graph::{
+    CancelToken, CsrOff, FORWARD, Graph, HopFilter, HopRules, NodeId, NoopHopFilter, TYPE_MASK, arc_code,
+};
 use crate::hash::{FastMap, FastSet};
 use crate::schema::{Direction, EdgeTypeId, Profile};
 use crate::search::{Hop, Path, SearchStats};
@@ -700,10 +702,203 @@ impl ProfileAccelerator {
         Self::build_with_threads(g, profile, threads)
     }
 
-    /// Build a profile accelerator using up to `threads` worker threads.
+    /// Estimate the resident RAM footprint (in bytes) of a [`ProfileAccelerator`] for `profile`
+    /// without allocating CSR buffers.
+    #[must_use]
+    pub fn estimate_bytes(g: &Graph, profile: &Profile) -> usize {
+        #[cfg(not(target_family = "wasm"))]
+        let threads = if g.node_count() >= 100_000 {
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(16)
+        } else {
+            1
+        };
+        #[cfg(target_family = "wasm")]
+        let threads = 1;
+        Self::estimate_bytes_with_filter(g, profile, NoopHopFilter, threads)
+    }
+
+    /// Estimate the resident RAM footprint (in bytes) of a [`ProfileAccelerator`] built with
+    /// `filter`, using a zero-allocation counting pass over `g`.
     #[must_use]
     #[allow(clippy::too_many_lines)]
+    pub fn estimate_bytes_with_filter<F: HopFilter>(g: &Graph, profile: &Profile, filter: F, threads: usize) -> usize {
+        let n = g.node_count();
+        if n == 0 {
+            return 0;
+        }
+        let rules = HopRules::from_profile(profile);
+        let gv = g.view_for(profile).with_rules(&rules);
+        let dir_sym = match profile.direction {
+            Direction::Undirected => true,
+            Direction::Schema | Direction::SchemaReverse => (profile.allowed_types & g.directed_mask()) == 0,
+            Direction::Outgoing | Direction::Incoming => false,
+        };
+        let bidirectional_eligible = dir_sym && g.is_symmetric_weights() && filter.is_symmetric();
+        let has_exempt_rules = rules.exempt_endpoints && !rules.is_empty();
+        let need_exempt_in = has_exempt_rules && !bidirectional_eligible;
+        let limited_mask = rules.limited_mask;
+        let exempt_endpoints = rules.exempt_endpoints;
+        let etype = g.raw_etype();
+        let adj = g.raw_adj();
+
+        let count_range = |node_start: usize, node_end: usize| -> (u64, u64, u64) {
+            let mut normal = 0u64;
+            let mut exempt_out = 0u64;
+            let mut exempt_in = 0u64;
+            for u_idx in node_start..node_end {
+                let u = u_idx as NodeId;
+                let u_deg = g.degree(u);
+                for arc in g.arcs(u) {
+                    let v = adj[arc];
+                    if v == u {
+                        continue;
+                    }
+                    let code = etype[arc];
+                    if !gv.code_allowed(code) {
+                        continue;
+                    }
+                    let t = code & TYPE_MASK;
+                    let is_fwd = (code & FORWARD) != 0;
+                    if !F::IS_NOOP && !filter.allow_hop(g, u, v, arc, t, is_fwd) {
+                        continue;
+                    }
+                    if limited_mask != 0 && (limited_mask & (1u64 << t)) != 0 {
+                        let lim = rules.limit[t as usize];
+                        let obj_deg = if is_fwd { g.degree(v) } else { u_deg };
+                        if obj_deg > lim {
+                            if exempt_endpoints {
+                                if !is_fwd {
+                                    exempt_out += 1;
+                                } else if need_exempt_in {
+                                    exempt_in += 1;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    normal += 1;
+                }
+            }
+            (normal, exempt_out, exempt_in)
+        };
+
+        #[cfg(not(target_family = "wasm"))]
+        let num_words = n.div_ceil(64);
+        #[cfg(not(target_family = "wasm"))]
+        let eff_threads = threads.max(1).min(num_words.max(1));
+        #[cfg(target_family = "wasm")]
+        let eff_threads = {
+            let _ = threads;
+            1usize
+        };
+
+        let (total_arcs, total_exempt, total_exempt_in) = if eff_threads == 1 {
+            count_range(0, n)
+        } else {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let words_per_thread = num_words.div_ceil(eff_threads);
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(eff_threads);
+                    let mut node_start = 0usize;
+                    while node_start < n {
+                        let node_end = (node_start + words_per_thread * 64).min(n);
+                        let s = node_start;
+                        let e = node_end;
+                        handles.push(scope.spawn(move || count_range(s, e)));
+                        node_start = node_end;
+                    }
+                    let mut tn = 0u64;
+                    let mut te = 0u64;
+                    let mut ti = 0u64;
+                    for h in handles {
+                        let (a, b, c) = h.join().expect("ProfileAccelerator estimator thread panicked");
+                        tn += a;
+                        te += b;
+                        ti += c;
+                    }
+                    (tn, te, ti)
+                })
+            }
+            #[cfg(target_family = "wasm")]
+            unreachable!()
+        };
+
+        Self::projected_resident_bytes(n, total_arcs as usize, total_exempt as usize, total_exempt_in as usize)
+    }
+
+    #[inline]
+    fn projected_resident_bytes(
+        node_count: usize,
+        total_arcs: usize,
+        total_exempt: usize,
+        total_exempt_in: usize,
+    ) -> usize {
+        if node_count == 0 {
+            return 0;
+        }
+        let off_elem = if u32::try_from(total_arcs).is_ok() { 4 } else { 8 };
+        let off_bytes = (node_count + 1).saturating_mul(off_elem);
+        let exempt_off_bytes = if total_exempt > 0 {
+            let e_elem = if u32::try_from(total_exempt).is_ok() { 4 } else { 8 };
+            (node_count + 1).saturating_mul(e_elem)
+        } else {
+            0
+        };
+        let hub_bytes = node_count.div_ceil(64).saturating_mul(std::mem::size_of::<u64>());
+        let arcs_bytes = total_arcs.saturating_mul(std::mem::size_of::<ProjArc>());
+        let exempt_arcs_bytes = total_exempt.saturating_mul(std::mem::size_of::<ProjArc>());
+        let exempt_in_bytes = total_exempt_in.saturating_mul(std::mem::size_of::<ProjArc>());
+        off_bytes
+            .saturating_add(exempt_off_bytes)
+            .saturating_add(hub_bytes)
+            .saturating_add(arcs_bytes)
+            .saturating_add(exempt_arcs_bytes)
+            .saturating_add(exempt_in_bytes)
+    }
+
+    /// Build a profile accelerator using up to `threads` worker threads.
+    #[must_use]
     pub fn build_with_threads(g: &Graph, profile: &Profile, threads: usize) -> Self {
+        Self::build_with_filter(g, profile, NoopHopFilter, threads)
+    }
+
+    /// Build a profile accelerator pre-filtered by a static [`HopFilter`], using up to `threads`
+    /// worker threads.
+    ///
+    /// Pass the same `filter` to [`Self::pair_with_filter_and_cancel`] and
+    /// [`Self::cross_with_filter_and_cancel`] so exact path reconstruction enforces the identical
+    /// arc predicate.
+    #[must_use]
+    pub fn build_with_filter<F: HopFilter>(g: &Graph, profile: &Profile, filter: F, threads: usize) -> Self {
+        Self::build_internal(g, profile, filter, None, threads)
+            .expect("unbounded ProfileAccelerator build cannot exceed budget")
+    }
+
+    /// Attempt to build a profile accelerator only if its projected resident RAM footprint fits
+    /// within `max_bytes`.
+    ///
+    /// Returns `None` immediately after the counting pass — **before** allocating the CSR arc
+    /// arrays — if the projected memory exceeds `max_bytes`.
+    #[must_use]
+    pub fn try_build_with_budget<F: HopFilter>(
+        g: &Graph,
+        profile: &Profile,
+        filter: F,
+        max_bytes: usize,
+        threads: usize,
+    ) -> Option<Self> {
+        Self::build_internal(g, profile, filter, Some(max_bytes), threads)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_internal<F: HopFilter>(
+        g: &Graph,
+        profile: &Profile,
+        filter: F,
+        max_bytes: Option<usize>,
+        threads: usize,
+    ) -> Option<Self> {
         let n = g.node_count();
         let rules = HopRules::from_profile(profile);
         let gv = g.view_for(profile).with_rules(&rules);
@@ -712,12 +907,12 @@ impl ProfileAccelerator {
             Direction::Schema | Direction::SchemaReverse => (profile.allowed_types & g.directed_mask()) == 0,
             Direction::Outgoing | Direction::Incoming => false,
         };
-        let bidirectional_eligible = dir_sym && g.is_symmetric_weights();
+        let bidirectional_eligible = dir_sym && g.is_symmetric_weights() && filter.is_symmetric();
         let has_exempt_rules = rules.exempt_endpoints && !rules.is_empty();
         let need_exempt_in = has_exempt_rules && !bidirectional_eligible;
 
         if n == 0 {
-            return Self {
+            return Some(Self {
                 profile_name: profile.name.clone(),
                 allowed_types: profile.allowed_types,
                 direction: profile.direction,
@@ -734,7 +929,14 @@ impl ProfileAccelerator {
                 exempt_arcs: Vec::new(),
                 exempt_in: FastMap::default(),
                 min_weight: 0.0,
-            };
+            });
+        }
+
+        // Fast-fail in O(1) before allocating `hub_bits`/`counts` when even the zero-arc minimum exceeds `max_bytes`.
+        if let Some(limit) = max_bytes
+            && Self::projected_resident_bytes(n, 0, 0, 0) > limit
+        {
+            return None;
         }
 
         let num_words = n.div_ceil(64);
@@ -762,7 +964,9 @@ impl ProfileAccelerator {
                            node_end: usize,
                            hub_slice: &mut [u64],
                            cnt_slice: &mut [u32],
-                           ecnt_slice: &mut [u32]| {
+                           ecnt_slice: &mut [u32]|
+         -> u64 {
+            let mut local_exempt_in = 0u64;
             for u_idx in node_start..node_end {
                 let u = u_idx as NodeId;
                 let local = u_idx - node_start;
@@ -782,18 +986,23 @@ impl ProfileAccelerator {
                     if !gv.code_allowed(code) {
                         continue;
                     }
-                    if limited_mask != 0 {
-                        let t = code & TYPE_MASK;
-                        if (limited_mask & (1u64 << t)) != 0 {
-                            let is_fwd = (code & FORWARD) != 0;
-                            let lim = rules.limit[t as usize];
-                            let obj_deg = if is_fwd { g.degree(v) } else { u_deg };
-                            if obj_deg > lim {
-                                if exempt_endpoints && !is_fwd {
+                    let t = code & TYPE_MASK;
+                    let is_fwd = (code & FORWARD) != 0;
+                    if !F::IS_NOOP && !filter.allow_hop(g, u, v, arc, t, is_fwd) {
+                        continue;
+                    }
+                    if limited_mask != 0 && (limited_mask & (1u64 << t)) != 0 {
+                        let lim = rules.limit[t as usize];
+                        let obj_deg = if is_fwd { g.degree(v) } else { u_deg };
+                        if obj_deg > lim {
+                            if exempt_endpoints {
+                                if !is_fwd {
                                     ecnt += 1;
+                                } else if need_exempt_in {
+                                    local_exempt_in += 1;
                                 }
-                                continue;
                             }
+                            continue;
                         }
                     }
                     cnt += 1;
@@ -803,35 +1012,45 @@ impl ProfileAccelerator {
                     ecnt_slice[local] = ecnt;
                 }
             }
+            local_exempt_in
         };
 
-        if eff_threads == 1 {
-            count_chunk(0, n, &mut hub_bits, &mut counts, &mut exempt_counts);
+        let total_exempt_in: u64 = if eff_threads == 1 {
+            count_chunk(0, n, &mut hub_bits, &mut counts, &mut exempt_counts)
         } else {
             #[cfg(not(target_family = "wasm"))]
-            std::thread::scope(|scope| {
-                let mut hub_rest = hub_bits.as_mut_slice();
-                let mut cnt_rest = counts.as_mut_slice();
-                let mut ecnt_rest = exempt_counts.as_mut_slice();
-                let mut node_start = 0usize;
-                while node_start < n {
-                    let take_words = words_per_thread.min(hub_rest.len());
-                    let node_end = (node_start + take_words * 64).min(n);
-                    let take_nodes = node_end - node_start;
-                    let (h_chunk, h_tail) = hub_rest.split_at_mut(take_words);
-                    let (c_chunk, c_tail) = cnt_rest.split_at_mut(take_nodes);
-                    let (e_chunk, e_tail) =
-                        if has_exempt_rules { ecnt_rest.split_at_mut(take_nodes) } else { (&mut [][..], &mut [][..]) };
-                    hub_rest = h_tail;
-                    cnt_rest = c_tail;
-                    ecnt_rest = e_tail;
-                    let s = node_start;
-                    let e = node_end;
-                    scope.spawn(move || count_chunk(s, e, h_chunk, c_chunk, e_chunk));
-                    node_start = node_end;
-                }
-            });
-        }
+            {
+                std::thread::scope(|scope| {
+                    let mut hub_rest = hub_bits.as_mut_slice();
+                    let mut cnt_rest = counts.as_mut_slice();
+                    let mut ecnt_rest = exempt_counts.as_mut_slice();
+                    let mut handles = Vec::with_capacity(eff_threads);
+                    let mut node_start = 0usize;
+                    while node_start < n {
+                        let take_words = words_per_thread.min(hub_rest.len());
+                        let node_end = (node_start + take_words * 64).min(n);
+                        let take_nodes = node_end - node_start;
+                        let (h_chunk, h_tail) = hub_rest.split_at_mut(take_words);
+                        let (c_chunk, c_tail) = cnt_rest.split_at_mut(take_nodes);
+                        let (e_chunk, e_tail) = if has_exempt_rules {
+                            ecnt_rest.split_at_mut(take_nodes)
+                        } else {
+                            (&mut [][..], &mut [][..])
+                        };
+                        hub_rest = h_tail;
+                        cnt_rest = c_tail;
+                        ecnt_rest = e_tail;
+                        let s = node_start;
+                        let e = node_end;
+                        handles.push(scope.spawn(move || count_chunk(s, e, h_chunk, c_chunk, e_chunk)));
+                        node_start = node_end;
+                    }
+                    handles.into_iter().map(|h| h.join().expect("ProfileAccelerator counter thread panicked")).sum()
+                })
+            }
+            #[cfg(target_family = "wasm")]
+            unreachable!()
+        };
 
         // Prefix sum offsets.
         let mut off_u64 = Vec::with_capacity(n + 1);
@@ -865,6 +1084,13 @@ impl ProfileAccelerator {
             (Vec::new(), 0)
         };
         drop(exempt_counts);
+
+        if let Some(limit) = max_bytes {
+            let projected = Self::projected_resident_bytes(n, total_arcs, total_exempt, total_exempt_in as usize);
+            if projected > limit {
+                return None;
+            }
+        }
 
         let mut arcs = vec![ProjArc::ZERO; total_arcs];
         let mut exempt_arcs = vec![ProjArc::ZERO; total_exempt];
@@ -900,26 +1126,27 @@ impl ProfileAccelerator {
                     if !gv.code_allowed(code) {
                         continue;
                     }
-                    if limited_mask != 0 {
-                        let t = code & TYPE_MASK;
-                        if (limited_mask & (1u64 << t)) != 0 {
-                            let is_fwd = (code & FORWARD) != 0;
-                            let lim = rules.limit[t as usize];
-                            let obj_deg = if is_fwd { g.degree(v) } else { u_deg };
-                            if obj_deg > lim {
-                                if exempt_endpoints {
-                                    let w = f64_to_f32_floor(gv.arc_weight(u, arc));
-                                    if !is_fwd {
-                                        local_min = local_min.min(w);
-                                        exempt_chunk[epos] = ProjArc { target: v, weight: w };
-                                        epos += 1;
-                                    } else if need_exempt_in {
-                                        local_min = local_min.min(w);
-                                        local_exempt_in.entry(v).or_default().push(ProjArc { target: u, weight: w });
-                                    }
+                    let t = code & TYPE_MASK;
+                    let is_fwd = (code & FORWARD) != 0;
+                    if !F::IS_NOOP && !filter.allow_hop(g, u, v, arc, t, is_fwd) {
+                        continue;
+                    }
+                    if limited_mask != 0 && (limited_mask & (1u64 << t)) != 0 {
+                        let lim = rules.limit[t as usize];
+                        let obj_deg = if is_fwd { g.degree(v) } else { u_deg };
+                        if obj_deg > lim {
+                            if exempt_endpoints {
+                                let w = f64_to_f32_floor(gv.arc_weight(u, arc));
+                                if !is_fwd {
+                                    local_min = local_min.min(w);
+                                    exempt_chunk[epos] = ProjArc { target: v, weight: w };
+                                    epos += 1;
+                                } else if need_exempt_in {
+                                    local_min = local_min.min(w);
+                                    local_exempt_in.entry(v).or_default().push(ProjArc { target: u, weight: w });
                                 }
-                                continue;
                             }
+                            continue;
                         }
                     }
                     let w = f64_to_f32_floor(gv.arc_weight(u, arc));
@@ -978,6 +1205,7 @@ impl ProfileAccelerator {
 
         for row in exempt_in.values_mut() {
             sort_proj_row(row);
+            row.shrink_to_fit();
         }
 
         if !min_weight.is_finite() {
@@ -987,7 +1215,7 @@ impl ProfileAccelerator {
         let off = CsrOff::from_u64_vec(off_u64);
         let exempt_off = CsrOff::from_u64_vec(exempt_off_u64);
 
-        Self {
+        Some(Self {
             profile_name: profile.name.clone(),
             allowed_types: profile.allowed_types,
             direction: profile.direction,
@@ -1004,7 +1232,7 @@ impl ProfileAccelerator {
             exempt_arcs,
             exempt_in,
             min_weight,
-        }
+        })
     }
 
     /// Name of the [`Profile`] this accelerator was built from.
@@ -1119,6 +1347,23 @@ impl ProfileAccelerator {
         max_hops: u8,
         cancel: CancelToken<'_>,
     ) -> (Option<Path>, SearchStats) {
+        self.pair_with_filter_and_cancel(base_graph, NoopHopFilter, scratch, source, target, cost_cap, max_hops, cancel)
+    }
+
+    /// Find the cheapest hop-constrained path from `source` to `target` using the same static
+    /// [`HopFilter`] that was supplied to [`Self::build_with_filter`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn pair_with_filter_and_cancel<F: HopFilter>(
+        &self,
+        base_graph: &Graph,
+        filter: F,
+        scratch: &mut AccelScratch,
+        source: NodeId,
+        target: NodeId,
+        cost_cap: f64,
+        max_hops: u8,
+        cancel: CancelToken<'_>,
+    ) -> (Option<Path>, SearchStats) {
         if (source as usize) >= self.node_count || (target as usize) >= self.node_count {
             return (None, SearchStats::default());
         }
@@ -1132,19 +1377,20 @@ impl ProfileAccelerator {
             return (None, SearchStats { cancelled: true, ..SearchStats::default() });
         }
         if max_hops == 1 {
-            return self.pair_one_hop(base_graph, source, target, cost_cap);
+            return self.pair_one_hop(base_graph, filter, source, target, cost_cap);
         }
         if self.bidirectional_eligible {
-            self.pair_bidir(base_graph, scratch, source, target, cost_cap, max_hops, cancel)
+            self.pair_bidir(base_graph, filter, scratch, source, target, cost_cap, max_hops, cancel)
         } else {
-            self.pair_forward(base_graph, scratch, source, target, cost_cap, max_hops, cancel)
+            self.pair_forward(base_graph, filter, scratch, source, target, cost_cap, max_hops, cancel)
         }
     }
 
     /// Direct 1-hop fast path (`max_hops == 1`).
-    fn pair_one_hop(
+    fn pair_one_hop<F: HopFilter>(
         &self,
         base_graph: &Graph,
+        filter: F,
         source: NodeId,
         target: NodeId,
         cost_cap: f64,
@@ -1204,17 +1450,18 @@ impl ProfileAccelerator {
         if !found {
             return (None, stats);
         }
-        let path = self.reconstruct_exact_path(base_graph, &[source, target]).filter(|p| p.cost <= cap_limit);
+        let path = self.reconstruct_exact_path(base_graph, filter, &[source, target]).filter(|p| p.cost <= cap_limit);
         (path, stats)
     }
 
     /// Hybrid bidirectional meet-in-the-middle search for undirected symmetric profiles,
     /// escalating to reverse-potential A* when frontier work exceeds [`HYBRID_ASTAR_THRESHOLD`]
     /// with at least 2 rounds remaining.
-    #[allow(clippy::too_many_lines)]
-    fn pair_bidir(
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn pair_bidir<F: HopFilter>(
         &self,
         base_graph: &Graph,
+        filter: F,
         scratch: &mut AccelScratch,
         source: NodeId,
         target: NodeId,
@@ -1281,7 +1528,8 @@ impl ProfileAccelerator {
 
             if !fwd_empty && !rev_empty && remaining >= 2 && fwd_work.min(rev_work) > HYBRID_ASTAR_THRESHOLD {
                 return self.pair_astar(
-                    base_graph, scratch, source, target, cost_cap, max_hops, best_path, best_exact, stats, cancel,
+                    base_graph, filter, scratch, source, target, cost_cap, max_hops, best_path, best_exact, stats,
+                    cancel,
                 );
             }
 
@@ -1363,7 +1611,8 @@ impl ProfileAccelerator {
                                     scratch.cand_nodes.extend(scratch.cand_rev.iter().copied());
                                     if scratch.cand_nodes.len() - 1 <= max_hops as usize
                                         && is_simple_nodes(&scratch.cand_nodes)
-                                        && let Some(p) = self.reconstruct_exact_path(base_graph, &scratch.cand_nodes)
+                                        && let Some(p) =
+                                            self.reconstruct_exact_path(base_graph, filter, &scratch.cand_nodes)
                                         && p.cost <= cap_limit
                                         && (best_path.is_none() || p.cost < best_exact)
                                     {
@@ -1399,10 +1648,11 @@ impl ProfileAccelerator {
 
     /// Reverse-potential A* fallback on undirected symmetric [`ProfileAccelerator`], reusing
     /// `scratch.pot`, `scratch.heap`, and any incumbent `best_path` already found by `pair_bidir`.
-    #[allow(clippy::too_many_lines)]
-    fn pair_astar(
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn pair_astar<F: HopFilter>(
         &self,
         base_graph: &Graph,
+        filter: F,
         scratch: &mut AccelScratch,
         source: NodeId,
         target: NodeId,
@@ -1490,7 +1740,8 @@ impl ProfileAccelerator {
                                     if flipped {
                                         scratch.cand_nodes.reverse();
                                     }
-                                    if let Some(p) = self.reconstruct_exact_path(base_graph, &scratch.cand_nodes)
+                                    if let Some(p) =
+                                        self.reconstruct_exact_path(base_graph, filter, &scratch.cand_nodes)
                                         && p.cost <= cap_limit
                                         && (best_path.is_none() || p.cost < best_exact)
                                     {
@@ -1544,7 +1795,7 @@ impl ProfileAccelerator {
                             if flipped {
                                 scratch.cand_nodes.reverse();
                             }
-                            if let Some(p) = self.reconstruct_exact_path(base_graph, &scratch.cand_nodes)
+                            if let Some(p) = self.reconstruct_exact_path(base_graph, filter, &scratch.cand_nodes)
                                 && p.cost <= cap_limit
                                 && (best_path.is_none() || p.cost < best_exact)
                             {
@@ -1562,10 +1813,11 @@ impl ProfileAccelerator {
 
     /// Forward synchronous Bellman-Ford over the weight-sorted projection for directed or
     /// asymmetric profiles (`!self.bidirectional_eligible`).
-    #[allow(clippy::too_many_lines)]
-    fn pair_forward(
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn pair_forward<F: HopFilter>(
         &self,
         base_graph: &Graph,
+        filter: F,
         scratch: &mut AccelScratch,
         source: NodeId,
         target: NodeId,
@@ -1637,7 +1889,8 @@ impl ProfileAccelerator {
                                 scratch.cand_nodes.extend(scratch.cand_fwd.iter().rev().copied());
                                 scratch.cand_nodes.push(target);
                                 if is_simple_nodes(&scratch.cand_nodes)
-                                    && let Some(p) = self.reconstruct_exact_path(base_graph, &scratch.cand_nodes)
+                                    && let Some(p) =
+                                        self.reconstruct_exact_path(base_graph, filter, &scratch.cand_nodes)
                                     && p.cost <= cap_limit
                                     && (best_path.is_none() || p.cost < best_exact)
                                 {
@@ -1687,7 +1940,7 @@ impl ProfileAccelerator {
                         scratch.cand_nodes.push(target);
                         if scratch.cand_nodes.len() - 1 <= max_hops as usize
                             && is_simple_nodes(&scratch.cand_nodes)
-                            && let Some(p) = self.reconstruct_exact_path(base_graph, &scratch.cand_nodes)
+                            && let Some(p) = self.reconstruct_exact_path(base_graph, filter, &scratch.cand_nodes)
                             && p.cost <= cap_limit
                             && (best_path.is_none() || p.cost < best_exact)
                         {
@@ -1723,10 +1976,31 @@ impl ProfileAccelerator {
     /// `u in left`, `v in right`, `u != v`, `path.len() <= max_hops`, and `path.cost <= cost_cap`,
     /// deterministically ordered by `(u, v)`.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn cross_with_cancel(
         &self,
         base_graph: &Graph,
+        left: &[NodeId],
+        right: &[NodeId],
+        cost_cap: f64,
+        max_hops: u8,
+        threads: usize,
+        cancel: CancelToken<'_>,
+    ) -> (Vec<(NodeId, NodeId, Path)>, bool) {
+        self.cross_with_filter_and_cancel(base_graph, NoopHopFilter, left, right, cost_cap, max_hops, threads, cancel)
+    }
+
+    /// Parallel all-pairs cross-product shortest paths using the same static [`HopFilter`] that
+    /// was supplied to [`Self::build_with_filter`].
+    ///
+    /// Automatically flips traversal to run from the smaller side whenever the profile is
+    /// bidirectional-eligible and `|right| < |left|`, reversing returned paths back to
+    /// `left -> right`.
+    #[must_use]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn cross_with_filter_and_cancel<F: HopFilter>(
+        &self,
+        base_graph: &Graph,
+        filter: F,
         left: &[NodeId],
         right: &[NodeId],
         cost_cap: f64,
@@ -1743,9 +2017,9 @@ impl ProfileAccelerator {
 
         // Deduplicate and bounds-check `left` and `right`.
         let mut valid_left = Vec::with_capacity(left.len());
-        let mut left_seen: FastSet<NodeId> = FastSet::default();
+        let mut left_set: FastSet<NodeId> = FastSet::default();
         for &u in left {
-            if (u as usize) < self.node_count && left_seen.insert(u) {
+            if (u as usize) < self.node_count && left_set.insert(u) {
                 valid_left.push(u);
             }
         }
@@ -1760,13 +2034,20 @@ impl ProfileAccelerator {
             return (Vec::new(), false);
         }
 
+        let flipped = self.bidirectional_eligible && valid_right.len() < valid_left.len();
+        let (sources, targets, target_set) = if flipped {
+            (valid_right.as_slice(), valid_left.as_slice(), &left_set)
+        } else {
+            (valid_left.as_slice(), valid_right.as_slice(), &right_set)
+        };
+
         let cap_limit = cost_cap + cost_eps(cost_cap);
 
-        // Build ONE shared reverse A* potential from `valid_right` for undirected symmetric profiles.
+        // Build ONE shared reverse A* potential from `targets` for undirected symmetric profiles.
         let shared_pot = if self.bidirectional_eligible && max_hops > 1 && cost_cap.is_finite() {
             let mut pot = PotTable::new();
             let mut heap = BinaryHeap::new();
-            let (ok, cancelled) = pot.build(&mut heap, self, &valid_right, cost_cap * 0.5, 262_144, 2_000_000, cancel);
+            let (ok, cancelled) = pot.build(&mut heap, self, targets, cost_cap * 0.5, 262_144, 2_000_000, cancel);
             if cancelled {
                 return (Vec::new(), true);
             }
@@ -1775,11 +2056,11 @@ impl ProfileAccelerator {
             None
         };
 
-        // Precompute incoming exempt index for `right` targets when `has_exempt_arcs` is true.
-        // Maps `predecessor_x -> Vec<(right_target, weight)>` so per-source checks are O(|settled|).
+        // Precompute incoming exempt index for `targets` when `has_exempt_arcs` is true.
+        // Maps `predecessor_x -> Vec<(target, weight)>` so per-source checks are O(|settled|).
         let mut exempt_by_src: FastMap<NodeId, Vec<(NodeId, f32)>> = FastMap::default();
         if self.has_exempt_arcs {
-            for &t in &valid_right {
+            for &t in targets {
                 let slice: &[ProjArc] = if self.bidirectional_eligible {
                     self.exempt_row(t)
                 } else {
@@ -1795,7 +2076,7 @@ impl ProfileAccelerator {
         }
 
         #[cfg(not(target_family = "wasm"))]
-        let eff_threads = threads.max(1).min(valid_left.len());
+        let eff_threads = threads.max(1).min(sources.len());
         #[cfg(target_family = "wasm")]
         let eff_threads = {
             let _ = threads;
@@ -1803,23 +2084,25 @@ impl ProfileAccelerator {
         };
 
         let any_cancelled = AtomicBool::new(false);
-        let run_chunk = |sources: &[NodeId]| -> Vec<(NodeId, NodeId, Path)> {
+        let run_chunk = |chunk: &[NodeId]| -> Vec<(NodeId, NodeId, Path)> {
             let mut scratch = AccelScratch::new();
             let mut local_hits = Vec::new();
-            for &u in sources {
+            for &u in chunk {
                 if any_cancelled.load(Ordering::Relaxed) || cancel.is_cancelled() {
                     any_cancelled.store(true, Ordering::Relaxed);
                     return Vec::new();
                 }
                 let cancelled = self.cross_from_source(
                     base_graph,
+                    filter,
                     &mut scratch,
                     u,
-                    &right_set,
+                    target_set,
                     shared_pot.as_ref(),
                     &exempt_by_src,
                     cost_cap,
                     max_hops,
+                    flipped,
                     cancel,
                     &mut local_hits,
                 );
@@ -1832,14 +2115,14 @@ impl ProfileAccelerator {
         };
 
         let mut all_hits = if eff_threads == 1 {
-            run_chunk(&valid_left)
+            run_chunk(sources)
         } else {
             #[cfg(not(target_family = "wasm"))]
             {
-                let chunk_len = valid_left.len().div_ceil(eff_threads);
+                let chunk_len = sources.len().div_ceil(eff_threads);
                 std::thread::scope(|scope| {
                     let handles: Vec<_> =
-                        valid_left.chunks(chunk_len).map(|chunk| scope.spawn(move || run_chunk(chunk))).collect();
+                        sources.chunks(chunk_len).map(|chunk| scope.spawn(move || run_chunk(chunk))).collect();
                     let mut merged = Vec::new();
                     for h in handles {
                         merged.extend(h.join().expect("ProfileAccelerator cross worker panicked"));
@@ -1858,18 +2141,20 @@ impl ProfileAccelerator {
         (all_hits, false)
     }
 
-    /// Execute one source row of [`Self::cross_with_cancel`]. Returns `true` if cancelled.
-    #[allow(clippy::too_many_lines)]
-    fn cross_from_source(
+    /// Execute one source row of [`Self::cross_with_filter_and_cancel`]. Returns `true` if cancelled.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn cross_from_source<F: HopFilter>(
         &self,
         base_graph: &Graph,
+        filter: F,
         scratch: &mut AccelScratch,
         source: NodeId,
-        right_set: &FastSet<NodeId>,
+        target_set: &FastSet<NodeId>,
         pot: Option<&PotTable>,
         exempt_by_src: &FastMap<NodeId, Vec<(NodeId, f32)>>,
         cost_cap: f64,
         max_hops: u8,
+        flipped: bool,
         cancel: CancelToken<'_>,
         out: &mut Vec<(NodeId, NodeId, Path)>,
     ) -> bool {
@@ -1914,7 +2199,7 @@ impl ProfileAccelerator {
                             break;
                         }
                         let v = a.target;
-                        let is_target = v != source && right_set.contains(&v);
+                        let is_target = v != source && target_set.contains(&v);
                         if is_target {
                             let cur_best = best_paths.get(&v).map_or(f64::INFINITY, |p| p.cost);
                             let check = if cur_best.is_finite() { nc < cur_best } else { nc <= cap_limit };
@@ -1922,12 +2207,17 @@ impl ProfileAccelerator {
                                 scratch.cand_nodes.clear();
                                 scratch.cand_nodes.extend(scratch.cand_fwd.iter().rev().copied());
                                 scratch.cand_nodes.push(v);
-                                if is_simple_nodes(&scratch.cand_nodes)
-                                    && let Some(p) = self.reconstruct_exact_path(base_graph, &scratch.cand_nodes)
-                                    && p.cost <= cap_limit
-                                    && p.cost < cur_best
-                                {
-                                    best_paths.insert(v, p);
+                                if is_simple_nodes(&scratch.cand_nodes) {
+                                    if flipped {
+                                        scratch.cand_nodes.reverse();
+                                    }
+                                    if let Some(p) =
+                                        self.reconstruct_exact_path(base_graph, filter, &scratch.cand_nodes)
+                                        && p.cost <= cap_limit
+                                        && p.cost < cur_best
+                                    {
+                                        best_paths.insert(v, p);
+                                    }
                                 }
                             }
                         }
@@ -1974,13 +2264,16 @@ impl ProfileAccelerator {
                         scratch.cand_nodes.clear();
                         scratch.cand_nodes.extend(scratch.cand_fwd.iter().rev().copied());
                         scratch.cand_nodes.push(t);
-                        if scratch.cand_nodes.len() - 1 <= max_hops as usize
-                            && is_simple_nodes(&scratch.cand_nodes)
-                            && let Some(p) = self.reconstruct_exact_path(base_graph, &scratch.cand_nodes)
-                            && p.cost <= cap_limit
-                            && p.cost < cur_best
-                        {
-                            best_paths.insert(t, p);
+                        if scratch.cand_nodes.len() - 1 <= max_hops as usize && is_simple_nodes(&scratch.cand_nodes) {
+                            if flipped {
+                                scratch.cand_nodes.reverse();
+                            }
+                            if let Some(p) = self.reconstruct_exact_path(base_graph, filter, &scratch.cand_nodes)
+                                && p.cost <= cap_limit
+                                && p.cost < cur_best
+                            {
+                                best_paths.insert(t, p);
+                            }
                         }
                     }
                 }
@@ -1988,17 +2281,24 @@ impl ProfileAccelerator {
         }
 
         for (v, path) in best_paths {
-            out.push((source, v, path));
+            if flipped {
+                out.push((v, source, path));
+            } else {
+                out.push((source, v, path));
+            }
         }
         false
     }
 
     /// Reconstruct exact [`Hop`] list and exact `f64` cost for `nodes` against `base_graph`.
-    fn reconstruct_exact_path(&self, base_graph: &Graph, nodes: &[NodeId]) -> Option<Path> {
+    fn reconstruct_exact_path<F: HopFilter>(&self, base_graph: &Graph, filter: F, nodes: &[NodeId]) -> Option<Path> {
         if nodes.len() < 2 {
             return None;
         }
-        let gv = base_graph.view(self.allowed_types, self.hub_threshold, self.direction).with_rules(&self.rules);
+        let gv = base_graph
+            .view(self.allowed_types, self.hub_threshold, self.direction)
+            .with_rules(&self.rules)
+            .with_filter(filter);
         let last = nodes.len() - 1;
         let mut hops = Vec::with_capacity(last);
         let mut total_cost = 0.0f64;
@@ -2386,6 +2686,7 @@ mod tests {
                 let (exp, _) = PairQuery::new(a, b).max_hops(max_hops).cost_cap(12.0).run(&mut sc, view);
                 let (got, _) = acc.pair_astar(
                     &snap.graph,
+                    NoopHopFilter,
                     &mut scratch,
                     a,
                     b,
@@ -2475,5 +2776,124 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[derive(Clone, Copy)]
+    struct BlockEdgeType(EdgeTypeId);
+    impl HopFilter for BlockEdgeType {
+        fn allow_hop(&self, _g: &Graph, _u: NodeId, _v: NodeId, _arc: usize, t: EdgeTypeId, _fwd: bool) -> bool {
+            t != self.0
+        }
+
+        fn is_symmetric(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn filtered_budget_and_cross_auto_flip_parity() {
+        let mut s = Schema::new(0.25);
+        let l = s.add_label("Person", false).unwrap();
+        let e_cheap_blocked = s.add_edge_type("WEAK", 0.5, false).unwrap();
+        let e_ok = s.add_edge_type("STRONG", 2.0, false).unwrap();
+        let edges = vec![
+            (0, 1, e_cheap_blocked, None),
+            (0, 1, e_ok, None),
+            (1, 2, e_ok, None),
+            (2, 3, e_cheap_blocked, None),
+            (2, 4, e_ok, None),
+            (4, 3, e_ok, None),
+            (5, 1, e_ok, None),
+            (6, 2, e_ok, None),
+        ];
+        let g = build_csr(&s, 7, vec![l; 7], &edges, None);
+        let profile = Profile {
+            name: "sym".into(),
+            allowed_types: s.all_edge_types_mask(),
+            direction: Direction::Undirected,
+            hub_threshold: 100,
+            max_hops: 6,
+            default_cost_cap: 20.0,
+            exempt_endpoints: true,
+            mass_limits: BTreeMap::new(),
+        };
+        let flt = BlockEdgeType(e_cheap_blocked);
+
+        // Estimate & budget-bounded build
+        let est = ProfileAccelerator::estimate_bytes_with_filter(&g, &profile, flt, 2);
+        assert!(est > 0);
+        assert!(ProfileAccelerator::try_build_with_budget(&g, &profile, flt, est.saturating_sub(1), 2).is_none());
+        let acc =
+            ProfileAccelerator::try_build_with_budget(&g, &profile, flt, est, 2).expect("exact budget should succeed");
+        assert!(acc.is_bidirectional_eligible());
+        assert_eq!(acc.resident_bytes(), est);
+
+        // Pair parity: must NOT reconstruct the cheaper blocked WEAK parallel arc (0-1) or (2-3).
+        let view = g.view_for(&profile).with_filter(flt);
+        let mut sc = Searcher::new(7);
+        let mut scratch = AccelScratch::new();
+        for src in 0..7u32 {
+            for dst in 0..7u32 {
+                let (exp, _) = PairQuery::new(src, dst).max_hops(6).cost_cap(20.0).run(&mut sc, view);
+                let (got, _) =
+                    acc.pair_with_filter_and_cancel(&g, flt, &mut scratch, src, dst, 20.0, 6, CancelToken::none());
+                match (exp, got) {
+                    (None, None) => {}
+                    (Some(ep), Some(gp)) => {
+                        assert!((ep.cost - gp.cost).abs() < 1e-6, "{src}->{dst}: exp={} got={}", ep.cost, gp.cost);
+                        assert!(gp.hops.iter().all(|h| h.edge_type != e_cheap_blocked));
+                    }
+                    (e, g) => panic!("{src}->{dst}: exp={e:?} got={g:?}"),
+                }
+            }
+        }
+
+        // Cross parity when |right| < |left| (exercises auto-flip!).
+        let left = vec![0, 1, 4, 5, 6];
+        let right = vec![3];
+        let (hits, cancelled) =
+            acc.cross_with_filter_and_cancel(&g, flt, &left, &right, 20.0, 6, 2, CancelToken::none());
+        assert!(!cancelled);
+        assert_eq!(hits.len(), left.len());
+        for (u, v, p) in &hits {
+            assert_eq!(*v, 3);
+            assert_eq!(p.nodes.first().copied(), Some(*u));
+            assert_eq!(p.nodes.last().copied(), Some(*v));
+            assert!(p.hops.iter().all(|h| h.edge_type != e_cheap_blocked));
+            let (exp, _) = PairQuery::new(*u, *v).max_hops(6).cost_cap(20.0).run(&mut sc, view);
+            let ep = exp.expect("tier 0 must match");
+            assert!((ep.cost - p.cost).abs() < 1e-6);
+        }
+
+        // Directed/asymmetric profile with mass_limits + exempt_endpoints exercises `exempt_in` sizing.
+        let mut s_dir = Schema::new(0.0);
+        let lp = s_dir.add_label("Person", false).unwrap();
+        let lc = s_dir.add_label("Company", false).unwrap();
+        let e_emp = s_dir.add_edge_type("EMP", 1.0, true).unwrap();
+        let mut dir_edges = Vec::new();
+        for p in 0..5u32 {
+            dir_edges.push((p, 5, e_emp, None));
+        }
+        let g_dir = build_csr(&s_dir, 6, vec![lp, lp, lp, lp, lp, lc], &dir_edges, None);
+        let mut mass_limits = BTreeMap::new();
+        mass_limits.insert(e_emp, 2);
+        let dir_profile = Profile {
+            name: "dir_exempt".into(),
+            allowed_types: s_dir.all_edge_types_mask(),
+            direction: Direction::Outgoing,
+            hub_threshold: 100,
+            max_hops: 3,
+            default_cost_cap: 10.0,
+            exempt_endpoints: true,
+            mass_limits,
+        };
+        let dir_est = ProfileAccelerator::estimate_bytes(&g_dir, &dir_profile);
+        assert!(
+            ProfileAccelerator::try_build_with_budget(&g_dir, &dir_profile, NoopHopFilter, dir_est - 1, 2).is_none()
+        );
+        let dir_acc = ProfileAccelerator::try_build_with_budget(&g_dir, &dir_profile, NoopHopFilter, dir_est, 2)
+            .expect("exact budget should build directed exempt_in accelerator");
+        assert!(!dir_acc.is_bidirectional_eligible());
+        assert_eq!(dir_acc.resident_bytes(), dir_est);
     }
 }

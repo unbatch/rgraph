@@ -24,6 +24,7 @@ OPTIONS:
   --graph <name=path>    Register named RGRAPH01 dataset (repeatable)
   --profile <name>       Default query profile (default: default)
   --accelerate-profiles <P1,P2> Comma-separated profiles to pre-materialize in RAM
+  --accelerate-max-mb <mb> Optional RAM budget in MiB for profile accelerators; 0 disables
   --max-nodes <n>        Maximum nodes/entities/bridges per tool call (default: 50)
   --max-paths <n>        Maximum paths/cycles per tool call (default: 10)
   -V, --version          Print version and exit
@@ -87,6 +88,7 @@ fn parse_args(args: &[String]) -> Result<McpCli, String> {
     let mut graphs: Vec<(String, PathBuf)> = Vec::new();
     let mut profile: Option<String> = None;
     let mut accelerate_profiles: Vec<String> = Vec::new();
+    let mut accelerate_max_mb: Option<u64> = None;
     let mut limits = McpLimits::default();
 
     let mut i = 0;
@@ -109,6 +111,12 @@ fn parse_args(args: &[String]) -> Result<McpCli, String> {
                 i += 1;
                 let s = args.get(i).ok_or("--accelerate-profiles requires a comma-separated list of profile names")?;
                 accelerate_profiles = parse_csv_profiles(s);
+            }
+            "--accelerate-max-mb" => {
+                i += 1;
+                let s = args.get(i).ok_or("--accelerate-max-mb requires a non-negative integer")?;
+                accelerate_max_mb =
+                    Some(s.parse::<u64>().map_err(|e| format!("invalid --accelerate-max-mb '{s}': {e}"))?);
             }
             "--max-nodes" => {
                 i += 1;
@@ -141,6 +149,9 @@ fn parse_args(args: &[String]) -> Result<McpCli, String> {
         cfg.default_profile.clone_from(p);
     }
     cfg.accelerate_profiles = accelerate_profiles;
+    if let Some(mb) = accelerate_max_mb {
+        cfg.accelerate_max_bytes = Some(mb.saturating_mul(1 << 20));
+    }
 
     if !graphs.is_empty() {
         if snapshot.is_some() && !graphs.iter().any(|(n, _)| n == "default") {

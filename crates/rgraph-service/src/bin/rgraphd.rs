@@ -23,6 +23,7 @@ OPTIONS (zero-config mode, or overrides on top of TOML):
   --bind <addr:port>       TCP bind address (default: 127.0.0.1:8080, env: RGRAPHD_BIND)
   --profile <name>         Default query profile (default: default)
   --accelerate-profiles <P1,P2> Comma-separated profiles to pre-materialize in RAM (env: RGRAPHD_ACCELERATE_PROFILES)
+  --accelerate-max-mb <mb> Optional RAM budget in MiB for profile accelerators; 0 disables (env: RGRAPHD_ACCELERATE_MAX_MB)
   --permits <n>            Dense search arena permits (env: RGRAPHD_PERMITS)
   --sparse-permits <n>     High-concurrency sparse arena permits (env: RGRAPHD_SPARSE_PERMITS)
   --dense-permits <n>      Bounded dense spill arena permits (env: RGRAPHD_DENSE_PERMITS)
@@ -113,6 +114,12 @@ where
     let mut profile_override: Option<String> = None;
     let mut accelerate_profiles_override: Option<Vec<String>> =
         env("RGRAPHD_ACCELERATE_PROFILES").map(|s| parse_csv_profiles(&s)).filter(|list| !list.is_empty());
+    let mut accelerate_max_mb: Option<u64> = match env("RGRAPHD_ACCELERATE_MAX_MB") {
+        Some(s) if !s.is_empty() => {
+            Some(s.parse::<u64>().map_err(|e| format!("invalid RGRAPHD_ACCELERATE_MAX_MB '{s}': {e}"))?)
+        }
+        _ => None,
+    };
     let mut allow_anonymous =
         env("RGRAPHD_ALLOW_ANONYMOUS").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut allow_file_sync =
@@ -173,6 +180,12 @@ where
                 i += 1;
                 let s = args.get(i).ok_or("--accelerate-profiles requires a comma-separated list of profile names")?;
                 accelerate_profiles_override = Some(parse_csv_profiles(s));
+            }
+            "--accelerate-max-mb" => {
+                i += 1;
+                let s = args.get(i).ok_or("--accelerate-max-mb requires a non-negative integer")?;
+                accelerate_max_mb =
+                    Some(s.parse::<u64>().map_err(|e| format!("invalid --accelerate-max-mb '{s}': {e}"))?);
             }
             "--permits" => {
                 i += 1;
@@ -335,6 +348,9 @@ where
         for g in cfg.graphs.values_mut() {
             g.accelerate_profiles.clone_from(&profiles);
         }
+    }
+    if let Some(mb) = accelerate_max_mb {
+        cfg.accelerate_max_bytes = Some(mb.saturating_mul(1 << 20));
     }
     if let Some(p) = permits_override {
         cfg.permits = p;

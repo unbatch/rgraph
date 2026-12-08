@@ -684,6 +684,48 @@ fn enumerate_exact_length<F: HopFilter, P: PathFilter + ?Sized>(
     *out_paths = accepted;
 }
 
+/// Adjacency-list size cap for pre-indexing `target`'s incoming arcs in [`run_pattern`]
+/// and for swapping a mega-hub `source` with a smaller `target` on symmetric queries.
+const PATTERN_ADJ_LIMIT: usize = 262_144;
+
+type TargetAdjMap = FastMap<NodeId, Vec<(EdgeTypeId, bool, f64)>>;
+
+fn build_target_adj<F: HopFilter>(
+    gv: View<'_, F>,
+    source: NodeId,
+    target: NodeId,
+    budget: &mut Budget<'_>,
+) -> Option<TargetAdjMap> {
+    if gv.has_delta() || gv.arcs(target).len() > PATTERN_ADJ_LIMIT {
+        return None;
+    }
+    let mut map: TargetAdjMap = FastMap::default();
+    for arc_vu in gv.arcs(target) {
+        if !budget.table() {
+            return None;
+        }
+        let u = gv.arc_target(arc_vu);
+        if u == target {
+            continue;
+        }
+        if !gv.hop_allowed_reverse(target, u, arc_vu, u == source, true) {
+            continue;
+        }
+        let edge_type = gv.arc_type(arc_vu);
+        let forward = !gv.arc_forward(arc_vu);
+        let w = gv.reverse_arc_weight(target, arc_vu);
+        map.entry(u).or_default().push((edge_type, forward, w));
+    }
+    for arcs in map.values_mut() {
+        if arcs.len() > 1 {
+            arcs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2)));
+            arcs.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        }
+    }
+    Some(map)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_pattern<F: HopFilter, P: PathFilter + ?Sized>(
     gv: View<'_, F>,
     path_filter: &P,
@@ -695,8 +737,20 @@ fn run_pattern<F: HopFilter, P: PathFilter + ?Sized>(
     budget: &mut Budget<'_>,
     out: &mut Enumerated,
 ) {
+    let swapped = gv.is_reversible()
+        && path_filter.is_symmetric()
+        && gv.arcs(source).len() > PATTERN_ADJ_LIMIT
+        && gv.arcs(target).len() <= PATTERN_ADJ_LIMIT;
+    let (src, dst) = if swapped { (target, source) } else { (source, target) };
+
+    let target_adj = build_target_adj(gv, src, dst, budget);
+    if budget.cancelled {
+        out.truncated = true;
+        return;
+    }
+
     let half = (max_hops / 2).max(1);
-    let mut rev = Ball::new(target, source, false);
+    let mut rev = Ball::new(dst, src, false);
     for _ in 0..half {
         if !rev.grow(gv, budget) {
             out.truncated = true;
@@ -707,7 +761,7 @@ fn run_pattern<F: HopFilter, P: PathFilter + ?Sized>(
         }
     }
 
-    let mut nodes = vec![source];
+    let mut nodes = vec![src];
     let mut hops: Vec<Hop> = Vec::with_capacity(max_hops as usize);
     let mut seen: FastSet<PathKey> = FastSet::default();
     let mut recorded = 0usize;
@@ -715,10 +769,11 @@ fn run_pattern<F: HopFilter, P: PathFilter + ?Sized>(
     dfs_pattern(
         gv,
         path_filter,
-        target,
+        dst,
         min_hops,
         max_hops,
         &rev,
+        target_adj.as_ref(),
         0.0,
         &mut nodes,
         &mut hops,
@@ -728,6 +783,12 @@ fn run_pattern<F: HopFilter, P: PathFilter + ?Sized>(
         out,
     );
 
+    if swapped {
+        for p in &mut out.paths {
+            *p = p.reversed();
+        }
+    }
+
     out.paths.sort_by(by_cost);
     if out.paths.len() > limit {
         out.paths.truncate(limit);
@@ -735,7 +796,7 @@ fn run_pattern<F: HopFilter, P: PathFilter + ?Sized>(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn dfs_pattern<F: HopFilter, P: PathFilter + ?Sized>(
     gv: View<'_, F>,
     path_filter: &P,
@@ -743,6 +804,7 @@ fn dfs_pattern<F: HopFilter, P: PathFilter + ?Sized>(
     min_hops: u8,
     max_hops: u8,
     rev: &Ball,
+    target_adj: Option<&TargetAdjMap>,
     cost: f64,
     nodes: &mut Vec<NodeId>,
     hops: &mut Vec<Hop>,
@@ -761,6 +823,38 @@ fn dfs_pattern<F: HopFilter, P: PathFilter + ?Sized>(
     }
     let rem_after = max_hops - depth - 1;
     let at_source = depth == 0;
+
+    // Fast path on the final hop: look up incoming arcs to `target` in O(1) instead of scanning `u`.
+    if rem_after == 0
+        && let Some(adj_map) = target_adj
+    {
+        if depth + 1 < min_hops {
+            return;
+        }
+        let Some(arcs) = adj_map.get(&u) else {
+            return;
+        };
+        for &(edge_type, forward, w) in arcs {
+            if !budget.walk() || budget.cancelled || *recorded >= budget.max_paths {
+                out.truncated = true;
+                return;
+            }
+            nodes.push(target);
+            hops.push(Hop { from: u, to: target, edge_type, forward });
+            if seen.insert(path_key(nodes, hops)) {
+                *recorded += 1;
+                let p = Path { nodes: nodes.clone(), hops: hops.clone(), cost: cost + w };
+                if path_filter.is_allowed(gv.graph(), &p) {
+                    out.paths.push(p);
+                } else {
+                    out.rejected += 1;
+                }
+            }
+            hops.pop();
+            nodes.pop();
+        }
+        return;
+    }
 
     // Collect deduplicated parallel arcs of same (v, edge_type) per step.
     let mut step_arcs: Vec<(NodeId, EdgeTypeId, bool, f64)> = Vec::new();
@@ -860,6 +954,7 @@ fn dfs_pattern<F: HopFilter, P: PathFilter + ?Sized>(
                 min_hops,
                 max_hops,
                 rev,
+                target_adj,
                 next_cost,
                 nodes,
                 hops,
@@ -938,5 +1033,38 @@ mod tests {
         assert_eq!(r3.paths.len(), 2);
         assert_eq!(r3.paths[0].nodes, vec![0, 1, 4]);
         assert_eq!(r3.paths[1].nodes, vec![0, 2, 3, 4]);
+    }
+
+    #[test]
+    fn pattern_target_adj_handles_parallel_directed_and_exact_min_max_hops() {
+        let mut s = Schema::new(0.0);
+        s.tie_break_eps = 0.0;
+        let l = s.add_label("N", false).unwrap();
+        let e_fast = s.add_edge_type("FAST", 1.0, true).unwrap();
+        let e_slow = s.add_edge_type("SLOW", 5.0, true).unwrap();
+        // 0 -> 1 (FAST), 1 -> 2 (FAST + SLOW parallel), 0 -> 2 (SLOW direct)
+        let g = build_csr(
+            &s,
+            3,
+            vec![l; 3],
+            &[(0, 1, e_fast, None), (1, 2, e_fast, None), (1, 2, e_slow, None), (0, 2, e_slow, None)],
+            None,
+        );
+        let view = g.view(s.all_edge_types_mask(), 1000, Direction::Outgoing);
+
+        // Exact 2-hop pattern uses target_adj fast path on the final hop (1 -> 2).
+        let r = enumerate(
+            view,
+            &NoopPathFilter,
+            0,
+            2,
+            Bounds { min_hops: 2, max_hops: 2, limit: 10, shortest_only: false, budget: 0 },
+        );
+        assert_eq!(r.paths.len(), 2);
+        assert_eq!(r.paths[0].nodes, vec![0, 1, 2]);
+        assert!((r.paths[0].cost - 2.0).abs() < 1e-9);
+        assert_eq!(r.paths[1].nodes, vec![0, 1, 2]);
+        assert!((r.paths[1].cost - 6.0).abs() < 1e-9);
+        assert!(r.paths.iter().all(|p| p.hops.iter().all(|h| h.forward)));
     }
 }

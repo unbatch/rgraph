@@ -41,6 +41,7 @@ struct RawConfig {
     profile: Option<String>,
     #[serde(default)]
     accelerate_profiles: Vec<String>,
+    accelerate_max_mb: Option<u64>,
     snapshot_dir: Option<PathBuf>,
     max_body_mb: Option<usize>,
     cors_allow_origin: Option<String>,
@@ -257,6 +258,7 @@ impl Config {
         cfg.default_graph = default_graph;
         cfg.default_profile = default_gc.default_profile;
         cfg.accelerate_profiles = default_gc.accelerate_profiles;
+        cfg.accelerate_max_bytes = raw.accelerate_max_mb.map(|mb| mb.saturating_mul(1 << 20));
         cfg.snapshot_dir = default_gc.snapshot_dir;
         cfg.max_hot_bytes = default_gc.max_hot_bytes;
         cfg.manifest_url = default_gc.manifest_url.or(default_manifest_url);
@@ -610,5 +612,23 @@ allow_anonymous = true
 accelerate_profiles = ["  "]
 "#;
         assert!(Config::from_toml(bad_empty).is_err());
+
+        let budgeted = r#"
+snapshot = "demo.rgraph"
+allow_anonymous = true
+accelerate_profiles = ["fast"]
+accelerate_max_mb = 512
+"#;
+        let bcfg = Config::from_toml(budgeted).expect("budgeted config");
+        assert_eq!(bcfg.accelerate_max_bytes, Some(512 << 20));
+
+        let disabled = r#"
+snapshot = "demo.rgraph"
+allow_anonymous = true
+accelerate_profiles = ["fast"]
+accelerate_max_mb = 0
+"#;
+        let dcfg = Config::from_toml(disabled).expect("zero budget disables accelerators");
+        assert_eq!(dcfg.accelerate_max_bytes, Some(0));
     }
 }

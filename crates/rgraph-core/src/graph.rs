@@ -126,6 +126,18 @@ pub trait HopFilter: Copy + Sync {
     ) -> bool {
         true
     }
+
+    /// Whether this filter gives the exact same result when traversing the reverse half-arc
+    /// (`allow_hop(g, v, u, rev_arc, t, !fwd) == allow_hop(g, u, v, fwd_arc, t, fwd)`), and
+    /// likewise for [`Self::allow_delta_hop`] when overridden.
+    ///
+    /// Returning `true` preserves degree-based source/target flipping in bidirectional/Yen
+    /// queries and allows [`View::hop_allowed_reverse`] to evaluate in `O(1)` without searching
+    /// `u`'s CSR row for the paired forward arc.
+    #[inline]
+    fn is_symmetric(&self) -> bool {
+        false
+    }
 }
 
 /// Zero-overhead default hop filter that allows every arc.
@@ -145,6 +157,11 @@ impl HopFilter for NoopHopFilter {
         _edge_type: EdgeTypeId,
         _forward: bool,
     ) -> bool {
+        true
+    }
+
+    #[inline]
+    fn is_symmetric(&self) -> bool {
         true
     }
 }
@@ -462,6 +479,105 @@ impl Graph {
             penalty.into(),
             false,
         )
+    }
+
+    /// Zero-copy constructor assembling a [`Graph`] directly from externally memory-mapped or
+    /// owned `u32`-offset CSR [`Region`]s.
+    ///
+    /// Validates array lengths, offset bounds, and schema edge-type limits so corrupted external
+    /// containers return [`std::io::ErrorKind::InvalidData`] instead of panicking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_u32_regions(
+        schema: &Schema,
+        off: Region<u32>,
+        adj: Region<NodeId>,
+        etype: Region<u8>,
+        degree: Region<u32>,
+        label: Region<u8>,
+        penalty: Region<f32>,
+        sorted_csr: bool,
+    ) -> std::io::Result<Self> {
+        let bad = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string());
+        if off.is_empty() {
+            return Err(bad("CSR offsets must have at least 1 element"));
+        }
+        let n = off.len() - 1;
+        if n >= NodeId::MAX as usize {
+            return Err(bad("CSR node count exceeds NodeId::MAX - 1"));
+        }
+        if off[0] != 0 {
+            return Err(bad("CSR off[0] must be 0"));
+        }
+        if adj.len() != etype.len() {
+            return Err(bad("adj and etype must have identical length"));
+        }
+        if off[n] as usize != adj.len() {
+            return Err(bad("CSR off[node_count] must equal arc count"));
+        }
+        if !degree.is_empty() && degree.len() != n {
+            return Err(bad("degree must be empty or cover every node"));
+        }
+        if label.len() != n {
+            return Err(bad("label must cover every node"));
+        }
+        if penalty.len() != n {
+            return Err(bad("penalty must cover every node"));
+        }
+        if schema.edge_types.len() > MAX_EDGE_TYPES {
+            return Err(bad("schema exceeds MAX_EDGE_TYPES"));
+        }
+        let mut valid_et_mask = 0u64;
+        for e in &schema.edge_types {
+            if (e.id as usize) >= MAX_EDGE_TYPES {
+                return Err(bad("schema edge type id exceeds MAX_EDGE_TYPES"));
+            }
+            valid_et_mask |= 1u64 << e.id;
+        }
+        if !off.windows(2).all(|w| w[0] <= w[1]) {
+            return Err(bad("CSR offsets must be non-decreasing"));
+        }
+        if penalty.iter().any(|&p| !p.is_finite() || p < 0.0) {
+            return Err(bad("penalty values must be finite and non-negative"));
+        }
+        let n_u32 = n as NodeId;
+        let check_slice = |adj_s: &[NodeId], et_s: &[u8]| -> bool {
+            adj_s.iter().zip(et_s.iter()).all(|(&v, &code)| {
+                v < n_u32 && (code & 0x40) == 0 && (valid_et_mask & (1u64 << (code & TYPE_MASK))) != 0
+            })
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let arcs_ok = if adj.len() >= 1_000_000 {
+            let threads = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get).min(8);
+            let chunk = adj.len().div_ceil(threads);
+            let adj_ref: &[NodeId] = &adj;
+            let et_ref: &[u8] = &etype;
+            std::thread::scope(|s| {
+                let handles: Vec<_> = adj_ref
+                    .chunks(chunk)
+                    .zip(et_ref.chunks(chunk))
+                    .map(|(a, e)| s.spawn(move || check_slice(a, e)))
+                    .collect();
+                handles.into_iter().all(|h| h.join().unwrap_or(false))
+            })
+        } else {
+            check_slice(&adj, &etype)
+        };
+        #[cfg(target_family = "wasm")]
+        let arcs_ok = check_slice(&adj, &etype);
+        if !arcs_ok {
+            return Err(bad("CSR adj/etype contains out-of-bounds target or undefined edge type"));
+        }
+        Ok(Self::from_csr_parts(
+            schema,
+            CsrOff::U32(off),
+            adj,
+            etype,
+            Region::default(),
+            degree,
+            label,
+            penalty,
+            sorted_csr,
+        ))
     }
 
     /// Assemble a graph from adaptive [`CsrOff`] and heap or memory-mapped [`Region`]s.
@@ -1508,7 +1624,7 @@ impl<'a, F: HopFilter> View<'a, F> {
             Direction::Schema | Direction::SchemaReverse => (self.allowed_types & self.g.directed_mask) == 0,
             Direction::Outgoing | Direction::Incoming => false,
         };
-        dir_sym && self.g.is_symmetric_weights() && F::IS_NOOP
+        dir_sym && self.g.is_symmetric_weights() && self.filter.is_symmetric()
     }
 
     /// Whether a node is blocked from acting as an intermediate relay (hub threshold).
@@ -1720,6 +1836,9 @@ impl<'a, F: HopFilter> View<'a, F> {
 
         if F::IS_NOOP {
             true
+        } else if self.filter.is_symmetric() {
+            let is_fwd_vu = (code_vu & FORWARD) != 0;
+            self.filter.allow_hop(self.g, v, u, arc_vu, t, is_fwd_vu)
         } else {
             let want = arc_code(t, is_fwd_uv);
             let rev_w = if self.g.arc_weights.is_empty() { None } else { Some(self.g.arc_weights[arc_vu]) };
@@ -2604,5 +2723,160 @@ mod tests {
         let a_both_rev = g.find_arc_exact(1, 0, e_both, false).unwrap();
         assert!((g.arc_weight(0, a_both_fwd) - (3.0 + f64::from(p5000))).abs() < 1e-6);
         assert!((g.arc_weight(1, a_both_rev) - (3.0 + f64::from(p5000))).abs() < 1e-6);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn from_u32_regions_zero_copy_and_validation() {
+        let mut schema = Schema::new(0.5);
+        let l = schema.add_label("N", false).unwrap();
+        let e = schema.add_edge_type("E", 1.5, false).unwrap();
+        let off = Region::from(vec![0u32, 1, 2]);
+        let adj = Region::from(vec![1u32, 0]);
+        let etype = Region::from(vec![arc_code(e, true), arc_code(e, false)]);
+        let degree = Region::from(vec![1u32, 1]);
+        let label = Region::from(vec![l, l]);
+        let penalty = Region::from(vec![0.0f32, 0.0]);
+        let g = Graph::from_u32_regions(&schema, off, adj, etype, degree, label, penalty, false).unwrap();
+        assert_eq!(g.node_count(), 2);
+        assert_eq!(g.arc_count(), 2);
+        assert!(g.find_arc_exact(0, 1, e, true).is_some());
+
+        // Reject off[0] != 0
+        assert!(
+            Graph::from_u32_regions(
+                &schema,
+                Region::from(vec![1u32, 2]),
+                Region::from(vec![1u32, 0]),
+                Region::from(vec![0u8, 0]),
+                Region::default(),
+                Region::from(vec![l]),
+                Region::from(vec![0.0f32]),
+                false,
+            )
+            .is_err()
+        );
+        // Reject mismatched off[n] != adj.len()
+        assert!(
+            Graph::from_u32_regions(
+                &schema,
+                Region::from(vec![0u32, 1]),
+                Region::from(vec![0u32, 0]),
+                Region::from(vec![0u8, 0]),
+                Region::default(),
+                Region::from(vec![l]),
+                Region::from(vec![0.0f32]),
+                false,
+            )
+            .is_err()
+        );
+        // Reject non-monotonic off
+        assert!(
+            Graph::from_u32_regions(
+                &schema,
+                Region::from(vec![0u32, 2, 1, 2]),
+                Region::from(vec![0u32, 1]),
+                Region::from(vec![arc_code(e, true), arc_code(e, false)]),
+                Region::default(),
+                Region::from(vec![l, l, l]),
+                Region::from(vec![0.0f32; 3]),
+                false,
+            )
+            .is_err()
+        );
+        // Reject out-of-bounds adj target
+        assert!(
+            Graph::from_u32_regions(
+                &schema,
+                Region::from(vec![0u32, 1, 1]),
+                Region::from(vec![99u32]),
+                Region::from(vec![arc_code(e, true)]),
+                Region::default(),
+                Region::from(vec![l, l]),
+                Region::from(vec![0.0f32; 2]),
+                false,
+            )
+            .is_err()
+        );
+        // Reject reserved bit 6 (0x40) or undefined edge type in etype
+        assert!(
+            Graph::from_u32_regions(
+                &schema,
+                Region::from(vec![0u32, 1, 1]),
+                Region::from(vec![1u32]),
+                Region::from(vec![0x40 | arc_code(e, true)]),
+                Region::default(),
+                Region::from(vec![l, l]),
+                Region::from(vec![0.0f32; 2]),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            Graph::from_u32_regions(
+                &schema,
+                Region::from(vec![0u32, 1, 1]),
+                Region::from(vec![1u32]),
+                Region::from(vec![arc_code(5, true)]),
+                Region::default(),
+                Region::from(vec![l, l]),
+                Region::from(vec![0.0f32; 2]),
+                false,
+            )
+            .is_err()
+        );
+        // Reject negative or NaN penalty
+        assert!(
+            Graph::from_u32_regions(
+                &schema,
+                Region::from(vec![0u32, 0]),
+                Region::default(),
+                Region::default(),
+                Region::default(),
+                Region::from(vec![l]),
+                Region::from(vec![-0.1f32]),
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    struct SymBlockPair(NodeId, NodeId);
+    impl HopFilter for SymBlockPair {
+        fn allow_hop(&self, _g: &Graph, u: NodeId, v: NodeId, _arc: usize, _t: EdgeTypeId, _fwd: bool) -> bool {
+            !((u == self.0 && v == self.1) || (u == self.1 && v == self.0))
+        }
+
+        fn is_symmetric(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct AsymBlockPair(NodeId, NodeId);
+    impl HopFilter for AsymBlockPair {
+        fn allow_hop(&self, _g: &Graph, u: NodeId, v: NodeId, _arc: usize, _t: EdgeTypeId, _fwd: bool) -> bool {
+            !(u == self.0 && v == self.1)
+        }
+    }
+
+    #[test]
+    fn symmetric_hop_filter_keeps_view_reversible_and_matches_reverse_check() {
+        let mut s = Schema::new(0.0);
+        let l = s.add_label("N", false).unwrap();
+        let e = s.add_edge_type("E", 1.0, false).unwrap();
+        let g = build_csr(&s, 3, vec![l; 3], &[(0, 1, e, None), (1, 2, e, None)], None);
+
+        let sym_view = g.view(s.all_edge_types_mask(), 100, Direction::Undirected).with_filter(SymBlockPair(0, 1));
+        assert!(sym_view.is_reversible());
+        let arc_10 = g.find_arc_exact(1, 0, e, false).unwrap();
+        let arc_21 = g.find_arc_exact(2, 1, e, false).unwrap();
+        assert!(!sym_view.hop_allowed_reverse(1, 0, arc_10, true, false));
+        assert!(sym_view.hop_allowed_reverse(2, 1, arc_21, false, true));
+
+        let asym_view = g.view(s.all_edge_types_mask(), 100, Direction::Undirected).with_filter(AsymBlockPair(0, 1));
+        assert!(!asym_view.is_reversible());
+        assert!(!asym_view.hop_allowed_reverse(1, 0, arc_10, true, false));
     }
 }

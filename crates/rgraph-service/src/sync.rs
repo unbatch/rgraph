@@ -1161,10 +1161,11 @@ async fn sync_dataset_inner(
     let mut final_guard = TempFileGuard::new(final_path.clone());
     let path_for_open = final_path.clone();
     let slot_for_open = Arc::clone(&slot);
+    let accel_budget = state.remaining_accel_budget_excluding(&slot.name);
     let open_res = tokio::task::spawn_blocking(move || -> io::Result<Arc<Loaded>> {
         let snap = open_snapshot(&path_for_open)?;
         let (accelerators, accelerator_bytes) =
-            build_accelerators(&slot_for_open.name, &snap, &slot_for_open.config.accelerate_profiles)?;
+            build_accelerators(&slot_for_open.name, &snap, &slot_for_open.config.accelerate_profiles, accel_budget)?;
         let max_nodes = existing_max_nodes.max(snap.graph.node_count());
         let total_hot = existing_total_hot.saturating_add(snap.hot_bytes() as u64);
         let plan = MemoryPlan::estimate_bytes(total_hot, max_nodes, sparse_permits, dense_permits, results_budget)

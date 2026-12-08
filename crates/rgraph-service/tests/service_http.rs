@@ -2482,6 +2482,28 @@ async fn profile_accelerator_parity_telemetry_delta_bypass_and_fallback() {
     assert!(oa_json["components"]["schemas"]["SnapshotOut"]["properties"]["acceleratedProfiles"].is_object());
     assert!(oa_json["components"]["schemas"]["SnapshotOut"]["properties"]["acceleratorBytes"].is_object());
 
+    // 4b. Verify accelerate_max_bytes = Some(0) cleanly disables accelerators (0 bytes) while keeping full query parity.
+    let mut zero_budget_cfg = Config::new("127.0.0.1:0".parse().unwrap(), snap_path.clone(), make_clients());
+    zero_budget_cfg.allow_anonymous = true;
+    zero_budget_cfg.snapshot_dir = dir.clone();
+    zero_budget_cfg.accelerate_profiles = vec!["default".to_string(), "custom_fast".to_string()];
+    zero_budget_cfg.accelerate_max_bytes = Some(0);
+    zero_budget_cfg.audit = AuditSink::Discard;
+    let zero_state = State::load(zero_budget_cfg).expect("load zero-budget state");
+    assert_eq!(zero_state.default_slot().loaded().accelerator_bytes, 0);
+    assert!(zero_state.default_slot().loaded().accelerators.is_empty());
+
+    // 4c. Verify a sub-footprint budget skips accelerators before allocating CSRs and never fails startup.
+    let mut tiny_budget_cfg = Config::new("127.0.0.1:0".parse().unwrap(), snap_path.clone(), make_clients());
+    tiny_budget_cfg.allow_anonymous = true;
+    tiny_budget_cfg.snapshot_dir = dir.clone();
+    tiny_budget_cfg.accelerate_profiles = vec!["default".to_string()];
+    tiny_budget_cfg.accelerate_max_bytes = Some(64);
+    tiny_budget_cfg.audit = AuditSink::Discard;
+    let tiny_state = State::load(tiny_budget_cfg).expect("load tiny-budget state");
+    assert_eq!(tiny_state.default_slot().loaded().accelerator_bytes, 0);
+    assert!(tiny_state.default_slot().loaded().accelerators.is_empty());
+
     // 5. Bit-for-bit parity on POST /paths/pair across default + named profile (with and without attrs).
     let pair_cases = vec![
         json!({ "source": "#5", "target": "#25", "maxHops": 6, "costCap": 25.0, "includeAttrs": true }),

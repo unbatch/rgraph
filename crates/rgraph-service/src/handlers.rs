@@ -2669,6 +2669,7 @@ async fn reload_impl(
             let dense_permits = st.config.effective_dense_permits();
             let results_budget = st.config.max_results_bytes;
             let mem_limit = st.memory_limit;
+            let accel_budget = st.remaining_accel_budget_excluding(&sl.name);
             let existing_total_hot = st.total_hot_bytes();
             let existing_max_nodes = st.max_node_count();
             let slot_for_check = Arc::clone(&sl);
@@ -2684,8 +2685,12 @@ async fn reload_impl(
                 let plan =
                     MemoryPlan::estimate_bytes(total_hot, max_nodes, sparse_permits, dense_permits, results_budget);
                 plan.check(mem_limit)?;
-                let (accelerators, accelerator_bytes) =
-                    build_accelerators(&slot_for_check.name, &snap, &slot_for_check.config.accelerate_profiles)?;
+                let (accelerators, accelerator_bytes) = build_accelerators(
+                    &slot_for_check.name,
+                    &snap,
+                    &slot_for_check.config.accelerate_profiles,
+                    accel_budget,
+                )?;
                 plan.with_accelerator_bytes(accelerator_bytes as u64).check(mem_limit)?;
                 snap.warm();
                 Ok(Arc::new(Loaded { snapshot: Arc::new(snap), path: safe_path, accelerators, accelerator_bytes }))
