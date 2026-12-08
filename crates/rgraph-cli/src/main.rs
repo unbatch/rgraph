@@ -116,8 +116,25 @@ fn main() {
         eprint!("{}", usage_text());
         std::process::exit(2);
     }
-    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if matches!(args[0].as_str(), "-h" | "--help") {
         print!("{}", usage_text());
+        return;
+    }
+    if args[0] == "help" {
+        if args.len() == 1 {
+            print!("{}", usage_text());
+            return;
+        }
+        let help_arg = vec!["--help".to_string()];
+        if let Err(err) = dispatch_subcommand(&args[1], &help_arg) {
+            eprintln!(
+                "error: {}",
+                match err {
+                    CliError::Usage(m) | CliError::Runtime(m) => m,
+                }
+            );
+            std::process::exit(2);
+        }
         return;
     }
     if matches!(args[0].as_str(), "-V" | "--version") {
@@ -125,27 +142,7 @@ fn main() {
         return;
     }
 
-    let res = match args[0].as_str() {
-        "generate" => cmd_generate(&args[1..]),
-        "import" => cmd_import(&args[1..]),
-        "refresh" => cmd_refresh(&args[1..]),
-        "inspect" => cmd_inspect(&args[1..]),
-        "node" => cmd_node(&args[1..]),
-        "find" => cmd_find(&args[1..]),
-        "path" => cmd_path(&args[1..]),
-        "yens" => cmd_yens(&args[1..]),
-        "shortest" => cmd_enumerate(&args[1..], true),
-        "pattern" => cmd_enumerate(&args[1..], false),
-        "expand" => cmd_expand(&args[1..]),
-        "cross" => cmd_cross(&args[1..]),
-        "reach" => cmd_reach(&args[1..]),
-        "meet" => cmd_meet(&args[1..]),
-        "cycles" => cmd_cycles(&args[1..]),
-        "ppr" => cmd_ppr(&args[1..]),
-        "components" => cmd_components(&args[1..]),
-        "bench" => cmd_bench(&args[1..]),
-        other => Err(CliError::usage(format!("unknown subcommand '{other}'. Run `rgraph --help` for usage."))),
-    };
+    let res = dispatch_subcommand(&args[0], &args[1..]);
 
     if let Err(err) = res {
         match err {
@@ -158,6 +155,30 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+fn dispatch_subcommand(cmd: &str, args: &[String]) -> CliResult {
+    match cmd {
+        "generate" => cmd_generate(args),
+        "import" => cmd_import(args),
+        "refresh" => cmd_refresh(args),
+        "inspect" => cmd_inspect(args),
+        "node" => cmd_node(args),
+        "find" => cmd_find(args),
+        "path" => cmd_path(args),
+        "yens" => cmd_yens(args),
+        "shortest" => cmd_enumerate(args, true),
+        "pattern" => cmd_enumerate(args, false),
+        "expand" => cmd_expand(args),
+        "cross" => cmd_cross(args),
+        "reach" => cmd_reach(args),
+        "meet" => cmd_meet(args),
+        "cycles" => cmd_cycles(args),
+        "ppr" => cmd_ppr(args),
+        "components" => cmd_components(args),
+        "bench" => cmd_bench(args),
+        other => Err(CliError::usage(format!("unknown subcommand '{other}'. Run `rgraph --help` for usage."))),
     }
 }
 
@@ -197,7 +218,25 @@ Run `rgraph <COMMAND> --help` for command-specific flags.
 }
 
 fn has_help(args: &[String]) -> bool {
-    args.iter().any(|a| a == "-h" || a == "--help")
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if a == "-h" || a == "--help" {
+            return true;
+        }
+    }
+    false
+}
+
+fn same_existing_path(a: &FsPath, b: &FsPath) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> CliResult<&'a str> {
@@ -936,6 +975,7 @@ fn cmd_refresh(args: &[String]) -> CliResult {
     let mut format: Option<String> = None;
     let mut pack_opts = PackOptions::default();
     let mut cfg = CsvImportConfig::default();
+    let mut delimiter_set = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -952,6 +992,7 @@ fn cmd_refresh(args: &[String]) -> CliResult {
                     return Err(CliError::usage("--delimiter must be a single ASCII character"));
                 }
                 cfg.delimiter = b[0];
+                delimiter_set = true;
             }
             other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
         }
@@ -960,11 +1001,18 @@ fn cmd_refresh(args: &[String]) -> CliResult {
     let edges_path = edges.ok_or_else(|| CliError::usage("missing required --edges"))?;
     let types_str = types_csv.ok_or_else(|| CliError::usage("missing required --types <T1,T2>"))?;
     let out_path = out.ok_or_else(|| CliError::usage("missing required --out"))?;
+    if cfg!(windows) && same_existing_path(&snap_path, &out_path) {
+        return Err(CliError::usage(
+            "cannot overwrite the input snapshot in place on Windows while it is memory-mapped; pass a distinct --out path",
+        ));
+    }
     let fmt = format.unwrap_or_else(|| detect_import_format(&edges_path).to_string());
     let is_jsonl = match fmt.as_str() {
         "csv" => false,
         "tsv" => {
-            cfg.delimiter = b'\t';
+            if !delimiter_set {
+                cfg.delimiter = b'\t';
+            }
             false
         }
         "jsonl" | "ndjson" => true,
@@ -1004,13 +1052,30 @@ fn cmd_inspect(args: &[String]) -> CliResult {
     let mut path: Option<PathBuf> = None;
     let mut verify = false;
     let mut as_json = false;
+    let mut positional_only = false;
     for a in args {
-        match a.as_str() {
-            "--verify" => verify = true,
-            "--json" => as_json = true,
-            s if s.starts_with('-') => return Err(CliError::usage(format!("unknown flag '{s}'"))),
-            s => path = Some(PathBuf::from(s)),
+        if !positional_only && a == "--" {
+            positional_only = true;
+            continue;
         }
+        if !positional_only {
+            match a.as_str() {
+                "--verify" => {
+                    verify = true;
+                    continue;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                s if s.starts_with('-') => return Err(CliError::usage(format!("unknown flag '{s}'"))),
+                _ => {}
+            }
+        }
+        if path.is_some() {
+            return Err(CliError::usage(format!("unexpected extra argument '{a}'")));
+        }
+        path = Some(PathBuf::from(a));
     }
     let path = path.ok_or_else(|| CliError::usage("missing snapshot path"))?;
     let t0 = Instant::now();
@@ -1076,6 +1141,7 @@ fn cmd_node(args: &[String]) -> CliResult {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn cmd_find(args: &[String]) -> CliResult {
     const USAGE: &str =
         "USAGE: rgraph find <snapshot.rgraph> [query] [--label L] [--limit N] [--top-degree] [--attrs] [--json]";
@@ -1086,32 +1152,65 @@ fn cmd_find(args: &[String]) -> CliResult {
     if args.is_empty() {
         return Err(CliError::usage(USAGE));
     }
-    let snap_path = PathBuf::from(&args[0]);
+    let mut snap_path: Option<PathBuf> = None;
     let mut query: Option<String> = None;
     let mut label_name: Option<String> = None;
     let mut limit = 20usize;
     let mut top_degree = false;
     let mut include_attrs = false;
     let mut as_json = false;
+    let mut positional_only = false;
 
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--label" => label_name = Some(next_val(args, &mut i, "--label")?.to_string()),
-            "--limit" => limit = parse_arg(next_val(args, &mut i, "--limit")?, "--limit")?,
-            "--top-degree" => top_degree = true,
-            "--attrs" => include_attrs = true,
-            "--json" => as_json = true,
-            other if other.starts_with('-') => return Err(CliError::usage(format!("unknown flag '{other}'"))),
-            positional => {
-                if query.is_some() {
-                    return Err(CliError::usage(format!("unexpected extra argument '{positional}'")));
+        if !positional_only && args[i] == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+        if !positional_only {
+            match args[i].as_str() {
+                "--label" => {
+                    label_name = Some(next_val(args, &mut i, "--label")?.to_string());
+                    i += 1;
+                    continue;
                 }
-                query = Some(positional.to_string());
+                "--limit" => {
+                    limit = parse_arg(next_val(args, &mut i, "--limit")?, "--limit")?;
+                    i += 1;
+                    continue;
+                }
+                "--top-degree" => {
+                    top_degree = true;
+                    i += 1;
+                    continue;
+                }
+                "--attrs" => {
+                    include_attrs = true;
+                    i += 1;
+                    continue;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => return Err(CliError::usage(format!("unknown flag '{other}'"))),
+                _ => {}
             }
+        }
+        let positional = &args[i];
+        if snap_path.is_none() {
+            snap_path = Some(PathBuf::from(positional));
+        } else if query.is_none() {
+            query = Some(positional.clone());
+        } else {
+            return Err(CliError::usage(format!("unexpected extra argument '{positional}'")));
         }
         i += 1;
     }
+    let snap_path = snap_path.ok_or_else(|| CliError::usage(USAGE))?;
+    let effective_limit = if limit == 0 { 20 } else { limit };
 
     let snap = open_snapshot(&snap_path).map_err(|e| CliError::runtime(format!("{}: {e}", snap_path.display())))?;
     let engine = QueryEngine::new(&snap);
@@ -1119,16 +1218,16 @@ fn cmd_find(args: &[String]) -> CliResult {
     let t0 = Instant::now();
     let ids = if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         engine
-            .search_nodes(q, label_name.as_deref(), limit, top_degree, CancelToken::none())
+            .search_nodes(q, label_name.as_deref(), effective_limit, top_degree, CancelToken::none())
             .map_err(CliError::from_engine)?
     } else {
         let label_filter = match label_name.as_deref() {
             Some(name) => Some(
-                snap.schema.label_by_name(name).ok_or_else(|| CliError::runtime(format!("unknown label '{name}'")))?,
+                snap.schema.label_by_name(name).ok_or_else(|| CliError::usage(format!("unknown label '{name}'")))?,
             ),
             None => None,
         };
-        snap.top_degree_nodes(label_filter, limit)
+        snap.top_degree_nodes(label_filter, effective_limit)
     };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1465,8 +1564,9 @@ fn cmd_expand(args: &[String]) -> CliResult {
         OutputFormat::Mermaid => print!("{}", neighbourhood_to_mermaid(&snap, &n)),
         OutputFormat::Text => {
             println!(
-                "Neighbourhood of {} (depth={depth}, limit={limit}): {} nodes, {} edges, truncated={}, hubs_held={} ({elapsed_ms:.3} ms)",
+                "Neighbourhood of {} (depth={depth}, limit={}): {} nodes, {} edges, truncated={}, hubs_held={} ({elapsed_ms:.3} ms)",
                 snap.display_node(node),
+                limit.max(1),
                 n.nodes.len(),
                 n.edges.len(),
                 n.truncated,
@@ -1872,7 +1972,7 @@ fn cmd_meet(args: &[String]) -> CliResult {
         println!(
             "Meet across {} seeds (min_seeds={}, hops={}, cap={}): {} bridges ({elapsed_ms:.3} ms)",
             seeds.len(),
-            spec.min_seeds.unwrap_or(2),
+            spec.min_seeds.unwrap_or(2).max(2),
             resolved.max_hops,
             resolved.cost_cap,
             res.bridges.len()

@@ -16,9 +16,9 @@ fn find_git_dir() -> Option<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=RGRAPH_GIT_SHA");
-    println!("cargo:rerun-if-env-changed=CI_COMMIT_SHORT_SHA");
 
-    if let Some(git_dir) = find_git_dir() {
+    let git_dir = find_git_dir();
+    if let Some(ref git_dir) = git_dir {
         let head_path = git_dir.join("HEAD");
         println!("cargo:rerun-if-changed={}", head_path.display());
         if let Ok(head) = fs::read_to_string(&head_path)
@@ -34,8 +34,8 @@ fn main() {
     let sha = env::var("RGRAPH_GIT_SHA")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| env::var("CI_COMMIT_SHORT_SHA").ok().filter(|s| !s.trim().is_empty()))
         .or_else(|| {
+            git_dir.as_ref()?;
             Command::new("git")
                 .args(["rev-parse", "--short=12", "HEAD"])
                 .output()

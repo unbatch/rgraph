@@ -112,6 +112,13 @@ pub trait HopFilter: Copy + Sync {
     /// Return `true` if traversing `arc` from `u` to `v` (of `edge_type`, `forward`) is allowed.
     fn allow_hop(&self, graph: &Graph, u: NodeId, v: NodeId, arc: usize, edge_type: EdgeTypeId, forward: bool) -> bool;
 
+    /// Return `true` if `v` satisfies any node-level predicates (used by undirected component
+    /// scans so both endpoints of an edge are checked symmetrically).
+    #[inline]
+    fn allow_node(&self, _graph: &Graph, _v: NodeId) -> bool {
+        true
+    }
+
     /// Return `true` if traversing a [`DeltaOverlay`] edge from `u` to `v` is allowed.
     #[inline]
     fn allow_delta_hop(
@@ -1790,6 +1797,53 @@ impl<'a, F: HopFilter> View<'a, F> {
         let t = code & TYPE_MASK;
         let is_fwd = (code & FORWARD) != 0;
         self.hop_rules_and_filter_allowed(u, v, arc, t, is_fwd, u_is_source, v_is_terminal)
+    }
+
+    /// Check whether node `v` passes label and node-level [`HopFilter`] predicates for weakly
+    /// connected components.
+    #[must_use]
+    #[inline]
+    pub(crate) fn component_node_allowed(&self, v: NodeId) -> bool {
+        (!self.has_label_filter() || self.is_label_allowed(self.g.label(v))) && self.filter.allow_node(self.g, v)
+    }
+
+    /// Check whether base CSR arc `u -> v` participates in weakly connected components.
+    ///
+    /// Consistently ignores traversal direction and `mass_limits` relay rules regardless of whether
+    /// a label mask or [`HopFilter`] is attached, while enforcing edge-type masks, delta tombstones,
+    /// symmetric node predicates on `v`, and arc-level [`HopFilter`] predicates.
+    #[must_use]
+    #[inline]
+    pub(crate) fn component_arc_allowed(&self, u: NodeId, v: NodeId, arc: usize) -> bool {
+        let code = self.g.etype[arc];
+        let t = code & TYPE_MASK;
+        if (self.allowed_types & (1u64 << t)) == 0 {
+            return false;
+        }
+        let is_fwd = (code & FORWARD) != 0;
+        if let Some(d) = self.delta
+            && d.is_base_arc_deleted(u, v, t, is_fwd)
+        {
+            return false;
+        }
+        if !self.component_node_allowed(v) {
+            return false;
+        }
+        self.filter.allow_hop(self.g, u, v, arc, t, is_fwd)
+    }
+
+    /// Check whether a [`DeltaOverlay`] half-arc participates in weakly connected components.
+    #[must_use]
+    #[inline]
+    pub(crate) fn component_delta_arc_allowed(&self, u: NodeId, darc: &crate::delta::DeltaArc) -> bool {
+        let t = darc.edge_type();
+        if (self.allowed_types & (1u64 << t)) == 0 {
+            return false;
+        }
+        if !self.component_node_allowed(darc.target) {
+            return false;
+        }
+        self.filter.allow_delta_hop(self.g, u, darc.target, t, darc.is_forward(), darc.timestamp, darc.amount)
     }
 
     /// Check whether traversing `u -> v` (the reverse of stored `arc_vu` located at `v`) is

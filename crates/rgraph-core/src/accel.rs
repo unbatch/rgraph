@@ -1289,6 +1289,18 @@ impl ProfileAccelerator {
         self.has_exempt_arcs
     }
 
+    /// Returns `true` if this accelerator matches `graph` and `profile` structurally and can serve
+    /// exact queries for them.
+    #[must_use]
+    pub fn matches_profile(&self, graph: &Graph, profile: &Profile) -> bool {
+        self.node_count == graph.node_count()
+            && self.allowed_types == profile.allowed_types
+            && self.direction == profile.direction
+            && self.hub_threshold == profile.hub_threshold
+            && self.exempt_endpoints == profile.exempt_endpoints
+            && self.rules == HopRules::from_profile(profile)
+    }
+
     /// Exact resident heap bytes of the projected CSR offsets, arcs, hub bitset, and exempt tables.
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
@@ -1364,17 +1376,22 @@ impl ProfileAccelerator {
         max_hops: u8,
         cancel: CancelToken<'_>,
     ) -> (Option<Path>, SearchStats) {
-        if (source as usize) >= self.node_count || (target as usize) >= self.node_count {
-            return (None, SearchStats::default());
-        }
-        if source == target {
-            return (Some(Path { nodes: vec![source], hops: Vec::new(), cost: 0.0 }), SearchStats::default());
-        }
-        if max_hops == 0 || cost_cap.is_nan() || cost_cap <= 0.0 {
+        if base_graph.node_count() != self.node_count
+            || (source as usize) >= self.node_count
+            || (target as usize) >= self.node_count
+            || cost_cap.is_nan()
+            || cost_cap <= 0.0
+        {
             return (None, SearchStats::default());
         }
         if cancel.is_cancelled() {
             return (None, SearchStats { cancelled: true, ..SearchStats::default() });
+        }
+        if source == target {
+            return (Some(Path { nodes: vec![source], hops: Vec::new(), cost: 0.0 }), SearchStats::default());
+        }
+        if max_hops == 0 {
+            return (None, SearchStats::default());
         }
         if max_hops == 1 {
             return self.pair_one_hop(base_graph, filter, source, target, cost_cap);
@@ -2292,7 +2309,7 @@ impl ProfileAccelerator {
 
     /// Reconstruct exact [`Hop`] list and exact `f64` cost for `nodes` against `base_graph`.
     fn reconstruct_exact_path<F: HopFilter>(&self, base_graph: &Graph, filter: F, nodes: &[NodeId]) -> Option<Path> {
-        if nodes.len() < 2 {
+        if nodes.len() < 2 || base_graph.node_count() != self.node_count {
             return None;
         }
         let gv = base_graph

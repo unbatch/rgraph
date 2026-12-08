@@ -9,9 +9,10 @@ use std::path::Path;
 
 use arrow_array::RecordBatch;
 use arrow_array::array::{
-    Array, BooleanArray, DictionaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-    LargeStringArray, StringArray, StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, BooleanArray, Date32Array, Date64Array, Decimal128Array, DictionaryArray, Float16Array, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, StringArray, StringViewArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_array::types::{
     ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
@@ -88,11 +89,16 @@ fn dict_cell_as_attr<K: ArrowDictionaryKeyType>(
     cell_as_attr(dict.values().as_ref(), key_idx, force_str)
 }
 
+fn decimal128_to_f64(raw: i128, scale: i8) -> f64 {
+    (raw as f64) / 10f64.powi(i32::from(scale))
+}
+
 fn cell_as_string(col: &dyn Array, row: usize) -> io::Result<Option<String>> {
     if col.is_null(row) {
         return Ok(None);
     }
     match col.data_type() {
+        DataType::Null => Ok(None),
         DataType::Utf8 => {
             let a = col.as_any().downcast_ref::<StringArray>().unwrap();
             Ok(Some(a.value(row).to_string()))
@@ -145,9 +151,25 @@ fn cell_as_string(col: &dyn Array, row: usize) -> io::Result<Option<String>> {
             let a = col.as_any().downcast_ref::<Float32Array>().unwrap();
             Ok(Some(a.value(row).to_string()))
         }
+        DataType::Float16 => {
+            let a = col.as_any().downcast_ref::<Float16Array>().unwrap();
+            Ok(Some(a.value(row).to_f64().to_string()))
+        }
+        DataType::Decimal128(_, scale) => {
+            let a = col.as_any().downcast_ref::<Decimal128Array>().unwrap();
+            Ok(Some(decimal128_to_f64(a.value(row), *scale).to_string()))
+        }
         DataType::Boolean => {
             let a = col.as_any().downcast_ref::<BooleanArray>().unwrap();
             Ok(Some(if a.value(row) { "true".to_string() } else { "false".to_string() }))
+        }
+        DataType::Date32 => {
+            let days = i64::from(col.as_any().downcast_ref::<Date32Array>().unwrap().value(row));
+            Ok(Some((days * 86_400).to_string()))
+        }
+        DataType::Date64 => {
+            let ms = col.as_any().downcast_ref::<Date64Array>().unwrap().value(row);
+            Ok(Some(ms.div_euclid(1_000).to_string()))
         }
         DataType::Timestamp(unit, _) => {
             let secs = timestamp_cell_as_secs(col, row, *unit);
@@ -176,8 +198,14 @@ fn cell_as_f64(col: &dyn Array, row: usize) -> io::Result<Option<f64>> {
         return Ok(None);
     }
     match col.data_type() {
+        DataType::Null => Ok(None),
         DataType::Float64 => Ok(Some(col.as_any().downcast_ref::<Float64Array>().unwrap().value(row))),
         DataType::Float32 => Ok(Some(f64::from(col.as_any().downcast_ref::<Float32Array>().unwrap().value(row)))),
+        DataType::Float16 => Ok(Some(col.as_any().downcast_ref::<Float16Array>().unwrap().value(row).to_f64())),
+        DataType::Decimal128(_, scale) => {
+            let raw = col.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row);
+            Ok(Some(decimal128_to_f64(raw, *scale)))
+        }
         DataType::Int64 => Ok(Some(col.as_any().downcast_ref::<Int64Array>().unwrap().value(row) as f64)),
         DataType::Int32 => Ok(Some(f64::from(col.as_any().downcast_ref::<Int32Array>().unwrap().value(row)))),
         DataType::Int16 => Ok(Some(f64::from(col.as_any().downcast_ref::<Int16Array>().unwrap().value(row)))),
@@ -217,6 +245,7 @@ fn cell_as_attr(col: &dyn Array, row: usize, force_str: bool) -> io::Result<Opti
         return Ok((!trimmed.is_empty()).then(|| AttrValue::String(trimmed.to_string())));
     }
     match col.data_type() {
+        DataType::Null => Ok(None),
         DataType::Utf8 => {
             let v = col.as_any().downcast_ref::<StringArray>().unwrap().value(row).trim();
             Ok((!v.is_empty()).then(|| AttrValue::String(v.to_string())))
@@ -263,7 +292,23 @@ fn cell_as_attr(col: &dyn Array, row: usize, force_str: bool) -> io::Result<Opti
             let v = f64::from(col.as_any().downcast_ref::<Float32Array>().unwrap().value(row));
             Ok(v.is_finite().then_some(AttrValue::Float(v)))
         }
+        DataType::Float16 => {
+            let v = col.as_any().downcast_ref::<Float16Array>().unwrap().value(row).to_f64();
+            Ok(v.is_finite().then_some(AttrValue::Float(v)))
+        }
+        DataType::Decimal128(_, scale) => {
+            let v = decimal128_to_f64(col.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row), *scale);
+            Ok(v.is_finite().then_some(AttrValue::Float(v)))
+        }
         DataType::Boolean => Ok(Some(AttrValue::Bool(col.as_any().downcast_ref::<BooleanArray>().unwrap().value(row)))),
+        DataType::Date32 => {
+            let days = i64::from(col.as_any().downcast_ref::<Date32Array>().unwrap().value(row));
+            Ok(Some(AttrValue::Int(days * 86_400)))
+        }
+        DataType::Date64 => {
+            let ms = col.as_any().downcast_ref::<Date64Array>().unwrap().value(row);
+            Ok(Some(AttrValue::Int(ms.div_euclid(1_000))))
+        }
         DataType::Timestamp(unit, _) => Ok(Some(AttrValue::Int(timestamp_cell_as_secs(col, row, *unit)))),
         DataType::Dictionary(key_dt, _) => match key_dt.as_ref() {
             DataType::Int8 => dict_cell_as_attr::<Int8Type>(col, row, force_str),

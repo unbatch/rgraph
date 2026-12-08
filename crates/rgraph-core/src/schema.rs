@@ -325,6 +325,12 @@ impl Schema {
         if profile.name.is_empty() {
             return Err(io::Error::new(ErrorKind::InvalidInput, "profile name cannot be empty"));
         }
+        if profile.max_hops == 0 {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "profile max_hops must be >= 1"));
+        }
+        if !profile.default_cost_cap.is_finite() || profile.default_cost_cap <= 0.0 {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "profile default_cost_cap must be finite and > 0.0"));
+        }
         if self.profile_by_name(&profile.name).is_some() {
             return Err(io::Error::new(ErrorKind::InvalidInput, format!("duplicate profile name: {}", profile.name)));
         }
@@ -993,6 +999,10 @@ impl Schema {
             });
         }
 
+        if !bytes.is_empty() {
+            return Err(io::Error::new(ErrorKind::InvalidData, "trailing bytes in embedded schema blob"));
+        }
+
         let schema = Self { degree_penalty_alpha, tie_break_eps, labels, edge_types, profiles };
         schema.validate()?;
         Ok(schema)
@@ -1007,7 +1017,12 @@ fn format_toml_string(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
             other => out.push(other),
         }
     }

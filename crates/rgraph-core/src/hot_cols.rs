@@ -608,6 +608,13 @@ impl<'a> EdgePredicate<'a> {
                 return false;
             }
         }
+        self.allows_node_builtin(graph, v)
+    }
+
+    /// Evaluate built-in node-scoped predicates (`allowed_node_codes`, `min/max_node_score`) on `v`.
+    #[must_use]
+    #[inline]
+    fn allows_node_builtin(&self, graph: &Graph, v: NodeId) -> bool {
         if let Some(codes) = self.allowed_node_codes {
             let code = graph.node_hot_code(v);
             if !codes.contains(&code) {
@@ -631,10 +638,30 @@ impl<'a> EdgePredicate<'a> {
         }
         true
     }
+
+    /// Evaluate all node-scoped predicates (built-in and `HotColScope::Node` named columns) on `v`.
+    #[must_use]
+    #[inline]
+    pub fn allows_node(&self, graph: &Graph, v: NodeId) -> bool {
+        if !self.allows_node_builtin(graph, v) {
+            return false;
+        }
+        for np in self.named {
+            if np.scope == HotColScope::Node && !np.matches(graph, v, None) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl HopFilter for EdgePredicate<'_> {
     const IS_NOOP: bool = false;
+
+    #[inline]
+    fn allow_node(&self, graph: &Graph, v: NodeId) -> bool {
+        self.allows_node(graph, v)
+    }
 
     #[inline]
     fn allow_hop(

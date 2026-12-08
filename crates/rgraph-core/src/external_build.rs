@@ -287,12 +287,13 @@ impl ChunkedStringDictBuilder {
         }
         let run_idx = self.run_paths.len();
         let count = self.cur_map.len();
+        let path = self.work_dir.join(format!("{}_dict_run_{run_idx}.bin", self.prefix));
+        let mut w = BufWriter::with_capacity(IO_BUF_BYTES, File::create(&path)?);
+
         let mut pairs: Vec<(String, u32)> = self.cur_map.drain().collect();
         self.cur_bytes = 0;
         pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-        let path = self.work_dir.join(format!("{}_dict_run_{run_idx}.bin", self.prefix));
-        let mut w = BufWriter::with_capacity(IO_BUF_BYTES, File::create(&path)?);
         let run_id_u32 = run_idx as u32;
         for (s, local_id) in pairs {
             write_dict_entry(&mut w, &s, run_id_u32, local_id)?;
@@ -1341,6 +1342,12 @@ impl std::fmt::Debug for ExternalCsrBuilder {
 impl ExternalCsrBuilder {
     /// Create a new disk-spilling CSR + attribute builder for a graph with `node_count` nodes.
     pub fn new(node_count: usize, cfg: ExternalBuildConfig) -> io::Result<Self> {
+        if node_count >= NodeId::MAX as usize {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("node_count {node_count} exceeds maximum supported {}", NodeId::MAX as usize - 1),
+            ));
+        }
         let guard = SpillDirGuard::create(&cfg.spill_dir)?;
         let budget = cfg.effective_budget();
         let num_parts = if node_count == 0 { 1 } else { cfg.partitions.max(1).min(node_count).min(256) };
@@ -1404,6 +1411,12 @@ impl ExternalCsrBuilder {
                 format!("edge ({u}, {v}) out of bounds for node_count={}", self.node_count),
             ));
         }
+        if usize::from(edge_type) >= crate::schema::MAX_EDGE_TYPES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("edge_type {edge_type} exceeds maximum {}", crate::schema::MAX_EDGE_TYPES - 1),
+            ));
+        }
         let w = match weight {
             Some(val) => {
                 if !val.is_finite() || val <= 0.0 {
@@ -1444,6 +1457,12 @@ impl ExternalCsrBuilder {
 
     /// Record a columnar node attribute (spilled via chunked string dictionary when budget fills).
     pub fn push_node_attr(&mut self, node: NodeId, key: &str, value: &AttrValue) -> io::Result<()> {
+        if (node as usize) >= self.node_count {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("node attribute id {node} out of bounds for node_count={}", self.node_count),
+            ));
+        }
         self.node_attrs.push(node, key, value)
     }
 
@@ -1456,6 +1475,18 @@ impl ExternalCsrBuilder {
         key: &str,
         value: &AttrValue,
     ) -> io::Result<()> {
+        if (src as usize) >= self.node_count || (dst as usize) >= self.node_count {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("edge attribute endpoints ({src}, {dst}) out of bounds for node_count={}", self.node_count),
+            ));
+        }
+        if usize::from(edge_type) >= crate::schema::MAX_EDGE_TYPES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("edge attribute edge_type {edge_type} exceeds maximum {}", crate::schema::MAX_EDGE_TYPES - 1),
+            ));
+        }
         self.edge_attrs.push(src, dst, edge_type, key, value)
     }
 

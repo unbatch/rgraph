@@ -620,3 +620,139 @@ fn csv_bom_and_malformed_jsonl_unicode_escape_handled_safely() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn searcher_grows_safely_and_pair_with_accel_validates_profile() {
+    let mut s = Schema::new(0.0);
+    let lbl = s.add_label("N", false).unwrap();
+    let e0 = s.add_edge_type("A", 1.0, false).unwrap();
+    let e1 = s.add_edge_type("B", 1.0, false).unwrap();
+    s.add_profile(Profile {
+        name: "only_a".into(),
+        allowed_types: 1u64 << e0,
+        direction: Direction::Undirected,
+        hub_threshold: 100,
+        max_hops: 4,
+        default_cost_cap: 10.0,
+        exempt_endpoints: true,
+        mass_limits: std::collections::BTreeMap::new(),
+    })
+    .unwrap();
+    s.add_profile(Profile {
+        name: "only_b".into(),
+        allowed_types: 1u64 << e1,
+        direction: Direction::Undirected,
+        hub_threshold: 100,
+        max_hops: 4,
+        default_cost_cap: 10.0,
+        exempt_endpoints: true,
+        mass_limits: std::collections::BTreeMap::new(),
+    })
+    .unwrap();
+
+    // 0 -[A]- 2 -[A]- 1, and 0 -[B]- 3 -[B]- 4 -[B]- 1
+    let g = build_csr(
+        &s,
+        5,
+        vec![lbl; 5],
+        &[(0, 2, e0, None), (2, 1, e0, None), (0, 3, e1, None), (3, 4, e1, None), (4, 1, e1, None)],
+        None,
+    );
+    let snap = Snapshot::from_parts(
+        s,
+        Provenance { node_count: 5, edge_count: 5, created_at: 0, dataset: "accel_guard".into() },
+        g,
+        NodeAttrsBuilder::new().finish(),
+        EdgeAttrsBuilder::new().finish(),
+        &["n0".into(), "n1".into(), "n2".into(), "n3".into(), "n4".into()],
+        &[],
+    );
+
+    // Searcher initially sized smaller than graph (capacity 2 for 5-node graph) must grow safely.
+    let mut small_searcher = Searcher::new(2);
+    let view_b = snap.view_profile("only_b").unwrap();
+    small_searcher.run_to(view_b, 0, 1, 10.0, 4, rgraph_core::Mask::default());
+    let p_b = small_searcher.path(view_b, 1).expect("path via only_b");
+    assert_eq!(p_b.nodes, vec![0, 3, 4, 1]);
+
+    // Accelerator built for `only_a` must NOT be used when querying `only_b`.
+    let acc_a = rgraph_core::ProfileAccelerator::build(&snap.graph, snap.schema.profile_by_name("only_a").unwrap());
+    let mut scratch = rgraph_core::AccelScratch::new();
+    let engine = rgraph_core::QueryEngine::new(&snap);
+    let spec_b = rgraph_core::QuerySpec { profile: Some("only_b".into()), ..Default::default() };
+    let (res, _) = engine
+        .pair_with_accel(
+            &mut small_searcher,
+            Some(&acc_a),
+            Some(&mut scratch),
+            0,
+            1,
+            &spec_b,
+            rgraph_core::CancelToken::none(),
+        )
+        .expect("pair_with_accel");
+    assert_eq!(res.expect("fallback path on only_b").nodes, vec![0, 3, 4, 1]);
+}
+
+#[test]
+fn components_checks_node_predicates_symmetrically_and_ignores_direction() {
+    use rgraph_core::components::compute;
+    use rgraph_core::graph::build_csr_with_hot_cols;
+    use rgraph_core::hot_cols::EdgePredicate;
+
+    let mut s = Schema::new(0.0);
+    let lbl = s.add_label("N", false).unwrap();
+    let e = s.add_edge_type("WIRE", 1.0, true).unwrap();
+    // 0 -> 1 -> 2, node scores: [0.1, 0.9, 0.9]
+    let g = build_csr_with_hot_cols(
+        &s,
+        3,
+        vec![lbl; 3],
+        &[(0, 1, e, None), (1, 2, e, None)],
+        None,
+        None,
+        None,
+        None,
+        Some(vec![0.1f32, 0.9, 0.9]),
+    );
+    let pred = EdgePredicate::new().with_min_node_score(0.5);
+    // Outgoing direction must still compute weakly connected components over eligible nodes {1, 2},
+    // and node 0 (score 0.1 < 0.5) must NOT union with node 1!
+    let cc = compute(g.view(s.all_edge_types_mask(), u32::MAX, Direction::Outgoing).with_filter(pred));
+    assert!(!cc.connected(0, 1));
+    assert!(cc.connected(1, 2));
+    assert_eq!(cc.count(), 2);
+}
+
+#[test]
+fn open_snapshot_from_vec_and_strict_json_validation() {
+    let mut s = Schema::new(0.0);
+    let lbl = s.add_label("N", false).unwrap();
+    let e = s.add_edge_type("E", 1.0, false).unwrap();
+    let g = build_csr(&s, 2, vec![lbl; 2], &[(0, 1, e, None)], None);
+    let snap = Snapshot::from_parts(
+        s,
+        Provenance { node_count: 2, edge_count: 1, created_at: 0, dataset: "vec_open".into() },
+        g,
+        NodeAttrsBuilder::new().finish(),
+        EdgeAttrsBuilder::new().finish(),
+        &["a".into(), "b".into()],
+        &[],
+    );
+    let raw = rgraph_core::pack::write_snapshot_to_vec(&snap).unwrap();
+    let loaded = rgraph_core::open_snapshot_from_vec(raw, true).unwrap();
+    assert_eq!(loaded.graph.node_count(), 2);
+    assert_eq!(loaded.resolve_ref("a"), Some(0));
+
+    // Strict JSON parser checks.
+    assert!(rgraph_core::QuerySpec::from_json(Some("{\"maxHops\":+5}")).is_err());
+    assert!(rgraph_core::QuerySpec::from_json(Some("{\"costCap\":.5}")).is_err());
+    assert!(rgraph_core::QuerySpec::from_json(Some("{\"profile\":\"bad\x01name\"}")).is_err());
+    assert!(rgraph_core::QuerySpec::from_json(Some("{\"direction\":\"forward\"}")).is_ok());
+
+    // min_hops > max_hops must be rejected on enumerate and cycles.
+    let engine = rgraph_core::QueryEngine::new(&loaded);
+    let bad = rgraph_core::QuerySpec { min_hops: Some(4), max_hops: Some(2), ..Default::default() };
+    assert!(engine.enumerate(0, 1, false, &bad, rgraph_core::CancelToken::none()).is_err());
+    assert!(engine.cycles(0, &bad, rgraph_core::CancelToken::none()).is_err());
+}

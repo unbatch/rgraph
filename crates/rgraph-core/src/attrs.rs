@@ -111,8 +111,8 @@ impl StringDict {
         if i + 1 >= self.off.len() {
             return None;
         }
-        let start = self.off[i] as usize;
-        let end = self.off[i + 1] as usize;
+        let start = usize::try_from(self.off[i]).ok()?;
+        let end = usize::try_from(self.off[i + 1]).ok()?;
         if end > self.blob.len() || start > end {
             return None;
         }
@@ -605,7 +605,9 @@ fn encode_value(dict: &mut StringDictBuilder, value: &AttrValue) -> (u8, u64) {
 
 fn decode_value(dict: &StringDict, tag: u8, raw: u64) -> Option<AttrValue> {
     match ValueTag::from_u8(tag)? {
-        ValueTag::String => dict.get(raw as u32).map(|s| AttrValue::String(s.to_string())),
+        ValueTag::String => {
+            u32::try_from(raw).ok().and_then(|id| dict.get(id)).map(|s| AttrValue::String(s.to_string()))
+        }
         ValueTag::Int => Some(AttrValue::Int(raw.cast_signed())),
         ValueTag::Float => Some(AttrValue::Float(f64::from_bits(raw))),
         ValueTag::Bool => Some(AttrValue::Bool(raw != 0)),

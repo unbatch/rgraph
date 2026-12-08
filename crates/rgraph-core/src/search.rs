@@ -1002,7 +1002,10 @@ impl Searcher {
         let cap = if node_count == 0 {
             16
         } else {
-            let doubled = node_count.next_power_of_two().saturating_mul(2);
+            let doubled = match node_count.checked_next_power_of_two() {
+                Some(p) => p.saturating_mul(2),
+                None => SPARSE_MAX_CAP,
+            };
             if doubled < 16 {
                 16
             } else if doubled > SPARSE_MAX_CAP {
@@ -1872,7 +1875,10 @@ impl Searcher {
         self.source = source;
         let mut stats = SearchStats { settled: 1, ..SearchStats::default() };
 
-        let node_count = gv.node_count().min(self.n);
+        let node_count = gv.node_count();
+        if node_count > self.n {
+            self.n = node_count;
+        }
         if (source as usize) >= node_count || mask.bans_node(source) {
             return SearchStats::default();
         }
@@ -1885,8 +1891,12 @@ impl Searcher {
         }
 
         if self.sparse_max_cap >= 16 && self.n > 0 && self.n < EMPTY_SLOT as usize {
-            let init_cap =
-                self.n.next_power_of_two().saturating_mul(2).clamp(16, SPARSE_INIT_CAP).min(self.sparse_max_cap);
+            let init_cap = self
+                .n
+                .checked_next_power_of_two()
+                .map_or(SPARSE_INIT_CAP, |p| p.saturating_mul(2))
+                .clamp(16, SPARSE_INIT_CAP)
+                .min(self.sparse_max_cap);
             if self.sparse.len() < init_cap {
                 self.sparse.resize(init_cap, SparseSlot::EMPTY);
             }

@@ -26,7 +26,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, ErrorKind, Read, Write};
+use std::io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -388,7 +388,10 @@ pub fn write_snapshot_with_options(snapshot: &Snapshot, path: &Path, opts: PackO
 
     match result {
         Ok(total_bytes) => {
-            fs::rename(&tmp_path, path)?;
+            if let Err(e) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
             Ok(total_bytes)
         }
         Err(e) => {
@@ -671,7 +674,10 @@ pub(crate) fn write_streaming_snapshot(
 
     match result {
         Ok(total_bytes) => {
-            fs::rename(&tmp_path, out_path)?;
+            if let Err(e) = fs::rename(&tmp_path, out_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
             Ok(total_bytes)
         }
         Err(e) => {
@@ -867,6 +873,7 @@ enum Backing<'a> {
     #[cfg(feature = "mmap")]
     Map(&'a Arc<Mmap>),
     Shared(&'a Arc<[u8]>),
+    SharedVec(&'a Arc<Vec<u8>>),
 }
 
 impl<'a> Backing<'a> {
@@ -875,6 +882,7 @@ impl<'a> Backing<'a> {
             #[cfg(feature = "mmap")]
             Self::Map(m) => m,
             Self::Shared(b) => b,
+            Self::SharedVec(b) => b.as_slice(),
         }
     }
 
@@ -887,6 +895,7 @@ impl<'a> Backing<'a> {
             #[cfg(feature = "mmap")]
             Self::Map(m) => Region::mapped(Arc::clone(m), offset, len),
             Self::Shared(b) => Region::from_shared_slice(Arc::clone(b), offset, len),
+            Self::SharedVec(b) => Region::from_shared_vec(Arc::clone(b), offset, len),
         }
     }
 
@@ -910,13 +919,14 @@ impl<'a> Backing<'a> {
 ///
 /// The header + section directory integrity checksum is always verified.
 /// When compiled without the `mmap` feature, reads the file into a shared byte buffer instead.
-pub fn open_snapshot(path: &Path) -> io::Result<Snapshot> {
+pub fn open_snapshot(path: impl AsRef<Path>) -> io::Result<Snapshot> {
     open_snapshot_verified(path, false)
 }
 
 /// Map an `RGRAPH01` snapshot file zero-copy from disk, optionally verifying section
 /// checksums (CRC32C or FNV-1a) and full CSR/index/attribute structural integrity.
-pub fn open_snapshot_verified(path: &Path, verify_checksums: bool) -> io::Result<Snapshot> {
+pub fn open_snapshot_verified(path: impl AsRef<Path>, verify_checksums: bool) -> io::Result<Snapshot> {
+    let path = path.as_ref();
     #[cfg(feature = "mmap")]
     {
         let file = File::open(path)?;
@@ -935,8 +945,8 @@ pub fn open_snapshot_verified(path: &Path, verify_checksums: bool) -> io::Result
     }
     #[cfg(not(feature = "mmap"))]
     {
-        let bytes: Arc<[u8]> = fs::read(path)?.into();
-        open_snapshot_from_bytes(bytes, verify_checksums)
+        let bytes = fs::read(path)?;
+        open_snapshot_from_vec(bytes, verify_checksums)
     }
 }
 
@@ -949,6 +959,22 @@ pub fn open_snapshot_from_bytes(bytes: Arc<[u8]>, verify: bool) -> io::Result<Sn
     let parsed = parse_header(&bytes)?;
     load_snapshot_from_backing(
         Backing::Shared(&bytes),
+        parsed.format_version,
+        parsed.header_flags,
+        parsed.provenance,
+        &parsed.sections,
+        verify,
+    )
+}
+
+/// Open an `RGRAPH01` snapshot directly from an owned `Vec<u8>` without copying the underlying
+/// buffer into an `Arc<[u8]>`, avoiding a 2x peak memory spike on memory-constrained targets
+/// such as `wasm32-unknown-unknown`.
+pub fn open_snapshot_from_vec(bytes: Vec<u8>, verify: bool) -> io::Result<Snapshot> {
+    let shared = Arc::new(bytes);
+    let parsed = parse_header(&shared)?;
+    load_snapshot_from_backing(
+        Backing::SharedVec(&shared),
         parsed.format_version,
         parsed.header_flags,
         parsed.provenance,
@@ -1123,6 +1149,18 @@ fn load_snapshot_from_backing(
             return Err(io::Error::new(ErrorKind::InvalidData, format!("invalid explicit arc weight {w} in snapshot")));
         }
     }
+    let max_lbl = schema.labels.len();
+    for &l in label.iter() {
+        // `LabelId` is 0 for Unknown, or 1..=schema.labels.len().
+        if (l as usize) > max_lbl {
+            return Err(io::Error::new(ErrorKind::InvalidData, "out-of-bounds node label id in snapshot"));
+        }
+    }
+    for &p in penalty.iter() {
+        if !p.is_finite() || p < 0.0 {
+            return Err(io::Error::new(ErrorKind::InvalidData, format!("invalid node penalty {p} in snapshot")));
+        }
+    }
 
     if verify {
         if sorted_csr {
@@ -1136,18 +1174,6 @@ fn load_snapshot_from_backing(
                         ));
                     }
                 }
-            }
-        }
-        let max_lbl = schema.labels.len();
-        for &l in label.iter() {
-            // `LabelId` is 0 for Unknown, or 1..=schema.labels.len().
-            if (l as usize) > max_lbl {
-                return Err(io::Error::new(ErrorKind::InvalidData, "out-of-bounds node label id in snapshot"));
-            }
-        }
-        for &p in penalty.iter() {
-            if !p.is_finite() || p < 0.0 {
-                return Err(io::Error::new(ErrorKind::InvalidData, format!("invalid node penalty {p} in snapshot")));
             }
         }
         for &a in arc_amounts.iter() {
@@ -1188,6 +1214,12 @@ fn load_snapshot_from_backing(
         && manifest_entry.elem_len > 0
     {
         let data_entry = find(SectionKind::HotColData)?;
+        if data_entry.elem_size != 1 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("hot_cols.data element size mismatch: file has {}, expected 1", data_entry.elem_size),
+            ));
+        }
         let data_bytes_len = data_entry
             .checked_byte_len()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "hot_cols.data length overflow"))?;
@@ -1442,7 +1474,8 @@ fn load_snapshot_from_backing(
 /// When `verify_checksums` is `true`, verifies both section checksums (CRC32C or legacy FNV-1a)
 /// and full structural CSR, key/name index, label index, named hot column, and attribute integrity.
 #[allow(clippy::too_many_lines)]
-pub fn inspect_snapshot(path: &Path, verify_checksums: bool) -> io::Result<SnapshotInfo> {
+pub fn inspect_snapshot(path: impl AsRef<Path>, verify_checksums: bool) -> io::Result<SnapshotInfo> {
+    let path = path.as_ref();
     let mut file = File::open(path)?;
     let file_bytes = file.metadata()?.len();
     if verify_checksums {
@@ -1483,9 +1516,39 @@ pub fn inspect_snapshot(path: &Path, verify_checksums: bool) -> io::Result<Snaps
         }
     }
 
-    let head_len = file_bytes.min(1 << 20) as usize;
-    let mut buf = vec![0u8; head_len];
-    file.read_exact(&mut buf)?;
+    if file_bytes < HEADER_FIXED_BYTES as u64 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "snapshot file is too small for header"));
+    }
+    let mut prefix = [0u8; HEADER_FIXED_BYTES];
+    file.read_exact(&mut prefix)?;
+    let section_count = u32::from_le_bytes(prefix[36..40].try_into().unwrap()) as usize;
+    if section_count > MAX_SECTION_COUNT {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("snapshot section count {section_count} exceeds maximum {MAX_SECTION_COUNT}"),
+        ));
+    }
+    let dataset_len = u64::from(u32::from_le_bytes(prefix[40..44].try_into().unwrap()));
+    let ds_end = (HEADER_FIXED_BYTES as u64)
+        .checked_add(dataset_len)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "dataset length overflow"))?;
+    let dir_start = align_up(ds_end, 8);
+    let dir_bytes = (section_count as u64)
+        .checked_mul(DIR_ENTRY_BYTES as u64)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "section count overflow"))?;
+    let meta_end = dir_start
+        .checked_add(dir_bytes)
+        .and_then(|v| v.checked_add(8))
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "header directory length overflow"))?;
+    if meta_end > file_bytes {
+        return Err(io::Error::new(ErrorKind::InvalidData, "truncated RGRAPH01 header/directory"));
+    }
+    let meta_len = usize::try_from(meta_end)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "header size exceeds address space"))?;
+    let mut buf = vec![0u8; meta_len];
+    buf[..HEADER_FIXED_BYTES].copy_from_slice(&prefix);
+    file.read_exact(&mut buf[HEADER_FIXED_BYTES..])?;
+
     let parsed = parse_header(&buf)?;
     let sorted_csr = (parsed.header_flags & COMPAT_FLAG_SORTED_CSR) != 0;
     let checksum_algo = ChecksumAlgo::from_header_flags(parsed.header_flags);
@@ -1495,17 +1558,7 @@ pub fn inspect_snapshot(path: &Path, verify_checksums: bool) -> io::Result<Snaps
         .copied()
         .find(|e| e.kind == SectionKind::SchemaBlob)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing schema section"))?;
-    let schema_len = schema_entry
-        .checked_byte_len()
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "schema section length overflow"))?;
-    let schema_end = schema_entry
-        .offset
-        .checked_add(schema_len)
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "schema section offset overflow"))?;
-    if schema_end > file_bytes {
-        return Err(io::Error::new(ErrorKind::InvalidData, "schema section extends past end of file"));
-    }
-    let read_entry = |entry: SectionEntry| -> io::Result<Vec<u8>> {
+    let mut read_entry = |entry: SectionEntry| -> io::Result<Vec<u8>> {
         let len = entry
             .checked_byte_len()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "section length overflow"))?;
@@ -1516,19 +1569,12 @@ pub fn inspect_snapshot(path: &Path, verify_checksums: bool) -> io::Result<Snaps
         if end > file_bytes {
             return Err(io::Error::new(ErrorKind::InvalidData, "section extends past end of file"));
         }
-        if end <= buf.len() as u64 {
-            return Ok(buf[entry.offset as usize..end as usize].to_vec());
-        }
-        #[cfg(feature = "mmap")]
-        {
-            let map = unsafe { Mmap::map(&file)? };
-            Ok(section_slice(&map, entry)?.to_vec())
-        }
-        #[cfg(not(feature = "mmap"))]
-        {
-            let full = fs::read(path)?;
-            Ok(section_slice(&full, entry)?.to_vec())
-        }
+        let len_usize = usize::try_from(len)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "section length exceeds address space"))?;
+        let mut out = vec![0u8; len_usize];
+        file.seek(SeekFrom::Start(entry.offset))?;
+        file.read_exact(&mut out)?;
+        Ok(out)
     };
     let schema = Schema::from_bytes(&read_entry(schema_entry)?)?;
     let has_label_index = parsed.sections.iter().any(|e| e.kind == SectionKind::LabelIndex && e.elem_len > 0);

@@ -37,6 +37,9 @@ enum Owner {
     /// Shared immutable byte buffer (used for in-memory / WASM snapshots without `mmap`).
     #[allow(dead_code)]
     Shared(Arc<[u8]>),
+    /// Shared immutable `Vec<u8>` buffer transferring ownership without copying into `Arc<[u8]>`.
+    #[allow(dead_code)]
+    SharedVec(Arc<Vec<u8>>),
     #[cfg(feature = "mmap")]
     #[allow(dead_code)]
     Map(Arc<Mmap>),
@@ -78,6 +81,9 @@ impl<T: Pod> Clone for Region<T> {
             #[cfg(feature = "mmap")]
             Owner::Map(ref map) => Self { ptr: self.ptr, len: self.len, owner: Owner::Map(Arc::clone(map)) },
             Owner::Shared(ref buf) => Self { ptr: self.ptr, len: self.len, owner: Owner::Shared(Arc::clone(buf)) },
+            Owner::SharedVec(ref buf) => {
+                Self { ptr: self.ptr, len: self.len, owner: Owner::SharedVec(Arc::clone(buf)) }
+            }
             Owner::Heap { .. } => self.to_vec().into(),
         }
     }
@@ -108,11 +114,42 @@ impl<T: Pod> Region<T> {
         if end > map.len() {
             return Err(bad("snapshot section extends past end of file"));
         }
+        if len == 0 {
+            return Ok(Self::default());
+        }
         let start = map.as_ptr().wrapping_add(offset);
         if !(start as usize).is_multiple_of(std::mem::align_of::<T>()) {
             return Err(bad("snapshot section is not aligned for element type"));
         }
         Ok(Self { ptr: start.cast(), len, owner: Owner::Map(map) })
+    }
+
+    /// View `len` elements starting `offset` bytes into a shared `Arc<Vec<u8>>` buffer without
+    /// duplicating the underlying byte vector.
+    pub fn from_shared_vec(buf: Arc<Vec<u8>>, offset: usize, len: usize) -> std::io::Result<Self> {
+        let bad = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string());
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| bad("snapshot section length overflows address space"))?;
+        let end = offset.checked_add(bytes).ok_or_else(|| bad("snapshot section offset overflows"))?;
+        if end > buf.len() {
+            return Err(bad("snapshot section extends past end of buffer"));
+        }
+        if len == 0 {
+            return Ok(Self::default());
+        }
+        let start = buf.as_ptr().wrapping_add(offset);
+        if (start as usize).is_multiple_of(std::mem::align_of::<T>()) {
+            return Ok(Self { ptr: start.cast(), len, owner: Owner::SharedVec(buf) });
+        }
+        let mut aligned: Vec<T> = Vec::with_capacity(len);
+        // SAFETY: `T: Pod` allows any bit pattern, `aligned` has capacity `len`, and `offset..end`
+        // was bounds-checked against `buf.len()` above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(start, aligned.as_mut_ptr().cast::<u8>(), bytes);
+            aligned.set_len(len);
+        }
+        Ok(Self::from(aligned))
     }
 
     /// View `len` elements starting `offset` bytes into a shared `Arc<[u8]>` buffer.
@@ -179,7 +216,7 @@ impl<T: Pod> Region<T> {
     pub fn owned_bytes(&self) -> usize {
         match self.owner {
             Owner::Heap { cap } => cap * std::mem::size_of::<T>(),
-            Owner::Shared(_) => 0,
+            Owner::Shared(_) | Owner::SharedVec(_) => 0,
             #[cfg(feature = "mmap")]
             Owner::Map(_) => 0,
         }

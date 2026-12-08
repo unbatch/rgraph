@@ -153,7 +153,7 @@ impl QuerySpec {
         let mut p = JsonParser::new(text);
         p.expect_byte(b'{').map_err(EngineError::InvalidArgument)?;
         let mut spec = Self::default();
-        let mut flat_monotonic = false;
+        let mut flat_monotonic: Option<bool> = None;
         let mut flat_min_gap: Option<i64> = None;
         let mut flat_max_gap: Option<i64> = None;
 
@@ -244,7 +244,7 @@ impl QuerySpec {
                         }
                         spec.max_node_score = Some(v);
                     }
-                    "monotonic" => flat_monotonic = p.parse_bool().map_err(EngineError::InvalidArgument)?,
+                    "monotonic" => flat_monotonic = Some(p.parse_bool().map_err(EngineError::InvalidArgument)?),
                     "minGap" | "min_gap" => flat_min_gap = Some(p.parse_i64().map_err(EngineError::InvalidArgument)?),
                     "maxGap" | "max_gap" => flat_max_gap = Some(p.parse_i64().map_err(EngineError::InvalidArgument)?),
                     "temporal" => {
@@ -287,15 +287,21 @@ impl QuerySpec {
         if p.pos != p.bytes.len() {
             return Err(EngineError::InvalidArgument("trailing characters after JSON object".to_string()));
         }
-        if flat_monotonic || flat_min_gap.is_some() || flat_max_gap.is_some() {
+        if flat_monotonic.is_some() || flat_min_gap.is_some() || flat_max_gap.is_some() {
             let mut tb = spec.temporal.unwrap_or_else(TemporalBounds::none);
-            if flat_monotonic {
-                tb.monotonic = true;
+            if let Some(m) = flat_monotonic
+                && spec.temporal.is_none()
+            {
+                tb.monotonic = m;
             }
-            if let Some(g) = flat_min_gap {
+            if let Some(g) = flat_min_gap
+                && tb.min_gap.is_none()
+            {
                 tb.min_gap = Some(g);
             }
-            if let Some(g) = flat_max_gap {
+            if let Some(g) = flat_max_gap
+                && tb.max_gap.is_none()
+            {
                 tb.max_gap = Some(g);
             }
             spec.temporal = Some(tb);
@@ -349,15 +355,17 @@ impl QuerySpec {
     }
 }
 
-/// Parse a direction name (`undirected`/`both`, `outgoing`/`out`, `incoming`/`in`, `schema`,
-/// `schema_reverse`/`schema-reverse`).
+/// Parse a direction name (`undirected`/`both`, `outgoing`/`out`/`forward`,
+/// `incoming`/`in`/`reverse`, `schema`/`mixed`, `schema_reverse`/`schema-reverse`).
 pub fn parse_direction_str(raw: &str) -> Result<Direction, EngineError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "undirected" | "both" => Ok(Direction::Undirected),
-        "outgoing" | "out" => Ok(Direction::Outgoing),
-        "incoming" | "in" => Ok(Direction::Incoming),
-        "schema" => Ok(Direction::Schema),
-        "schema_reverse" | "schema-reverse" => Ok(Direction::SchemaReverse),
+    let trimmed = raw.trim();
+    if let Some(d) = Direction::from_name(trimmed) {
+        return Ok(d);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "out" => Ok(Direction::Outgoing),
+        "in" => Ok(Direction::Incoming),
+        "schema-reverse" => Ok(Direction::SchemaReverse),
         other => Err(EngineError::InvalidArgument(format!("invalid direction '{other}'"))),
     }
 }
@@ -856,11 +864,11 @@ impl<'a> QueryEngine<'a> {
 
         let mut temporal = spec.temporal.unwrap_or_else(TemporalBounds::none);
         if temporal.is_active() {
-            if temporal.min_ts.is_none() {
-                temporal.min_ts = pred.min_ts;
+            if let Some(lo) = pred.min_ts {
+                temporal.min_ts = Some(temporal.min_ts.map_or(lo, |cur| cur.max(lo)));
             }
-            if temporal.max_ts.is_none() {
-                temporal.max_ts = pred.max_ts;
+            if let Some(hi) = pred.max_ts {
+                temporal.max_ts = Some(temporal.max_ts.map_or(hi, |cur| cur.min(hi)));
             }
         }
         temporal.validate().map_err(EngineError::InvalidArgument)?;
@@ -982,6 +990,7 @@ impl<'a> QueryEngine<'a> {
         let has_delta_topo = self.delta.is_some_and(DeltaOverlay::has_topology_changes);
         if let (Some(acc), Some(sc)) = (accel, scratch)
             && resolved.can_use_accelerator(&pred, has_delta_topo)
+            && acc.matches_profile(&self.snap.graph, &resolved.profile)
         {
             return Ok(acc.pair_with_cancel(
                 &self.snap.graph,
@@ -1059,8 +1068,15 @@ impl<'a> QueryEngine<'a> {
         let pred =
             Self::fold_non_temporal_constraints(qname, &resolved, spec.edge_predicate_with_named(&named_borrowed))?;
         let view = resolved.view(self.snap, self.delta);
+        let min_hops = spec.min_hops.unwrap_or(1).max(1);
+        if min_hops > resolved.max_hops {
+            return Err(EngineError::InvalidArgument(format!(
+                "minHops ({min_hops}) must be <= maxHops ({})",
+                resolved.max_hops
+            )));
+        }
         let q = EnumerateQuery::new(source, target)
-            .min_hops(spec.min_hops.unwrap_or(1).max(1))
+            .min_hops(min_hops)
             .max_hops(resolved.max_hops)
             .limit(spec.limit.unwrap_or(50).max(1))
             .budget(spec.budget.unwrap_or(0))
@@ -1137,9 +1153,14 @@ impl<'a> QueryEngine<'a> {
             Self::fold_non_temporal_constraints("cycles", &resolved, spec.edge_predicate_with_named(&named_borrowed))?;
         let view = resolved.view(self.snap, self.delta);
         let default_cycle_max = resolved.profile.max_hops.min(6);
+        let min_hops = spec.min_hops.unwrap_or(2).max(2);
+        let max_hops = spec.max_hops.unwrap_or(default_cycle_max);
+        if min_hops > max_hops {
+            return Err(EngineError::InvalidArgument(format!("minHops ({min_hops}) must be <= maxHops ({max_hops})")));
+        }
         let q = CyclesQuery::new(seed)
-            .min_hops(spec.min_hops.unwrap_or(2).max(2))
-            .max_hops(spec.max_hops.unwrap_or(default_cycle_max))
+            .min_hops(min_hops)
+            .max_hops(max_hops)
             .cost_cap(resolved.cost_cap)
             .limit(spec.limit.unwrap_or(50).max(1))
             .budget(spec.budget.unwrap_or(0))
@@ -1336,7 +1357,8 @@ impl<'a> QueryEngine<'a> {
     }
 
     fn write_path_json(&self, out: &mut String, path: &Path, include_attrs: bool) {
-        let _ = write!(out, "{{\"cost\":{:.6},\"hops\":{},\"nodes\":[", path.cost, path.len());
+        let cost = if path.cost.is_finite() { path.cost } else { 0.0 };
+        let _ = write!(out, "{{\"cost\":{cost:.6},\"hops\":{},\"nodes\":[", path.len());
         for (i, &n) in path.nodes.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -1571,7 +1593,8 @@ impl<'a> QueryEngine<'a> {
             }
             out.push_str("{\"node\":");
             self.write_node_json(&mut out, entry.node, spec.include_attrs);
-            let _ = write!(out, ",\"cost\":{:.6},\"hops\":{}}}", entry.cost, entry.hops);
+            let cost = if entry.cost.is_finite() { entry.cost } else { 0.0 };
+            let _ = write!(out, ",\"cost\":{cost:.6},\"hops\":{}}}", entry.hops);
         }
         let _ = write!(
             out,
@@ -1602,16 +1625,19 @@ impl<'a> QueryEngine<'a> {
             }
             out.push_str("{\"node\":");
             self.write_node_json(&mut out, bridge.node, spec.include_attrs);
+            let total_cost = if bridge.total_cost.is_finite() { bridge.total_cost } else { 0.0 };
+            let max_cost = if bridge.max_cost.is_finite() { bridge.max_cost } else { 0.0 };
             let _ = write!(
                 out,
-                ",\"seedsReached\":{},\"totalCost\":{:.6},\"maxCost\":{:.6},\"maxHops\":{},\"legs\":[",
-                bridge.seeds_reached, bridge.total_cost, bridge.max_cost, bridge.max_hops
+                ",\"seedsReached\":{},\"totalCost\":{total_cost:.6},\"maxCost\":{max_cost:.6},\"maxHops\":{},\"legs\":[",
+                bridge.seeds_reached, bridge.max_hops
             );
             for (j, &(seed, cost, hops)) in bridge.legs.iter().enumerate() {
                 if j > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "{{\"seed\":{seed},\"cost\":{cost:.6},\"hops\":{hops}}}");
+                let leg_cost = if cost.is_finite() { cost } else { 0.0 };
+                let _ = write!(out, "{{\"seed\":{seed},\"cost\":{leg_cost:.6},\"hops\":{hops}}}");
             }
             out.push_str("]}");
         }
@@ -1812,6 +1838,9 @@ impl<'a> JsonParser<'a> {
                         _ => return Err(format!("unsupported JSON escape '\\{}'", esc as char)),
                     }
                 }
+                0x00..=0x1F => {
+                    return Err(format!("unescaped control character 0x{b:02X} in JSON string"));
+                }
                 _ => {
                     let rest = &self.text[self.pos - 1..];
                     let ch = rest.chars().next().ok_or_else(|| "unexpected EOF in string".to_string())?;
@@ -1836,15 +1865,46 @@ impl<'a> JsonParser<'a> {
     fn parse_number_token(&mut self) -> Result<&'a str, String> {
         self.skip_ws();
         let start = self.pos;
-        while let Some(b) = self.peek() {
-            if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E') {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
                 self.pos += 1;
-            } else {
-                break;
+                if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return Err(format!("leading zeros are not allowed in JSON number at offset {start}"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("expected number at offset {start}")),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(format!("expected fractional digits in JSON number at offset {start}"));
             }
         }
-        if self.pos == start {
-            return Err(format!("expected number at offset {start}"));
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(format!("expected exponent digits in JSON number at offset {start}"));
+            }
         }
         Ok(&self.text[start..self.pos])
     }

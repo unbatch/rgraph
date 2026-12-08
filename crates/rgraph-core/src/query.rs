@@ -99,6 +99,12 @@ impl<'a> PairQuery<'a> {
             );
         }
         if self.source == self.target {
+            if !self.cost_cap.is_finite() || self.cost_cap < 0.0 {
+                return (None, SearchStats::default());
+            }
+            if self.cancel.is_cancelled() {
+                return (None, SearchStats { cancelled: true, ..SearchStats::default() });
+            }
             return (
                 Some(Path { nodes: vec![self.source], hops: Vec::new(), cost: 0.0 }),
                 SearchStats { settled: 1, ..SearchStats::default() },

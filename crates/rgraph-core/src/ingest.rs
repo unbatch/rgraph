@@ -154,6 +154,9 @@ impl NodeArena {
 
     #[must_use]
     pub fn find(&self, label: Option<LabelId>, key: &str) -> Option<NodeId> {
+        if self.slots.is_empty() {
+            return None;
+        }
         let kb = key.as_bytes();
         let h = fnv1a_64(kb);
         let mask = self.slots.len() - 1;

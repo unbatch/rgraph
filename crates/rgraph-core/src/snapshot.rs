@@ -591,8 +591,12 @@ impl Snapshot {
         if i + 1 >= self.key_off.len() {
             return "";
         }
-        let start = self.key_off[i] as usize;
-        let end = self.key_off[i + 1] as usize;
+        let Ok(start) = usize::try_from(self.key_off[i]) else {
+            return "";
+        };
+        let Ok(end) = usize::try_from(self.key_off[i + 1]) else {
+            return "";
+        };
         if end > self.key_blob.len() || start > end {
             return "";
         }
@@ -606,8 +610,12 @@ impl Snapshot {
         if i + 1 >= self.name_off.len() {
             return "";
         }
-        let start = self.name_off[i] as usize;
-        let end = self.name_off[i + 1] as usize;
+        let Ok(start) = usize::try_from(self.name_off[i]) else {
+            return "";
+        };
+        let Ok(end) = usize::try_from(self.name_off[i + 1]) else {
+            return "";
+        };
         if end > self.name_blob.len() || start > end {
             return "";
         }

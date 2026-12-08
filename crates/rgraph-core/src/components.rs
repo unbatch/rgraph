@@ -182,7 +182,7 @@ fn compute_parallel<F: HopFilter>(
                             return;
                         }
                         let u = u_idx as NodeId;
-                        if has_label_filter && !gv_ref.is_label_allowed(g.label(u)) {
+                        if has_extra_filter && !gv_ref.component_node_allowed(u) {
                             continue;
                         }
                         let arcs = g.arcs(u);
@@ -190,7 +190,7 @@ fn compute_parallel<F: HopFilter>(
                             let mut seen = 0usize;
                             for a in arcs {
                                 let v = adj[a];
-                                if v == u || !gv_ref.hop_allowed(u, v, a, false, false) {
+                                if v == u || !gv_ref.component_arc_allowed(u, v, a) {
                                     continue;
                                 }
                                 if seen == sample_round {
@@ -275,14 +275,14 @@ fn compute_parallel<F: HopFilter>(
                         continue;
                     }
                     let u = u_idx as NodeId;
-                    if has_label_filter && !gv_ref.is_label_allowed(g.label(u)) {
+                    if has_extra_filter && !gv_ref.component_node_allowed(u) {
                         continue;
                     }
                     let arcs = g.arcs(u);
                     if has_extra_filter {
                         for a in arcs {
                             let v = adj[a];
-                            if v != u && gv_ref.hop_allowed(u, v, a, false, false) {
+                            if v != u && gv_ref.component_arc_allowed(u, v, a) {
                                 link_atomic(parent, u, v);
                             }
                         }
@@ -325,12 +325,11 @@ fn compute_parallel<F: HopFilter>(
         if has_extra_filter {
             if d.added_edge_count() > 0 {
                 for u in 0..n as NodeId {
-                    if has_label_filter && !gv.is_label_allowed(g.label(u)) {
+                    if !gv.component_node_allowed(u) {
                         continue;
                     }
                     for darc in d.delta_arcs(u) {
-                        if darc.target != u && (darc.target as usize) < n && gv.delta_hop_allowed(u, darc, false, false)
-                        {
+                        if darc.target != u && (darc.target as usize) < n && gv.component_delta_arc_allowed(u, darc) {
                             link_atomic(parent, u, darc.target);
                         }
                     }
@@ -465,7 +464,6 @@ fn compute_serial<F: HopFilter>(
     cancel: CancelToken<'_>,
 ) -> Option<Components> {
     let n = gv.node_count();
-    let g = gv.graph();
     let mut parent: Vec<NodeId> = (0..n as NodeId).collect();
     let has_cancel = cancel.is_enabled();
     let delta = gv.delta();
@@ -477,14 +475,14 @@ fn compute_serial<F: HopFilter>(
         if has_cancel && u.trailing_zeros() >= 12 && cancel.is_cancelled() {
             return None;
         }
-        if has_label_filter && !gv.is_label_allowed(g.label(u)) {
+        if has_extra_filter && !gv.component_node_allowed(u) {
             continue;
         }
         let arcs = gv.arcs(u);
         if has_extra_filter {
             for a in arcs {
                 let v = adj[a];
-                if v != u && gv.hop_allowed(u, v, a, false, false) {
+                if v != u && gv.component_arc_allowed(u, v, a) {
                     union_min(&mut parent, u, v);
                 }
             }
@@ -521,12 +519,11 @@ fn compute_serial<F: HopFilter>(
         if has_extra_filter {
             if d.added_edge_count() > 0 {
                 for u in 0..n as NodeId {
-                    if has_label_filter && !gv.is_label_allowed(g.label(u)) {
+                    if !gv.component_node_allowed(u) {
                         continue;
                     }
                     for darc in d.delta_arcs(u) {
-                        if darc.target != u && (darc.target as usize) < n && gv.delta_hop_allowed(u, darc, false, false)
-                        {
+                        if darc.target != u && (darc.target as usize) < n && gv.component_delta_arc_allowed(u, darc) {
                             union_min(&mut parent, u, darc.target);
                         }
                     }

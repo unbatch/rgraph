@@ -53,12 +53,16 @@ pub mod temporal;
 pub mod yen;
 
 pub use accel::{AccelScratch, ProfileAccelerator};
+pub use attrs::AttrValue;
+pub use components::Components;
 pub use delta::{DeltaArc, DeltaEdge, DeltaError, DeltaLimits, DeltaOverlay, DeltaStats};
 pub use engine::{
     DeltaAddEdgeSpec, DeltaDeleteEdgeSpec, DeltaMutation, DeltaPatchNodeSpec, EngineError, HopStageSpec,
     HydratedExpandEdge, HydratedExpandNode, HydratedHop, HydratedNeighbourhood, HydratedNode, HydratedPath,
     NamedHotBoundSpec, NamedHotPredicateSpec, QueryEngine, QuerySpec, ResolvedQuery, delta_stats_to_json,
 };
+pub use enumerate::Enumerated;
+pub use expand::Neighbourhood;
 pub use external_build::{
     ChunkedStrRef, ChunkedStringDictBuilder, ExternalBuildConfig, ExternalBuildStats, ExternalCsrBuilder,
     FinishedStringDict, StagedNodeAttrs, external_import_csv, external_import_csv_with_edges_reader,
@@ -72,12 +76,16 @@ pub use hot_cols::{
     NamedHotPredicate, PredicateFilter,
 };
 pub use label_index::{LabelIndex, LabelNodesIter};
-pub use pack::PackOptions;
+pub use pack::{
+    ChecksumAlgo, PackOptions, inspect_snapshot, open_snapshot, open_snapshot_from_bytes, open_snapshot_from_vec,
+    open_snapshot_verified, write_snapshot,
+};
 pub use query::{CyclesQuery, EnumerateQuery, ExpandQuery, MeetQuery, PairQuery, PprQuery, ReachQuery, YenQuery};
 pub use schema::{Direction, EdgeTypeId, EndpointPenalty, LabelId, Profile, Schema};
 pub use search::{Hop, Mask, Path, Potential, SearchStats, Searcher, Terminals};
 pub use snapshot::{Provenance, Snapshot};
 pub use temporal::{HopStage, HopTemplate, TemporalBounds};
+pub use yen::{Ranked, YenStats};
 
 /// Crate version from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
