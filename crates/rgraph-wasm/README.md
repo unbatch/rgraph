@@ -1,6 +1,6 @@
-# `rgraph-wasm` (Browser WebAssembly Engine)
+# `rgraph-wasm` (WebAssembly Browser Engine)
 
-`rgraph-wasm` compiles `rgraph-core` (`--no-default-features`, zero third-party dependencies) to `wasm32-unknown-unknown` with `wasm-bindgen`. Static pages can fetch `.rgraph` or `.rgraph.gz` snapshots from Cloudflare R2 or local disk and run pathfinding, enumeration, expansion, AML analytics, and connected components entirely client-side.
+`rgraph-wasm` compiles `rgraph-core` (`--no-default-features`, zero third-party dependencies) to `wasm32-unknown-unknown` with `wasm-bindgen`. Static pages can load `.rgraph` or `.rgraph.gz` snapshots from Cloudflare R2 or local disk and run pathfinding, enumeration, expansion, analytics, and connected components entirely client-side.
 
 ## Build
 
@@ -13,17 +13,50 @@ cargo check --locked --target wasm32-unknown-unknown -p rgraph-wasm
 wasm-pack build crates/rgraph-wasm --release --target web --out-dir demo/pkg
 ```
 
-## Run the Static Browser Demo
+## Quick Example
 
-1. Generate a sample gzipped snapshot:
+```js
+import init, { WasmSnapshot } from "./pkg/rgraph_wasm.js";
+
+await init();
+
+const resp = await fetch("./demo.rgraph");
+const bytes = new Uint8Array(await resp.arrayBuffer());
+
+// Always pass verify = true for snapshots loaded from remote or untrusted storage
+const snap = WasmSnapshot.fromBytes(bytes, true);
+const alice = snap.resolveRef("Person:p_alice");
+const acc2 = snap.resolveRef("Account:acc_2002");
+
+const opts = JSON.stringify({
+  maxHops: 4,
+  minTs: 1700000000,
+  minAmount: 1000,
+  includeAttrs: true,
+});
+const result = JSON.parse(snap.pairWithOptsJson(alice, acc2, opts));
+console.log(result);
+```
+
+## Exported API (`WasmSnapshot`)
+
+| Group | Exports |
+|---|---|
+| Metadata & lookup | Top-level `version()`, `fromBytes(bytes, verify)`, `nodeCount()`, `edgeCount()` (`BigInt`), `infoJson()`, `schemaJson()`, `resolveRef(spec)` (`number \| undefined`), `nodeJson(id, includeAttrs)`, `searchNodesJson(query, label, limit, sortByDegree, includeAttrs)` |
+| Queries | Positional `pairJson`, `yensJson`, `shortestJson`, `patternJson`, `expandJson`, `reachJson`, `meetJson`, `cyclesJson`, `pprJson`, `componentsJson`, plus `*WithOptsJson` variants accepting full `QuerySpec` JSON |
+| Live CDC `DeltaOverlay` | `applyDeltaJson(mutationJson)`, `deltaStatsJson()`, `clearDelta()` (uses top-level `addEdges`, `deleteEdges`, `patchNodes`, not HTTP `/admin/delta`'s `patchNodeAttrs`) |
+
+All errors throw standard JavaScript `Error` objects (`JsError`).
+
+## Local Browser Demo
+
+1. Build a gzipped snapshot from `examples/`:
 
 **Linux / macOS:**
 
 ```bash
 cargo run --release -p rgraph-cli -- import \
-  --nodes examples/nodes.csv \
-  --edges examples/edges.csv \
-  --schema examples/schema.toml \
+  --nodes examples/nodes.csv --edges examples/edges.csv --schema examples/schema.toml \
   --out demo.rgraph
 gzip -c demo.rgraph > crates/rgraph-wasm/demo/demo.rgraph.gz
 ```
@@ -32,28 +65,22 @@ gzip -c demo.rgraph > crates/rgraph-wasm/demo/demo.rgraph.gz
 
 ```powershell
 cargo run --release -p rgraph-cli -- import `
-  --nodes examples/nodes.csv `
-  --edges examples/edges.csv `
-  --schema examples/schema.toml `
+  --nodes examples/nodes.csv --edges examples/edges.csv --schema examples/schema.toml `
   --out demo.rgraph
-
-$inStream  = [System.IO.File]::OpenRead((Resolve-Path demo.rgraph))
-$outStream = [System.IO.File]::Create((Join-Path (Get-Location) "crates\rgraph-wasm\demo\demo.rgraph.gz"))
-$gzip      = New-Object System.IO.Compression.GzipStream($outStream, [System.IO.Compression.CompressionMode]::Compress)
-$inStream.CopyTo($gzip)
-$gzip.Dispose(); $outStream.Dispose(); $inStream.Dispose()
+$in = [IO.File]::OpenRead((Resolve-Path demo.rgraph))
+$out = [IO.File]::Create((Join-Path (Get-Location) "crates\rgraph-wasm\demo\demo.rgraph.gz"))
+$gz = New-Object IO.Compression.GzipStream($out, [IO.Compression.CompressionMode]::Compress)
+$in.CopyTo($gz); $gz.Dispose(); $out.Dispose(); $in.Dispose()
 ```
 
-2. Serve `crates/rgraph-wasm/demo/` from any static HTTP server (or Cloudflare Pages with CORS enabled on your R2 bucket):
+2. Serve `crates/rgraph-wasm/demo/` statically and open `http://127.0.0.1:8088`:
 
 ```bash
 python -m http.server 8088 --directory crates/rgraph-wasm/demo
 ```
 
-3. Open `http://127.0.0.1:8088`, enter an R2 `.rgraph.gz` URL (or pick a local `.rgraph` / `.rgraph.gz` file). The demo detects gzip magic bytes (`0x1f 0x8b`), decompresses via `DecompressionStream("gzip")`, and opens the buffer with `WasmSnapshot.fromBytes(bytes, true)` so checksums and invariants are verified.
+The demo accepts an R2 `.rgraph.gz` URL (with CORS enabled on the bucket) or a local file, checks gzip magic bytes (`0x1f 0x8b`), decompresses via `DecompressionStream("gzip")`, and opens via `WasmSnapshot.fromBytes(bytes, true)`. (`demo/index.html` exposes 10 quick operations in its UI dropdown; all 31 `WasmSnapshot` methods are available from JS.)
 
-## Exported API (`WasmSnapshot`)
+## Documentation
 
-- **Metadata and lookup**: top-level `version()`, plus `WasmSnapshot` methods `fromBytes(bytes, verify)`, `nodeCount()`, `edgeCount()` (returns `BigInt`), `infoJson()`, `schemaJson()`, `resolveRef(spec)` (returns `number | undefined`), `nodeJson(nodeId, includeAttrs)`, and `searchNodesJson(query, label, limit, sortByDegree, includeAttrs)`. Errors throw JavaScript `Error` objects (`JsError`).
-- **Query methods**: positional `pairJson`, `yensJson`, `shortestJson`, `patternJson`, `expandJson`, `reachJson`, `meetJson`, `cyclesJson`, `pprJson`, `componentsJson`, plus `*WithOptsJson` variants accepting full JSON `QuerySpec` options (`predicate`, `namedPredicates`, `temporal`, `hopTemplate`, `direction`, `edgeTypes`, `allowedLabels`, `excludeLabels`, `hubThreshold`, `includeAttrs`). (Note: `demo/index.html` exposes 10 quick operations in its dropdown; all 31 `WasmSnapshot` methods are available from JS.)
-- **Live browser CDC `DeltaOverlay`**: `applyDeltaJson(mutationJson)`, `deltaStatsJson()`, and `clearDelta()`. Pass `{ "addEdges": [...], "deleteEdges": [...], "patchNodes": [...] }` (top-level key is `patchNodes`, not HTTP `/admin/delta`'s `patchNodeAttrs`).
+[Wiki: Language Bindings](https://github.com/unbatch/rgraph/wiki/Language-Bindings) · [Architecture](https://github.com/unbatch/rgraph/blob/main/docs/architecture.md)

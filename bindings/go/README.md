@@ -2,15 +2,20 @@
 
 Go bindings over `rgraph-ffi`'s flat C-ABI (`ABI v1`), using only the Go standard library (`go 1.22+`).
 
-## Design
+## Build & Platform Support
 
-- **Windows (`CGO_ENABLED=0`)**: loads `rgraph_ffi.dll` directly through `syscall.NewLazyDLL` on `windows/amd64` and `windows/arm64` with no C compiler.
-- **Linux and macOS**: loads `librgraph_ffi.so` or `librgraph_ffi.dylib` via `dlopen` (`CGO_ENABLED=1`). Because [`crates/rgraph-ffi/include/rgraph.h`](../../crates/rgraph-ffi/include/rgraph.h) uses only flat pointers and integers, external callers can also bind it with [`purego`](https://github.com/ebitengine/purego) for `CGO_ENABLED=0` Unix binaries.
-- **Goroutine-safe arena pooling**: each `Snapshot` pools reusable `RgraphSearcher` arenas in a `sync.Pool` and frees them on `Snapshot.Close()`.
-- **Cooperative cancellation**: `context.Context` cancellation or deadline expiry calls `rgraph_cancel_trigger` lock-free to abort running searches.
-- **Snapshot verification**: pass `verify = true` to `OpenSnapshot` or `OpenSnapshotBytes` to verify parallel CRC32C / FNV-1a checksums and structural invariants.
+First build the native FFI library:
 
-## Example
+```bash
+cargo build --release -p rgraph-ffi
+```
+
+| Platform | Loader | Notes |
+|---|---|---|
+| Windows (`amd64`, `arm64`) | `syscall.NewLazyDLL` (`CGO_ENABLED=0`) | Loads `rgraph_ffi.dll` with no C compiler |
+| Linux / macOS | `dlopen` (`CGO_ENABLED=1`) | Loads `librgraph_ffi.so` / `librgraph_ffi.dylib`; [`rgraph.h`](../../crates/rgraph-ffi/include/rgraph.h) is also [`purego`](https://github.com/ebitengine/purego)-compatible for `CGO_ENABLED=0` callers |
+
+## Quick Example
 
 ```go
 package main
@@ -60,15 +65,23 @@ func main() {
 }
 ```
 
-## Building and Testing
+## API Summary
 
-1. Build the FFI library and CLI (the test suite uses `rgraph` to build fixtures):
+| Surface | Methods / Types |
+|---|---|
+| Lifecycle & lookup | `LoadLibrary`, `OpenSnapshot`, `OpenSnapshotBytes`, `Warm`, `Close`, `Info`, `Schema`, `ResolveRef`, `Node`, `SearchNodes` |
+| Queries | `Pair`, `Yens`, `Shortest`, `Pattern`, `Expand`, `Reach`, `Meet`, `Cycles`, `PPR`, `Components` |
+| Filtering & CDC | `QueryOptions` (`NamedPredicates []NamedHotPredicate`, `Predicate *EdgePredicate`, `Temporal *TemporalBounds`, `HopTemplate []HopStage` or `HopTemplateSpec`), `EdgePredicate` (`MinTs`, `MaxTs`, `MinAmount`, `MaxAmount`, `AllowedNodeCodes`, `MinNodeScore`, `MaxNodeScore`, `Named []NamedHotPredicate`), and `ApplyDelta` / `DeltaStats` / `ClearDelta` |
+
+Each `Snapshot` pools reusable `RgraphSearcher` handles in `sync.Pool` (freed on `Close()`) and binds `context.Context` cancellation lock-free to `rgraph_cancel_trigger`. Always pass `verify = true` for untrusted snapshots.
+
+## Running Tests
+
+Build the FFI library and CLI (tests generate fixtures with `rgraph`):
 
 ```bash
 cargo build --release -p rgraph-ffi -p rgraph-cli
 ```
-
-2. Run `go vet` and tests:
 
 **Windows (`CGO_ENABLED=0`):**
 
@@ -80,24 +93,14 @@ go vet ./...
 go test -v ./...
 ```
 
-**Linux (`CGO_ENABLED=1`):**
+**Linux / macOS (`CGO_ENABLED=1`):**
 
 ```bash
 cd bindings/go
-RGRAPH_FFI_LIB=../../target/release/librgraph_ffi.so go vet ./...
+RGRAPH_FFI_LIB=../../target/release/librgraph_ffi.so go vet ./...     # .dylib on macOS
 RGRAPH_FFI_LIB=../../target/release/librgraph_ffi.so go test -v ./...
 ```
 
-**macOS (`CGO_ENABLED=1`):**
+## Documentation
 
-```bash
-cd bindings/go
-RGRAPH_FFI_LIB=../../target/release/librgraph_ffi.dylib go vet ./...
-RGRAPH_FFI_LIB=../../target/release/librgraph_ffi.dylib go test -v ./...
-```
-
-## Exported Surface
-
-- **Lifecycle and lookup**: `LoadLibrary`, `OpenSnapshot`, `OpenSnapshotBytes`, `Warm`, `Close`, `Info`, `Schema`, `ResolveRef`, `Node`, `SearchNodes`.
-- **Queries**: `Pair`, `Yens`, `Shortest`, `Pattern`, `Expand`, `Reach`, `Meet`, `Cycles`, `PPR`, `Components`.
-- **Filtering and CDC**: `QueryOptions` (with `NamedPredicates []NamedHotPredicate`, `Predicate *EdgePredicate`, `Temporal *TemporalBounds`, `HopTemplate []HopStage` or compact `HopTemplateSpec`), `EdgePredicate` (`MinTs`, `MaxTs`, `MinAmount`, `MaxAmount`, `AllowedNodeCodes`, `MinNodeScore`, `MaxNodeScore`, `Named []NamedHotPredicate`), and `DeltaOverlay` methods (`ApplyDelta`, `DeltaStats`, `ClearDelta`).
+[`rgraph-ffi` C-ABI](../../crates/rgraph-ffi/README.md) · [Wiki: Language Bindings](https://github.com/unbatch/rgraph/wiki/Language-Bindings)

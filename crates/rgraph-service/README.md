@@ -1,17 +1,16 @@
 # `rgraph-service` (`rgraphd` and `rgraph-mcp`)
 
-Multi-dataset HTTP/1.1 graph service, embedded Web Graph Explorer, R2/S3 `manifest.json` sync puller, CDC `DeltaOverlay` admin API, and Model Context Protocol (MCP) server built on `rgraph-core`.
-
-## Binaries
-
-- **`rgraphd`**: HTTP/1.1 service hosting one or more `RGRAPH01` snapshots (`/v1/graphs/{dataset}/...`), embedded Web Graph Explorer (`GET /`), OpenAPI 3.1 (`GET /openapi.json`), Prometheus `/metrics`, split sparse/dense arena pools, persistent async `/jobs/cross`, `/admin/reload`, `/admin/delta`, `/admin/sync`, and Streamable HTTP MCP (`POST /mcp`).
-- **`rgraph-mcp`**: standalone newline-delimited JSON-RPC 2.0 stdio MCP server (`2025-03-26`, compatible with `2024-11-05`) exposing 8 bounded GraphRAG tools for Claude Desktop, Cursor, and IDE agents.
+Multi-dataset HTTP/1.1 graph daemon, embedded Web Graph Explorer, R2/S3 `manifest.json` sync puller, CDC `DeltaOverlay` admin API, and Model Context Protocol (MCP) server built on `rgraph-core`.
 
 ## Build
 
 ```bash
 cargo build --release -p rgraph-service
 ```
+
+Produces two binaries:
+- **`rgraphd`**: HTTP/1.1 service (`/v1/graphs/{dataset}/...`), embedded Web Graph Explorer (`GET /`), OpenAPI 3.1, Prometheus `/metrics`, split sparse/dense arena pools, async `/jobs/cross`, `/admin/{reload,delta,sync}`, and Streamable HTTP MCP (`POST /mcp`).
+- **`rgraph-mcp`**: standalone stdio JSON-RPC 2.0 MCP server (`2025-03-26`, compatible with `2024-11-05`) exposing 8 bounded GraphRAG tools.
 
 ## Quickstart
 
@@ -31,9 +30,4 @@ cargo build --release -p rgraph-service
 
 ## Documentation
 
-See [`docs/service.md`](https://github.com/unbatch/rgraph/blob/main/docs/service.md) for the complete reference:
-- `rgraphd` and `rgraph-mcp` CLI flags, environment variables, and `rgraphd.toml` keys
-- Multi-dataset `/v1/graphs/{dataset}/...` routing and `allowed_graphs` ACLs
-- `/admin/delta` CDC mutations and `/admin/sync` SSRF, redirect, and SHA-256 controls
-- `POST /mcp` and `rgraph-mcp` setup and `McpLimits`
-- Docker bootstrap and container RAM scaling
+[HTTP Service & MCP Guide](https://github.com/unbatch/rgraph/blob/main/docs/service.md) · [Wiki: HTTP Service & MCP](https://github.com/unbatch/rgraph/wiki/HTTP-Service-and-MCP) · [Example `rgraphd.toml`](https://github.com/unbatch/rgraph/blob/main/examples/rgraphd.toml)
