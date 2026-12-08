@@ -123,7 +123,7 @@ jobs:
           $shaPath = Join-Path (Resolve-Path dist) "$archive.sha256"
           [System.IO.File]::WriteAllText($shaPath, "$hash  $archive`n", [System.Text.UTF8Encoding]::new($false))
           Get-Content "dist/$archive.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.target_label }}
           path: dist/*
