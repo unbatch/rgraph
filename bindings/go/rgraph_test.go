@@ -3,6 +3,7 @@ package rgraph_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -253,8 +254,8 @@ func TestContextCancellationAndConcurrency(t *testing.T) {
 		t.Fatalf("expected cancelled Pair result, got %+v", pairRes)
 	}
 
-	if _, err := snap.Components(cancelledCtx, 5, nil); err == nil {
-		t.Fatalf("expected cancelled Components to return error")
+	if _, err := snap.Components(cancelledCtx, 5, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancelled Components to return context.Canceled, got %v", err)
 	}
 
 	// 2. Concurrent goroutines sharing one Snapshot + sync.Pool of Searcher arenas.
@@ -609,5 +610,30 @@ func TestV04ParityPredicateTemporalHopTemplateAndDelta(t *testing.T) {
 		},
 	}); err == nil {
 		t.Fatalf("expected error for mutually exclusive NamedHotPredicate `in` + `min`")
+	}
+
+	// 6. Non-nil empty allowlists must serialize as `[]` rather than being omitted:
+	//    - EdgeTypes: []string{} triggers rgraph-core's explicit "edgeTypes must not be empty" error.
+	//    - AllowedNodeCodes: []uint32{} fails closed (Found=false).
+	//    - Specifying both HopTemplate and HopTemplateSpec returns an explicit error.
+	if _, err := snap.Pair(ctx, alice, carol, &rgraph.QueryOptions{
+		EdgeTypes: []string{},
+	}); err == nil || !strings.Contains(err.Error(), "edgeTypes must not be empty") {
+		t.Fatalf("expected non-nil empty EdgeTypes to serialize as [] and return error, got %v", err)
+	}
+	emptyCodesRes, err := snap.Pair(ctx, alice, carol, &rgraph.QueryOptions{
+		AllowedNodeCodes: []uint32{},
+	})
+	if err != nil {
+		t.Fatalf("Pair with empty AllowedNodeCodes failed: %v", err)
+	}
+	if emptyCodesRes.Found {
+		t.Fatalf("expected non-nil empty AllowedNodeCodes to fail closed, got %+v", emptyCodesRes)
+	}
+	if _, err := snap.Pair(ctx, alice, carol, &rgraph.QueryOptions{
+		HopTemplate:     []rgraph.HopStage{{EdgeTypes: []string{"KNOWS"}}},
+		HopTemplateSpec: "KNOWS:*",
+	}); err == nil {
+		t.Fatalf("expected error when both HopTemplate and HopTemplateSpec are set")
 	}
 }

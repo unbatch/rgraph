@@ -6,16 +6,18 @@
 //! [`DeltaOverlay`] composition delegate to [`rgraph_core::engine::QueryEngine`].
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use rgraph_core::attrs::{EdgeAttrs, NodeAttrs};
 use rgraph_core::delta::DeltaOverlay;
 use rgraph_core::engine::{DeltaMutation, QueryEngine, QuerySpec, delta_stats_to_json};
 use rgraph_core::graph::{CancelToken, NodeId, build_csr_with_hot_cols};
-use rgraph_core::pack::{open_snapshot_from_bytes, open_snapshot_verified, write_snapshot, write_snapshot_to_vec};
+use rgraph_core::pack::{open_snapshot_from_vec, open_snapshot_verified, write_snapshot, write_snapshot_to_vec};
 use rgraph_core::report;
 use rgraph_core::schema::{EdgeTypeId, LabelId, Schema};
 use rgraph_core::search::Searcher;
@@ -98,18 +100,20 @@ impl NativeSnapshot {
     #[pyo3(signature = (path, verify = false))]
     fn open(py: Python<'_>, path: &str, verify: bool) -> PyResult<Self> {
         let path_owned = path.to_string();
-        let snap = py
-            .detach(move || open_snapshot_verified(Path::new(&path_owned), verify))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        let snap =
+            py.detach(move || open_snapshot_verified(Path::new(&path_owned), verify)).map_err(|e| match e.kind() {
+                ErrorKind::InvalidData | ErrorKind::InvalidInput => PyValueError::new_err(e.to_string()),
+                _ => PyIOError::new_err(e.to_string()),
+            })?;
         Ok(Self::from_snapshot(snap))
     }
 
     #[staticmethod]
     #[pyo3(signature = (data, verify = false))]
     fn from_bytes(py: Python<'_>, data: &[u8], verify: bool) -> PyResult<Self> {
-        let shared: Arc<[u8]> = Arc::from(data);
+        let owned = data.to_vec();
         let snap = py
-            .detach(move || open_snapshot_from_bytes(shared, verify))
+            .detach(move || open_snapshot_from_vec(owned, verify))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Self::from_snapshot(snap))
     }
@@ -151,6 +155,9 @@ impl NativeSnapshot {
             return Err(PyValueError::new_err("degree_penalty_alpha must be finite and >= 0.0"));
         }
         let n = node_keys.len();
+        if n >= NodeId::MAX as usize {
+            return Err(PyValueError::new_err("node count exceeds maximum supported u32::MAX - 1"));
+        }
         if node_labels.len() != n {
             return Err(PyValueError::new_err("node_labels length must match node_keys length"));
         }
@@ -204,7 +211,9 @@ impl NativeSnapshot {
                         created
                     };
                     labels.push(lid);
-                    key_to_id.entry(key.clone()).or_insert(idx as NodeId);
+                    if key_to_id.insert(key.clone(), idx as NodeId).is_some() {
+                        return Err(format!("duplicate node key '{key}'"));
+                    }
                 }
 
                 let mut et_map: HashMap<String, EdgeTypeId> = HashMap::new();
@@ -224,7 +233,14 @@ impl NativeSnapshot {
                         et_map.insert(et_name.clone(), created);
                         created
                     };
-                    let w = edge_weights.as_ref().and_then(|ws| ws[i]).filter(|w| w.is_finite() && *w > 0.0);
+                    let w = match edge_weights.as_ref().and_then(|ws| ws[i]) {
+                        None => None,
+                        Some(val) if val.is_nan() => None,
+                        Some(val) if val.is_finite() && val > 0.0 => Some(val),
+                        Some(val) => {
+                            return Err(format!("edge {i}: weight must be finite and > 0.0, got {val}"));
+                        }
+                    };
                     edges.push((u, v, et, w));
                 }
 
@@ -270,9 +286,10 @@ impl NativeSnapshot {
         py.detach(move || write_snapshot(&snap, Path::new(&p))).map_err(|e| PyIOError::new_err(e.to_string()))
     }
 
-    fn to_bytes(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
+    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let snap = Arc::clone(&self.inner);
-        py.detach(move || write_snapshot_to_vec(&snap)).map_err(|e| PyIOError::new_err(e.to_string()))
+        let raw = py.detach(move || write_snapshot_to_vec(&snap)).map_err(|e| PyIOError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &raw))
     }
 
     #[getter]
@@ -317,19 +334,34 @@ impl NativeSnapshot {
         delta_stats_to_json(&delta.stats())
     }
 
-    fn clear_delta(&self) {
-        let mut guard = self.delta.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = (**guard).clone();
-        next.clear();
-        *guard = Arc::new(next);
+    fn clear_delta(&self, py: Python<'_>) {
+        let delta_lock = Arc::clone(&self.delta);
+        py.detach(move || {
+            let mut guard = delta_lock.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut next = (**guard).clone();
+            next.clear();
+            *guard = Arc::new(next);
+        });
     }
 
     #[pyo3(signature = (node_id, include_attrs = false, delta_json = None))]
-    fn node_json(&self, node_id: u32, include_attrs: bool, delta_json: Option<&str>) -> PyResult<String> {
-        let base = self.current_delta();
-        let delta = resolve_delta(&self.inner, &base, delta_json).map_err(PyValueError::new_err)?;
-        let engine = QueryEngine::new(&self.inner).with_delta(&delta);
-        engine.node_json(node_id, include_attrs).map_err(|e| PyValueError::new_err(e.to_string()))
+    fn node_json(
+        &self,
+        py: Python<'_>,
+        node_id: u32,
+        include_attrs: bool,
+        delta_json: Option<&str>,
+    ) -> PyResult<String> {
+        let snap = Arc::clone(&self.inner);
+        let delta_lock = Arc::clone(&self.delta);
+        let djson = delta_json.map(str::to_string);
+        py.detach(move || -> Result<String, String> {
+            let base = Arc::clone(&delta_lock.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let delta = resolve_delta(&snap, &base, djson.as_deref())?;
+            let engine = QueryEngine::new(&snap).with_delta(&delta);
+            engine.node_json(node_id, include_attrs).map_err(|e| e.to_string())
+        })
+        .map_err(PyValueError::new_err)
     }
 
     #[pyo3(signature = (query, label = None, limit = 20, sort_by_degree = false, include_attrs = false, delta_json = None))]

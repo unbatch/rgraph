@@ -61,6 +61,31 @@ type NamedHotPredicate struct {
 	Values []uint32 `json:"in,omitempty"`
 }
 
+// MarshalJSON preserves an explicit non-nil empty Values slice (`[]uint32{}`) as `"in":[]`
+// rather than omitting it as a wildcard, while still omitting a nil Values slice.
+func (p NamedHotPredicate) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Name   string    `json:"name"`
+		Scope  string    `json:"scope"`
+		Type   string    `json:"type,omitempty"`
+		Min    any       `json:"min,omitempty"`
+		Max    any       `json:"max,omitempty"`
+		Values *[]uint32 `json:"in,omitempty"`
+	}
+	w := wire{
+		Name:  p.Name,
+		Scope: p.Scope,
+		Type:  p.Type,
+		Min:   p.Min,
+		Max:   p.Max,
+	}
+	if p.Values != nil {
+		vals := p.Values
+		w.Values = &vals
+	}
+	return json.Marshal(w)
+}
+
 // EdgePredicate groups hot-column pushdown filters evaluated directly inside search loops.
 type EdgePredicate struct {
 	MinTs            *int64              `json:"minTs,omitempty"`
@@ -170,6 +195,9 @@ func encodeOpts(opts *QueryOptions) (string, error) {
 	}
 	// Flatten optional Predicate struct and optional string HopTemplateSpec into the wire JSON.
 	cp := *opts
+	if cp.HopTemplateSpec != "" && len(cp.HopTemplate) > 0 {
+		return "", errors.New("rgraph: cannot set both HopTemplate and HopTemplateSpec")
+	}
 	if cp.Predicate != nil {
 		if cp.MinTs == nil {
 			cp.MinTs = cp.Predicate.MinTs
@@ -183,7 +211,7 @@ func encodeOpts(opts *QueryOptions) (string, error) {
 		if cp.MaxAmount == nil {
 			cp.MaxAmount = cp.Predicate.MaxAmount
 		}
-		if len(cp.AllowedNodeCodes) == 0 {
+		if cp.AllowedNodeCodes == nil {
 			cp.AllowedNodeCodes = cp.Predicate.AllowedNodeCodes
 		}
 		if cp.MinNodeScore == nil {
@@ -199,22 +227,87 @@ func encodeOpts(opts *QueryOptions) (string, error) {
 			cp.NamedPredicates = merged
 		}
 	}
-	if cp.HopTemplateSpec != "" && len(cp.HopTemplate) == 0 {
-		type alias QueryOptions
-		wire := struct {
-			alias
-			HopTemplate string `json:"hopTemplate"`
-		}{
-			alias:       alias(cp),
-			HopTemplate: cp.HopTemplateSpec,
-		}
-		b, err := json.Marshal(wire)
-		if err != nil {
-			return "", err
-		}
-		return string(b), nil
+	// Use pointer-to-slice fields on the wire struct so explicit non-nil empty allowlists
+	// (e.g. `[]uint32{}` or `[]string{}`) serialize as `[]` rather than being dropped by `omitempty`.
+	type wireOpts struct {
+		Profile          string              `json:"profile,omitempty"`
+		Direction        string              `json:"direction,omitempty"`
+		MaxHops          *uint8              `json:"maxHops,omitempty"`
+		MinHops          *uint8              `json:"minHops,omitempty"`
+		CostCap          *float64            `json:"costCap,omitempty"`
+		Limit            *int                `json:"limit,omitempty"`
+		MaxCandidates    *int                `json:"maxCandidates,omitempty"`
+		Budget           *uint64             `json:"budget,omitempty"`
+		UsePotential     *bool               `json:"usePotential,omitempty"`
+		IncludeAttrs     bool                `json:"includeAttrs,omitempty"`
+		HubThreshold     *uint32             `json:"hubThreshold,omitempty"`
+		AllowedTypes     *uint64             `json:"allowedTypes,omitempty"`
+		EdgeTypes        *[]string           `json:"edgeTypes,omitempty"`
+		AllowedLabels    *[]string           `json:"allowedLabels,omitempty"`
+		ExcludeLabels    *[]string           `json:"excludeLabels,omitempty"`
+		MinSeeds         *int                `json:"minSeeds,omitempty"`
+		Alpha            *float64            `json:"alpha,omitempty"`
+		Eps              *float64            `json:"eps,omitempty"`
+		MaxPushes        *int                `json:"maxPushes,omitempty"`
+		MinTs            *int64              `json:"minTs,omitempty"`
+		MaxTs            *int64              `json:"maxTs,omitempty"`
+		MinAmount        *float64            `json:"minAmount,omitempty"`
+		MaxAmount        *float64            `json:"maxAmount,omitempty"`
+		AllowedNodeCodes *[]uint32           `json:"allowedNodeCodes,omitempty"`
+		MinNodeScore     *float32            `json:"minNodeScore,omitempty"`
+		MaxNodeScore     *float32            `json:"maxNodeScore,omitempty"`
+		NamedPredicates  []NamedHotPredicate `json:"namedPredicates,omitempty"`
+		Temporal         *TemporalBounds     `json:"temporal,omitempty"`
+		HopTemplate      any                 `json:"hopTemplate,omitempty"`
 	}
-	b, err := json.Marshal(&cp)
+	w := wireOpts{
+		Profile:         cp.Profile,
+		Direction:       cp.Direction,
+		MaxHops:         cp.MaxHops,
+		MinHops:         cp.MinHops,
+		CostCap:         cp.CostCap,
+		Limit:           cp.Limit,
+		MaxCandidates:   cp.MaxCandidates,
+		Budget:          cp.Budget,
+		UsePotential:    cp.UsePotential,
+		IncludeAttrs:    cp.IncludeAttrs,
+		HubThreshold:    cp.HubThreshold,
+		AllowedTypes:    cp.AllowedTypes,
+		MinSeeds:        cp.MinSeeds,
+		Alpha:           cp.Alpha,
+		Eps:             cp.Eps,
+		MaxPushes:       cp.MaxPushes,
+		MinTs:           cp.MinTs,
+		MaxTs:           cp.MaxTs,
+		MinAmount:       cp.MinAmount,
+		MaxAmount:       cp.MaxAmount,
+		MinNodeScore:    cp.MinNodeScore,
+		MaxNodeScore:    cp.MaxNodeScore,
+		NamedPredicates: cp.NamedPredicates,
+		Temporal:        cp.Temporal,
+	}
+	if cp.EdgeTypes != nil {
+		s := cp.EdgeTypes
+		w.EdgeTypes = &s
+	}
+	if cp.AllowedLabels != nil {
+		s := cp.AllowedLabels
+		w.AllowedLabels = &s
+	}
+	if cp.ExcludeLabels != nil {
+		s := cp.ExcludeLabels
+		w.ExcludeLabels = &s
+	}
+	if cp.AllowedNodeCodes != nil {
+		s := cp.AllowedNodeCodes
+		w.AllowedNodeCodes = &s
+	}
+	if cp.HopTemplateSpec != "" {
+		w.HopTemplate = cp.HopTemplateSpec
+	} else if len(cp.HopTemplate) > 0 {
+		w.HopTemplate = cp.HopTemplate
+	}
+	b, err := json.Marshal(&w)
 	if err != nil {
 		return "", err
 	}
@@ -571,6 +664,9 @@ func (s *Snapshot) withSearcher(fn func(sc uintptr) (string, error)) (string, er
 		ps = v.(*pooledSearcher)
 	} else {
 		h := s.lib.searcherNew(s.nodeCount)
+		if h == 0 {
+			return "", errors.New("rgraph: failed to allocate native searcher")
+		}
 		ps = &pooledSearcher{}
 		ps.handle.Store(h)
 		lib := s.lib
@@ -959,6 +1055,9 @@ func (s *Snapshot) Components(ctx context.Context, top uint32, opts *QueryOption
 		return s.lib.componentsJSON(s.handle, top, optsJSON, cancel)
 	})
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	var out ComponentsResult

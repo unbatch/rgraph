@@ -66,6 +66,9 @@ pub struct RgraphCancelToken {
 }
 
 thread_local! {
+    // On `windows-gnu`, `const { RefCell::new(None) }` with a `Drop` type (`Option<CString>`) expands
+    // through the OS-TLS fallback path, triggering a Clippy false positive on `missing_const_for_thread_local`.
+    #[allow(clippy::missing_const_for_thread_local)]
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
 
@@ -181,9 +184,9 @@ pub extern "C" fn rgraph_last_error() -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgraph_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
-        unsafe {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             drop(CString::from_raw(ptr));
-        }
+        }));
     }
 }
 
@@ -242,9 +245,9 @@ pub unsafe extern "C" fn rgraph_snapshot_warm(snap: *const RgraphSnapshot) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgraph_snapshot_close(snap: *mut RgraphSnapshot) {
     if !snap.is_null() {
-        unsafe {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             drop(Box::from_raw(snap));
-        }
+        }));
     }
 }
 
@@ -396,24 +399,38 @@ pub unsafe extern "C" fn rgraph_snapshot_delta_clear(snap: *const RgraphSnapshot
 /// Allocate a reusable search arena sized for `node_count` nodes.
 #[unsafe(no_mangle)]
 pub extern "C" fn rgraph_searcher_new(node_count: u32) -> *mut RgraphSearcher {
-    let n = node_count as usize;
-    Box::into_raw(Box::new(RgraphSearcher { inner: Searcher::new(n), node_count: n }))
+    if let Ok(ptr) = catch_unwind(AssertUnwindSafe(|| {
+        let n = node_count as usize;
+        Box::into_raw(Box::new(RgraphSearcher { inner: Searcher::new(n), node_count: n }))
+    })) {
+        ptr
+    } else {
+        set_error("panic in rgraph_searcher_new");
+        ptr::null_mut()
+    }
 }
 
 /// Free a searcher previously returned by [`rgraph_searcher_new`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgraph_searcher_free(searcher: *mut RgraphSearcher) {
     if !searcher.is_null() {
-        unsafe {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             drop(Box::from_raw(searcher));
-        }
+        }));
     }
 }
 
 /// Allocate a cooperative cancellation token.
 #[unsafe(no_mangle)]
 pub extern "C" fn rgraph_cancel_new() -> *mut RgraphCancelToken {
-    Box::into_raw(Box::new(RgraphCancelToken { flag: AtomicBool::new(false) }))
+    if let Ok(ptr) =
+        catch_unwind(AssertUnwindSafe(|| Box::into_raw(Box::new(RgraphCancelToken { flag: AtomicBool::new(false) }))))
+    {
+        ptr
+    } else {
+        set_error("panic in rgraph_cancel_new");
+        ptr::null_mut()
+    }
 }
 
 /// Signal cancellation on `cancel`. Lock-free and safe to invoke from another thread.
@@ -428,9 +445,9 @@ pub unsafe extern "C" fn rgraph_cancel_trigger(cancel: *const RgraphCancelToken)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgraph_cancel_free(cancel: *mut RgraphCancelToken) {
     if !cancel.is_null() {
-        unsafe {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             drop(Box::from_raw(cancel));
-        }
+        }));
     }
 }
 

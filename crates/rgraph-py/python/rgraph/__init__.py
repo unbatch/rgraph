@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import datetime
 import json
+import math
 from typing import Any, Iterable, Mapping, Sequence, Union
 
 from . import _rgraph
@@ -221,7 +223,9 @@ def _delta_ref(ref: NodeRef) -> str:
         if ref < 0:
             raise ValueError(f"Node id must be non-negative, got {ref}")
         return f"#{ref}"
-    return str(ref)
+    if isinstance(ref, str):
+        return ref
+    raise TypeError(f"Node reference must be an int node id or str ref, got {type(ref).__name__}")
 
 
 def _encode_delta(delta: DeltaOverlay | Mapping[str, Any] | None) -> str | None:
@@ -330,9 +334,10 @@ class Snapshot:
         return cls(_rgraph._NativeSnapshot.open(str(path), verify))
 
     @classmethod
-    def from_bytes(cls, data: bytes, *, verify: bool = False) -> "Snapshot":
+    def from_bytes(cls, data: bytes | bytearray | memoryview, *, verify: bool = False) -> "Snapshot":
         """Load an RGRAPH01 snapshot from an in-memory bytes buffer."""
-        return cls(_rgraph._NativeSnapshot.from_bytes(bytes(data), verify))
+        raw = data if isinstance(data, bytes) else bytes(data)
+        return cls(_rgraph._NativeSnapshot.from_bytes(raw, verify))
 
     @classmethod
     def from_arrow(
@@ -383,7 +388,7 @@ class Snapshot:
 
     def to_bytes(self) -> bytes:
         """Serialize this snapshot into an in-memory RGRAPH01 bytes object."""
-        return bytes(self._native.to_bytes())
+        return self._native.to_bytes()
 
     @property
     def node_count(self) -> int:
@@ -395,6 +400,10 @@ class Snapshot:
 
     def schema_json(self) -> str:
         return self._native.schema_json()
+
+    def schema(self) -> dict[str, Any]:
+        """Return the embedded graph schema parsed as a Python dict."""
+        return json.loads(self._native.schema_json())
 
     def info(self) -> dict[str, Any]:
         return json.loads(self._native.info_json())
@@ -422,7 +431,9 @@ class Snapshot:
             if ref < 0:
                 raise ValueError(f"Node id must be non-negative, got {ref}")
             return ref
-        resolved = self._native.resolve_ref(str(ref))
+        if not isinstance(ref, str):
+            raise TypeError(f"Node reference must be an int node id or str ref, got {type(ref).__name__}")
+        resolved = self._native.resolve_ref(ref)
         if resolved is None:
             raise KeyError(f"Node reference not found: {ref!r}")
         return int(resolved)
@@ -641,6 +652,7 @@ class Snapshot:
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
         predicate: EdgePredicate | Mapping[str, Any] | None = None,
+        temporal: TemporalBounds | Mapping[str, Any] | None = None,
         delta: DeltaOverlay | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         opts_json = _encode_query_opts(
@@ -650,6 +662,7 @@ class Snapshot:
             allowed_labels=allowed_labels,
             exclude_labels=exclude_labels,
             predicate=predicate,
+            temporal=temporal,
         )
         return json.loads(
             self._native.expand_json(
@@ -721,6 +734,7 @@ class Snapshot:
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
         predicate: EdgePredicate | Mapping[str, Any] | None = None,
+        temporal: TemporalBounds | Mapping[str, Any] | None = None,
         delta: DeltaOverlay | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         seed_ids = [self._resolve_node(s) for s in seeds]
@@ -731,6 +745,7 @@ class Snapshot:
             allowed_labels=allowed_labels,
             exclude_labels=exclude_labels,
             predicate=predicate,
+            temporal=temporal,
         )
         return json.loads(
             self._native.meet_json(
@@ -803,6 +818,7 @@ class Snapshot:
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
         predicate: EdgePredicate | Mapping[str, Any] | None = None,
+        temporal: TemporalBounds | Mapping[str, Any] | None = None,
         delta: DeltaOverlay | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         seed_ids = [self._resolve_node(s) for s in seeds]
@@ -813,6 +829,7 @@ class Snapshot:
             allowed_labels=allowed_labels,
             exclude_labels=exclude_labels,
             predicate=predicate,
+            temporal=temporal,
         )
         return json.loads(
             self._native.ppr_json(
@@ -838,6 +855,7 @@ class Snapshot:
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
         predicate: EdgePredicate | Mapping[str, Any] | None = None,
+        temporal: TemporalBounds | Mapping[str, Any] | None = None,
         delta: DeltaOverlay | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         opts_json = _encode_query_opts(
@@ -847,10 +865,28 @@ class Snapshot:
             allowed_labels=allowed_labels,
             exclude_labels=exclude_labels,
             predicate=predicate,
+            temporal=temporal,
         )
         return json.loads(
             self._native.components_json(top, profile, opts_json, _encode_delta(delta))
         )
+
+
+def _is_missing_scalar(v: Any) -> bool:
+    return v is None or (isinstance(v, float) and math.isnan(v))
+
+
+def _coerce_ts_cell(v: Any) -> int:
+    if _is_missing_scalar(v):
+        return -(1 << 63)
+    if isinstance(v, datetime.datetime):
+        if v.tzinfo is None:
+            v = v.replace(tzinfo=datetime.timezone.utc)
+        return int(v.timestamp())
+    if isinstance(v, datetime.date):
+        dt = datetime.datetime(v.year, v.month, v.day, tzinfo=datetime.timezone.utc)
+        return int(dt.timestamp())
+    return int(v)
 
 
 def from_arrow(
@@ -877,51 +913,51 @@ def from_arrow(
 
     if key_col not in nd:
         raise ValueError(f"nodes table is missing required column {key_col!r}")
-    node_keys = ["" if v is None else str(v) for v in nd[key_col]]
+    node_keys = ["" if _is_missing_scalar(v) else str(v) for v in nd[key_col]]
     n = len(node_keys)
     node_labels = (
-        ["Node" if v is None else str(v) for v in nd[label_col]]
+        ["Node" if _is_missing_scalar(v) else str(v) for v in nd[label_col]]
         if label_col in nd
         else ["Node"] * n
     )
     node_names = (
-        ["" if v is None else str(v) for v in nd[name_col]]
+        ["" if _is_missing_scalar(v) else str(v) for v in nd[name_col]]
         if name_col in nd
         else []
     )
     node_codes = (
-        [0 if v is None else int(v) for v in nd[code_col]]
+        [0 if _is_missing_scalar(v) else int(v) for v in nd[code_col]]
         if code_col in nd
         else None
     )
     node_scores = (
-        [float("nan") if v is None else float(v) for v in nd[score_col]]
+        [float("nan") if _is_missing_scalar(v) else float(v) for v in nd[score_col]]
         if score_col in nd
         else None
     )
 
     if src_col not in ed or dst_col not in ed:
         raise ValueError(f"edges table must contain {src_col!r} and {dst_col!r} columns")
-    edge_srcs = ["" if v is None else str(v) for v in ed[src_col]]
-    edge_dsts = ["" if v is None else str(v) for v in ed[dst_col]]
+    edge_srcs = ["" if _is_missing_scalar(v) else str(v) for v in ed[src_col]]
+    edge_dsts = ["" if _is_missing_scalar(v) else str(v) for v in ed[dst_col]]
     m = len(edge_srcs)
     edge_types = (
-        ["LINK" if v is None else str(v) for v in ed[type_col]]
+        ["LINK" if _is_missing_scalar(v) else str(v) for v in ed[type_col]]
         if type_col in ed
         else ["LINK"] * m
     )
     edge_weights = (
-        [None if v is None else float(v) for v in ed[weight_col]]
+        [None if _is_missing_scalar(v) else float(v) for v in ed[weight_col]]
         if weight_col in ed
         else None
     )
     edge_timestamps = (
-        [-(1 << 63) if v is None else int(v) for v in ed[ts_col]]
+        [_coerce_ts_cell(v) for v in ed[ts_col]]
         if ts_col in ed
         else None
     )
     edge_amounts = (
-        [float("nan") if v is None else float(v) for v in ed[amount_col]]
+        [float("nan") if _is_missing_scalar(v) else float(v) for v in ed[amount_col]]
         if amount_col in ed
         else None
     )
@@ -999,12 +1035,16 @@ def _iter_nodes_and_edges(result: Mapping[str, Any]) -> tuple[dict[int, dict[str
     return nodes, edges
 
 
-def to_networkx(result: Mapping[str, Any]) -> Any:
-    """Convert a path, paths, cycles, or expand result dict into a `networkx.DiGraph`."""
+def to_networkx(result: Mapping[str, Any], *, multi: bool = False) -> Any:
+    """Convert a path, paths, cycles, or expand result dict into a NetworkX graph.
+
+    Returns a `networkx.DiGraph` by default, or a `networkx.MultiDiGraph` when
+    ``multi=True`` to preserve parallel multi-type edges between the same node pair.
+    """
     import networkx as nx  # type: ignore[import-not-found]
 
     nodes, edges = _iter_nodes_and_edges(result)
-    graph = nx.DiGraph()
+    graph = nx.MultiDiGraph() if multi else nx.DiGraph()
     for nid, n in nodes.items():
         attrs = {k: v for k, v in n.items() if k != "id"}
         graph.add_node(nid, **attrs)
@@ -1013,7 +1053,10 @@ def to_networkx(result: Mapping[str, Any]) -> Any:
         if e.get("forward") is False:
             u, v = v, u
         attrs = {k: val for k, val in e.items() if k not in ("from", "to")}
-        graph.add_edge(u, v, **attrs)
+        if multi:
+            graph.add_edge(u, v, key=e.get("type"), **attrs)
+        else:
+            graph.add_edge(u, v, **attrs)
     return graph
 
 

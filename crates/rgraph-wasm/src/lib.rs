@@ -12,7 +12,7 @@ use std::sync::Arc;
 use rgraph_core::delta::DeltaOverlay;
 use rgraph_core::engine::{DeltaMutation, QueryEngine, QuerySpec, delta_stats_to_json};
 use rgraph_core::graph::{CancelToken, NodeId};
-use rgraph_core::pack::open_snapshot_from_bytes;
+use rgraph_core::pack::{open_snapshot_from_bytes, open_snapshot_from_vec};
 use rgraph_core::report;
 use rgraph_core::search::Searcher;
 use rgraph_core::snapshot::Snapshot;
@@ -35,6 +35,13 @@ impl WasmSnapshot {
     /// Callable on native targets (including unit tests) without invoking JS host imports.
     pub fn from_shared_bytes(bytes: Arc<[u8]>, verify: bool) -> Result<Self, String> {
         let snap = open_snapshot_from_bytes(bytes, verify).map_err(|e| e.to_string())?;
+        let searcher = RefCell::new(Searcher::new(snap.graph.node_count()));
+        Ok(Self { snap, searcher, delta: RefCell::new(DeltaOverlay::new()) })
+    }
+
+    /// Construct a [`WasmSnapshot`] directly from an owned `Vec<u8>` without duplicating the buffer.
+    pub fn from_owned_bytes(bytes: Vec<u8>, verify: bool) -> Result<Self, String> {
+        let snap = open_snapshot_from_vec(bytes, verify).map_err(|e| e.to_string())?;
         let searcher = RefCell::new(Searcher::new(snap.graph.node_count()));
         Ok(Self { snap, searcher, delta: RefCell::new(DeltaOverlay::new()) })
     }
@@ -339,19 +346,25 @@ impl WasmSnapshot {
     }
 }
 
-fn to_js_err(msg: &str) -> JsValue {
-    JsValue::from_str(msg)
+/// Return the compiled `rgraph-wasm` / `rgraph-core` version string.
+#[must_use]
+#[wasm_bindgen]
+pub fn version() -> String {
+    rgraph_core::VERSION.to_string()
+}
+
+fn to_js_err(msg: &str) -> JsError {
+    JsError::new(msg)
 }
 
 #[wasm_bindgen]
 #[allow(clippy::needless_pass_by_value)]
 impl WasmSnapshot {
     /// Load an `RGRAPH01` binary snapshot from a `Uint8Array`, taking ownership of
-    /// the transferred buffer so it is released immediately once converted into shared storage.
+    /// the transferred buffer without allocating a second full-file copy.
     #[wasm_bindgen(js_name = fromBytes)]
-    pub fn from_bytes(bytes: Vec<u8>, verify: bool) -> Result<Self, JsValue> {
-        let shared: Arc<[u8]> = Arc::from(bytes);
-        Self::from_shared_bytes(shared, verify).map_err(|e| to_js_err(&e))
+    pub fn from_bytes(bytes: Vec<u8>, verify: bool) -> Result<Self, JsError> {
+        Self::from_owned_bytes(bytes, verify).map_err(|e| to_js_err(&e))
     }
 
     /// Number of nodes in the snapshot.
@@ -382,17 +395,17 @@ impl WasmSnapshot {
         report::snapshot_summary_to_json(&self.snap)
     }
 
-    /// Resolve `"Label:key"`, a raw key, or `"#id"` to a dense node id (`-1` if not found).
+    /// Resolve `"Label:key"`, a raw key, or `"#id"` to a dense node id (`undefined` if not found).
     #[must_use]
     #[wasm_bindgen(js_name = resolveRef)]
-    pub fn resolve_ref(&self, spec: &str) -> i64 {
-        self.snap.resolve_ref(spec).map_or(-1, i64::from)
+    pub fn resolve_ref(&self, spec: &str) -> Option<u32> {
+        self.snap.resolve_ref(spec)
     }
 
     /// Transactionally apply a JSON [`DeltaMutation`] (`addEdges`, `deleteEdges`, `patchNodes`)
     /// to this snapshot's live in-memory [`DeltaOverlay`], returning updated delta stats JSON.
     #[wasm_bindgen(js_name = applyDeltaJson)]
-    pub fn apply_delta_json(&self, mutation_json: &str) -> Result<String, JsValue> {
+    pub fn apply_delta_json(&self, mutation_json: &str) -> Result<String, JsError> {
         self.apply_delta_json_inner(mutation_json).map_err(|e| to_js_err(&e))
     }
 
@@ -411,7 +424,7 @@ impl WasmSnapshot {
 
     /// Return one node (with optional attributes, including live delta patches) as a JSON string.
     #[wasm_bindgen(js_name = nodeJson)]
-    pub fn node_json(&self, node_id: u32, include_attrs: bool) -> Result<String, JsValue> {
+    pub fn node_json(&self, node_id: u32, include_attrs: bool) -> Result<String, JsError> {
         self.node_json_inner(node_id, include_attrs).map_err(|e| to_js_err(&e))
     }
 
@@ -424,7 +437,7 @@ impl WasmSnapshot {
         limit: u32,
         sort_by_degree: bool,
         include_attrs: bool,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         self.search_nodes_json_inner(query, label.as_deref(), limit, sort_by_degree, include_attrs)
             .map_err(|e| to_js_err(&e))
     }
@@ -439,7 +452,7 @@ impl WasmSnapshot {
         max_hops: Option<u8>,
         cost_cap: Option<f64>,
         include_attrs: bool,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         self.pair_json_inner(source, target, profile.as_deref(), max_hops, cost_cap, include_attrs)
             .map_err(|e| to_js_err(&e))
     }
@@ -448,7 +461,7 @@ impl WasmSnapshot {
     /// `predicate`, `temporal`, `hopTemplate`, `direction`, `edgeTypes`, `allowedLabels`,
     /// `excludeLabels`, `hubThreshold`, and active [`DeltaOverlay`] mutations.
     #[wasm_bindgen(js_name = pairWithOptsJson)]
-    pub fn pair_with_opts_json(&self, source: u32, target: u32, opts_json: Option<String>) -> Result<String, JsValue> {
+    pub fn pair_with_opts_json(&self, source: u32, target: u32, opts_json: Option<String>) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.pair_with_spec(source, target, &spec).map_err(|e| to_js_err(&e))
     }
@@ -464,7 +477,7 @@ impl WasmSnapshot {
         max_hops: Option<u8>,
         cost_cap: Option<f64>,
         include_attrs: bool,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         self.yens_json_inner(source, target, k, profile.as_deref(), max_hops, cost_cap, include_attrs)
             .map_err(|e| to_js_err(&e))
     }
@@ -477,7 +490,7 @@ impl WasmSnapshot {
         target: u32,
         k: u32,
         opts_json: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.yens_with_spec(source, target, k, &spec).map_err(|e| to_js_err(&e))
     }
@@ -493,7 +506,7 @@ impl WasmSnapshot {
         max_hops: Option<u8>,
         limit: u32,
         include_attrs: bool,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         self.shortest_json_inner(source, target, profile.as_deref(), min_hops, max_hops, limit, include_attrs)
             .map_err(|e| to_js_err(&e))
     }
@@ -505,7 +518,7 @@ impl WasmSnapshot {
         source: u32,
         target: u32,
         opts_json: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.enumerate_with_spec(source, target, true, &spec).map_err(|e| to_js_err(&e))
     }
@@ -521,7 +534,7 @@ impl WasmSnapshot {
         max_hops: Option<u8>,
         limit: u32,
         include_attrs: bool,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         self.pattern_json_inner(source, target, profile.as_deref(), min_hops, max_hops, limit, include_attrs)
             .map_err(|e| to_js_err(&e))
     }
@@ -533,7 +546,7 @@ impl WasmSnapshot {
         source: u32,
         target: u32,
         opts_json: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.enumerate_with_spec(source, target, false, &spec).map_err(|e| to_js_err(&e))
     }
@@ -547,7 +560,7 @@ impl WasmSnapshot {
         limit: u32,
         profile: Option<String>,
         include_attrs: bool,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         self.expand_json_inner(source, depth, limit, profile.as_deref(), include_attrs).map_err(|e| to_js_err(&e))
     }
 
@@ -559,7 +572,7 @@ impl WasmSnapshot {
         depth: u8,
         limit: u32,
         opts_json: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.expand_with_spec(source, depth, limit, &spec).map_err(|e| to_js_err(&e))
     }
@@ -574,14 +587,14 @@ impl WasmSnapshot {
         cost_cap: Option<f64>,
         limit: u32,
         include_attrs: bool,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         self.reach_json_inner(source, profile.as_deref(), max_hops, cost_cap, limit, include_attrs)
             .map_err(|e| to_js_err(&e))
     }
 
     /// Run bounded single-source reachability with a full JSON options object.
     #[wasm_bindgen(js_name = reachWithOptsJson)]
-    pub fn reach_with_opts_json(&self, source: u32, opts_json: Option<String>) -> Result<String, JsValue> {
+    pub fn reach_with_opts_json(&self, source: u32, opts_json: Option<String>) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.reach_with_spec(source, &spec).map_err(|e| to_js_err(&e))
     }
@@ -597,14 +610,14 @@ impl WasmSnapshot {
         min_seeds: u32,
         limit: u32,
         include_attrs: bool,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         self.meet_json_inner(seeds, profile.as_deref(), max_hops, cost_cap, min_seeds, limit, include_attrs)
             .map_err(|e| to_js_err(&e))
     }
 
     /// Discover bridge / meeting-point nodes with a full JSON options object.
     #[wasm_bindgen(js_name = meetWithOptsJson)]
-    pub fn meet_with_opts_json(&self, seeds: &[u32], opts_json: Option<String>) -> Result<String, JsValue> {
+    pub fn meet_with_opts_json(&self, seeds: &[u32], opts_json: Option<String>) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.meet_with_spec(seeds, &spec).map_err(|e| to_js_err(&e))
     }
@@ -620,14 +633,14 @@ impl WasmSnapshot {
         cost_cap: Option<f64>,
         limit: u32,
         include_attrs: bool,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         self.cycles_json_inner(seed, profile.as_deref(), min_hops, max_hops, cost_cap, limit, include_attrs)
             .map_err(|e| to_js_err(&e))
     }
 
     /// Detect bounded simple cycles with a full JSON options object.
     #[wasm_bindgen(js_name = cyclesWithOptsJson)]
-    pub fn cycles_with_opts_json(&self, seed: u32, opts_json: Option<String>) -> Result<String, JsValue> {
+    pub fn cycles_with_opts_json(&self, seed: u32, opts_json: Option<String>) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.cycles_with_spec(seed, &spec).map_err(|e| to_js_err(&e))
     }
@@ -642,26 +655,26 @@ impl WasmSnapshot {
         eps: Option<f64>,
         limit: u32,
         include_attrs: bool,
-    ) -> Result<String, JsValue> {
+    ) -> Result<String, JsError> {
         self.ppr_json_inner(seeds, profile.as_deref(), alpha, eps, limit, include_attrs).map_err(|e| to_js_err(&e))
     }
 
     /// Compute Local Push Personalized `PageRank` with a full JSON options object.
     #[wasm_bindgen(js_name = pprWithOptsJson)]
-    pub fn ppr_with_opts_json(&self, seeds: &[u32], opts_json: Option<String>) -> Result<String, JsValue> {
+    pub fn ppr_with_opts_json(&self, seeds: &[u32], opts_json: Option<String>) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.ppr_with_spec(seeds, &spec).map_err(|e| to_js_err(&e))
     }
 
     /// Compute weakly connected components summary.
     #[wasm_bindgen(js_name = componentsJson)]
-    pub fn components_json(&self, top: u32, profile: Option<String>) -> Result<String, JsValue> {
+    pub fn components_json(&self, top: u32, profile: Option<String>) -> Result<String, JsError> {
         self.components_json_inner(top, profile.as_deref()).map_err(|e| to_js_err(&e))
     }
 
     /// Compute weakly connected components summary with a full JSON options object.
     #[wasm_bindgen(js_name = componentsWithOptsJson)]
-    pub fn components_with_opts_json(&self, top: u32, opts_json: Option<String>) -> Result<String, JsValue> {
+    pub fn components_with_opts_json(&self, top: u32, opts_json: Option<String>) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.components_with_spec(top, &spec).map_err(|e| to_js_err(&e))
     }
@@ -746,8 +759,9 @@ mod tests {
         assert_eq!(ws.edge_count(), 5);
         assert!(ws.info_json().contains("\"dataset\":\"wasm-test\""));
         assert!(ws.schema_json().contains("\"OWNS\""));
-        assert_eq!(ws.resolve_ref("Person:p0"), 0);
-        assert_eq!(ws.resolve_ref("missing"), -1);
+        assert_eq!(version(), rgraph_core::VERSION);
+        assert_eq!(ws.resolve_ref("Person:p0"), Some(0));
+        assert_eq!(ws.resolve_ref("missing"), None);
 
         let n0 = ws.node_json_inner(0, true).expect("node0");
         assert!(n0.contains("\"country\":\"US\""), "{n0}");
