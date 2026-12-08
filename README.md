@@ -1,14 +1,14 @@
-# rgraph
+<h1 align="center"><img src="docs/assets/banner.png" alt="rgraph"></h1>
 
 **Zero-bloat memory-mapped CSR graph engine for hop-constrained weighted shortest paths, Yen's *k*-shortest simple paths, chronological & hop-typed AML analytics, and multi-dataset GraphRAG serving on 100M+ node graphs.**
 
-[![CI](https://github.com/unbatch/rgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/unbatch/rgraph/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v0.1.2-0ea5e9.svg)](CHANGELOG.md)
-[![Rust](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](Cargo.toml)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Core Deps](https://img.shields.io/badge/core%20deps-memmap2%20only%20%280%20on%20wasm32%29-16a34a.svg)](crates/rgraph-core/README.md)
-[![MCP](https://img.shields.io/badge/MCP-2025--03--26-8b5cf6.svg)](docs/service.md#native-mcp-server-post-mcp--rgraph-mcp-stdio-binary)
-[![Bindings](https://img.shields.io/badge/bindings-Go%20%C2%B7%20Python%20%C2%B7%20WASM%20%C2%B7%20C--ABI-6366f1.svg)](#workspace-layout)
+[![CI](https://img.shields.io/github/actions/workflow/status/unbatch/rgraph/ci.yml?branch=main&label=ci&style=flat-square&labelColor=101418)](https://github.com/unbatch/rgraph/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/release-v0.1.2-ff5a1f?style=flat-square&labelColor=101418)](CHANGELOG.md)
+[![Rust](https://img.shields.io/badge/rust-1.100%2B-ff5a1f?style=flat-square&labelColor=101418)](Cargo.toml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-ff5a1f?style=flat-square&labelColor=101418)](LICENSE)
+[![Core Deps](https://img.shields.io/badge/core%20deps-memmap2%20only%20%280%20on%20wasm32%29-ff5a1f?style=flat-square&labelColor=101418)](crates/rgraph-core/README.md)
+[![MCP](https://img.shields.io/badge/MCP-2025--03--26-ff5a1f?style=flat-square&labelColor=101418)](docs/service.md#native-mcp-server-post-mcp--rgraph-mcp-stdio-binary)
+[![Bindings](https://img.shields.io/badge/bindings-Go%2C%20Python%2C%20WASM%2C%20C--ABI-ff5a1f?style=flat-square&labelColor=101418)](#workspace-layout)
 
 ---
 
@@ -408,8 +408,10 @@ Custom domain rules plug directly into the search kernel via `HopFilter` and `Pa
 - [Open Dataset ETL & R2 Bundles](scripts/datasets/README.md)
 - [Architectural Roadmap](docs/roadmap.md)
 - [Examples Guide](examples/README.md) & [Fuzzing Guide](fuzz/README.md)
-- Crate & Binding Guides: [`rgraph-core`](crates/rgraph-core/README.md) · [`rgraph-cli`](crates/rgraph-cli/README.md) · [`rgraph-service`](crates/rgraph-service/README.md) · [`rgraph-ffi`](crates/rgraph-ffi/README.md) · [`bindings/go`](bindings/go/README.md) · [`rgraph-py`](crates/rgraph-py/README.md) · [`rgraph-wasm`](crates/rgraph-wasm/README.md)
-- [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+- Crate & Binding Guides: [`rgraph-core`](crates/rgraph-core/README.md), [`rgraph-cli`](crates/rgraph-cli/README.md), [`rgraph-service`](crates/rgraph-service/README.md), [`rgraph-ffi`](crates/rgraph-ffi/README.md), [`bindings/go`](bindings/go/README.md), [`rgraph-py`](crates/rgraph-py/README.md), [`rgraph-wasm`](crates/rgraph-wasm/README.md)
+- [Changelog](CHANGELOG.md)
+- [Security Policy](SECURITY.md)
+- [Contributing](CONTRIBUTING.md)
 
 ## License
 
