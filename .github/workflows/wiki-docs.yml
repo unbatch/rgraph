@@ -1,0 +1,27 @@
+name: Wiki docs
+
+# Wiki edits trigger a redeploy of unbatch.dev, which renders the wiki at
+# https://unbatch.dev/docs/rgraph/. Without SITE_DISPATCH_TOKEN the site still
+# picks up changes on its daily build.
+on: gollum
+
+permissions: {}
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask unbatch/site to rebuild the docs
+        env:
+          TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::SITE_DISPATCH_TOKEN is not set; unbatch.dev picks up wiki changes on its daily build"
+            exit 0
+          fi
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/unbatch/site/dispatches \
+            -d '{"event_type":"wiki-updated"}'
