@@ -70,30 +70,64 @@ python3 scripts/datasets/build_eu_ted.py \
 
 ---
 
-## 3. Cloudflare R2 / S3 Bucket Layout, Upload & `rgraphd` Live Sync
+## 3. Cloudflare R2 Distribution (`https://data.unbatch.dev/rgraph/`) & `rgraphd` Live Sync
 
-Recommended public (read-only) bucket structure (`https://datasets.example.com/rgraph/`):
+Hosted public (read-only) bucket structure at **`https://data.unbatch.dev/rgraph/`**:
 
 ```text
 rgraph/
-  icij-offshore-leaks/
+  cc-2026-domain/
     latest/
-      icij-offshore-leaks.rgraph.gz
-      icij-offshore-leaks.rgraph.gz.sha256
-      icij-offshore-leaks.rgraph.sha256
-      NOTICE.txt
-      curated-queries.json
-      manifest.json
-  eu-ted-2023/
-    latest/
-      eu-ted-2023.rgraph.gz
-      eu-ted-2023.rgraph.gz.sha256
-      eu-ted-2023.rgraph.sha256
+      cc-2026-domain.rgraph.gz          # 10.95 GiB (145.6M nodes / 3.33B CSR arcs)
+      cc-2026-domain.rgraph.gz.sha256
+      cc-2026-domain.rgraph.sha256
       NOTICE.txt
       manifest.json
 ```
 
-### Upload with `rclone` or AWS CLI (S3-Compatible R2 Endpoint)
+### Auto-Sync Directly with `rgraphd --manifest-url`
+
+`rgraphd` natively consumes `manifest.json` for zero-downtime verified updates (SHA-256 + gzip decompression + `RGRAPH01` checksum verification + atomic hot-swap):
+
+```bash
+./target/release/rgraphd \
+  --snapshot ./data/cc-2026-domain.rgraph \
+  --manifest-url "https://data.unbatch.dev/rgraph/cc-2026-domain/latest/manifest.json" \
+  --sync-interval-secs 3600 \
+  --allow-anonymous
+```
+
+See [`docs/service.md`](../../docs/service.md#r2--s3-manifestjson-sync-puller-adminsync) for per-dataset `[graphs.*]` sync configuration and SSRF / `file://` security controls.
+
+### Fetch & Verify Manually on Any Host
+
+Linux / macOS:
+
+```bash
+./scripts/fetch-dataset.sh \
+  --url "https://data.unbatch.dev/rgraph/cc-2026-domain/latest/cc-2026-domain.rgraph.gz" \
+  --sha256 "1c75f4556fcd6e46178326be32e6ecb64ae83c321b23230050b3293d626f6b51" \
+  --out ./data/cc-2026-domain.rgraph
+```
+
+Windows (PowerShell):
+
+```powershell
+.\scripts\fetch-dataset.ps1 `
+  -Url "https://data.unbatch.dev/rgraph/cc-2026-domain/latest/cc-2026-domain.rgraph.gz" `
+  -Sha256 "1c75f4556fcd6e46178326be32e6ecb64ae83c321b23230050b3293d626f6b51" `
+  -Out .\data\cc-2026-domain.rgraph
+```
+
+Or launch `rgraphd` in Docker directly against the hosted R2 snapshot:
+
+```bash
+RGRAPH_SNAPSHOT_URL="https://data.unbatch.dev/rgraph/cc-2026-domain/latest/cc-2026-domain.rgraph.gz" \
+RGRAPH_SNAPSHOT_SHA256="1c75f4556fcd6e46178326be32e6ecb64ae83c321b23230050b3293d626f6b51" \
+docker compose up --build
+```
+
+### Upload Custom Bundles with `rclone` or AWS CLI (S3-Compatible R2 Endpoint)
 
 ```bash
 # Option A: AWS CLI pointed at Cloudflare R2 S3 endpoint
@@ -109,45 +143,3 @@ rclone sync ./r2_ready/icij-offshore-leaks/ \
 ```
 
 *(Omit `--exclude "*.rgraph"` if you also want to host the uncompressed snapshot for direct range-read / HTTP streaming clients.)*
-
-### Auto-Sync Directly with `rgraphd --manifest-url`
-
-`rgraphd` natively consumes the `manifest.json` files emitted by `build_icij.py` and `build_eu_ted.py` for zero-downtime verified updates (SHA-256 + gzip decompression + `RGRAPH01` checksum verification + atomic hot-swap):
-
-```bash
-./target/release/rgraphd \
-  --snapshot ./data/icij.rgraph \
-  --manifest-url "https://<public-r2-domain>/rgraph/icij-offshore-leaks/latest/manifest.json" \
-  --sync-interval-secs 300 \
-  --allow-anonymous
-```
-
-See [`docs/service.md`](../../docs/service.md#r2--s3-manifestjson-sync-puller-adminsync) for per-dataset `[graphs.*]` sync configuration and SSRF / `file://` security controls.
-
-### Fetch & Verify Manually on Any Host
-
-Linux / macOS:
-
-```bash
-./scripts/fetch-dataset.sh \
-  --url "https://<public-r2-domain>/rgraph/icij-offshore-leaks/latest/icij-offshore-leaks.rgraph.gz" \
-  --sha256 "<expected-sha256>" \
-  --out ./data/graph.rgraph
-```
-
-Windows (PowerShell):
-
-```powershell
-.\scripts\fetch-dataset.ps1 `
-  -Url "https://<public-r2-domain>/rgraph/icij-offshore-leaks/latest/icij-offshore-leaks.rgraph.gz" `
-  -Sha256 "<expected-sha256>" `
-  -Out .\data\graph.rgraph
-```
-
-Or launch `rgraphd` in Docker directly against an R2/S3 URL:
-
-```bash
-RGRAPH_SNAPSHOT_URL="https://<public-r2-domain>/rgraph/icij-offshore-leaks/latest/icij-offshore-leaks.rgraph.gz" \
-RGRAPH_SNAPSHOT_SHA256="<expected-sha256>" \
-docker compose up --build
-```

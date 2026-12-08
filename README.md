@@ -300,23 +300,24 @@ curl -s -X POST http://127.0.0.1:8080/admin/delta \
   }'
 ```
 
-### 7. Open Datasets & Cloudflare R2 / S3 Distribution
+### 7. Open Datasets & Cloudflare R2 Distribution (`data.unbatch.dev`)
 
-Zero-pip-dependency Python 3 ETL pipelines and declarative schemas for real public graphs live in [`scripts/datasets/`](scripts/datasets/README.md):
+Prebuilt `RGRAPH01` snapshots and zero-pip-dependency Python 3 ETL pipelines live in [`scripts/datasets/`](scripts/datasets/README.md):
 
-- **ICIJ Offshore Leaks Database** (`build_icij.py` + `icij_schema.toml`): ~2.02M nodes, ~2.90M collapsed edges (412 MiB `.rgraph`, ~89 MiB `.rgraph.gz`), dual-role deduplication, `HAS_INTERMEDIARY` orientation flip, curated corporate queries, and ODbL / CC BY-SA `NOTICE.txt`.
+- **Common Crawl 2026 Web Hostgraph (`cc-2026-domain`)** *(hosted on Cloudflare R2)*: **145,593,231 domain nodes / 1,664,605,536 directed edges / 3,329,211,072 CSR arcs** (`21.60 GiB` `.rgraph`, **`10.95 GiB` `.rgraph.gz`**, `16.72 GiB` hot CSR, `51 KiB` compressed Roaring `LabelIndex`).
+- **ICIJ Offshore Leaks Database** (`build_icij.py` + `icij_schema.toml`): ~2.02M nodes, ~2.90M collapsed edges, dual-role deduplication, `HAS_INTERMEDIARY` orientation flip, curated corporate queries, and ODbL / CC BY-SA `NOTICE.txt`.
 - **EU TED 2023 Contract Award Notices** (`build_eu_ted.py` + `eu_ted_schema.toml`): EUR-value-weighted public procurement graph (`AWARDED_TO`, `CO_AWARDED`, CPV sectors, NUTS regions) with EC Reuse Notice (`2011/833/EU`).
 
 ```bash
-# Fetch & verify a prebuilt snapshot from Cloudflare R2 / S3
+# Fetch & verify the prebuilt 145.6M-node Common Crawl Web Hostgraph from Cloudflare R2
 ./scripts/fetch-dataset.sh \
-  --url "https://<r2-domain>/rgraph/icij-offshore-leaks/latest/icij-offshore-leaks.rgraph.gz" \
-  --sha256 "<hex>" \
-  --out ./data/graph.rgraph
+  --url "https://data.unbatch.dev/rgraph/cc-2026-domain/latest/cc-2026-domain.rgraph.gz" \
+  --sha256 "1c75f4556fcd6e46178326be32e6ecb64ae83c321b23230050b3293d626f6b51" \
+  --out ./data/cc-2026-domain.rgraph
 
-# Or boot Docker Compose directly from an R2/S3 snapshot URL
-RGRAPH_SNAPSHOT_URL="https://<r2-domain>/rgraph/icij-offshore-leaks/latest/icij-offshore-leaks.rgraph.gz" \
-RGRAPH_SNAPSHOT_SHA256="<hex>" \
+# Or boot Docker Compose directly against the hosted R2 snapshot
+RGRAPH_SNAPSHOT_URL="https://data.unbatch.dev/rgraph/cc-2026-domain/latest/cc-2026-domain.rgraph.gz" \
+RGRAPH_SNAPSHOT_SHA256="1c75f4556fcd6e46178326be32e6ecb64ae83c321b23230050b3293d626f6b51" \
 docker compose up --build
 ```
 
