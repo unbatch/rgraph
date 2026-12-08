@@ -37,7 +37,7 @@ struct HttpResp {
 }
 
 async fn send_http(addr: SocketAddr, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> HttpResp {
-    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let stream = TcpStream::connect(addr).await.expect("connect");
     let payload = body.unwrap_or("");
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     if let Some(tok) = token {
@@ -49,10 +49,28 @@ async fn send_http(addr: SocketAddr, method: &str, path: &str, token: Option<&st
     }
     req.push_str("\r\n");
     req.push_str(payload);
-    stream.write_all(req.as_bytes()).await.expect("write");
-
+    let (mut rd, mut wr) = stream.into_split();
+    let write_fut = async {
+        if let Err(err) = wr.write_all(req.as_bytes()).await {
+            match err.kind() {
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset => {}
+                _ => panic!("write: {err:?}"),
+            }
+        }
+    };
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.expect("read");
+    let read_fut = async {
+        match rd.read_to_end(&mut raw).await {
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) && !raw.is_empty() => {}
+            Err(err) => panic!("read: {err:?}"),
+        }
+    };
+    tokio::join!(write_fut, read_fut);
     let text = String::from_utf8_lossy(&raw).into_owned();
     let (head, body_raw) = text.split_once("\r\n\r\n").expect("valid HTTP response");
     let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
