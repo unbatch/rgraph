@@ -3,13 +3,23 @@
 *.ps1 text eol=crlf
 *.rs text eol=lf
 *.toml text eol=lf
+*.lock text eol=lf
+*.mod text eol=lf
 *.md text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
 *.py text eol=lf
+*.pyi text eol=lf
 *.go text eol=lf
 *.h text eol=lf
 *.html text eol=lf
 *.json text eol=lf
+*.csv text eol=lf
+*.jsonl text eol=lf
+Dockerfile text eol=lf
+LICENSE text eol=lf
+.dockerignore text eol=lf
+.gitignore text eol=lf
 *.rgraph binary
 *.gz binary
+*.parquet binary

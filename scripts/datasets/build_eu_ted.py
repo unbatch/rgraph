@@ -105,14 +105,18 @@ def download_file_get(url: str, dest: Path) -> None:
     tmp = dest.with_suffix(dest.suffix + ".part")
     total = 0
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=240) as resp, tmp.open("wb") as out:
-        while True:
-            chunk = resp.read(1 << 20)
-            if not chunk:
-                break
-            out.write(chunk)
-            total += len(chunk)
-    tmp.replace(dest)
+    try:
+        with urllib.request.urlopen(req, timeout=240) as resp, tmp.open("wb") as out:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+                total += len(chunk)
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     dt_s = max(time.monotonic() - t0, 1e-6)
     print(f"[download] {total / (1 << 20):.2f} MiB in {dt_s:.1f}s", flush=True)
 
@@ -175,7 +179,13 @@ def parse_nuts_codes(raw_nuts: str, fallback_country: str) -> list[str]:
 def extract_ted_csvs(zf: zipfile.ZipFile, nodes_csv: Path, edges_csv: Path, max_rows: int | None) -> dict:
     csv.field_size_limit(min(sys.maxsize, 10 * 1024 * 1024))
     t0 = time.monotonic()
-    csv_members = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+    csv_members = [
+        n
+        for n in zf.namelist()
+        if n.lower().endswith(".csv")
+        and not n.startswith("__MACOSX/")
+        and not Path(n).name.startswith("._")
+    ]
     if not csv_members:
         raise RuntimeError("EU TED zip archive contains no CSV files")
     member = csv_members[0]

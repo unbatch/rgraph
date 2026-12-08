@@ -4,9 +4,13 @@ services:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "8080:8080"
+      # Bind to localhost by default because this demo enables --allow-anonymous and --cors "*".
+      # Override with RGRAPH_BIND_HOST=0.0.0.0 only behind authentication or on a trusted network.
+      - "${RGRAPH_BIND_HOST:-127.0.0.1}:8080:8080"
     volumes:
-      - ./data:/var/lib/rgraph/data
+      # Named volume inherits UID 10001 (rgraph:rgraph) ownership cleanly on Linux, macOS, and Windows.
+      # If switching to a host bind mount (`./data:/var/lib/rgraph/data`), run `chown -R 10001:10001 ./data`.
+      - rgraph_data:/var/lib/rgraph/data
     environment:
       RGRAPH_SNAPSHOT_URL: "${RGRAPH_SNAPSHOT_URL:-}"
       RGRAPH_SNAPSHOT_SHA256: "${RGRAPH_SNAPSHOT_SHA256:-}"
@@ -25,4 +29,8 @@ services:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
       interval: 15s
       timeout: 3s
+      start_period: 60s
       retries: 3
+
+volumes:
+  rgraph_data:

@@ -4,7 +4,7 @@ Download, optionally verify SHA-256, decompress (.rgraph.gz or raw .rgraph),
 and structurally verify an RGRAPH01 snapshot with `rgraph inspect --verify`.
 
 .EXAMPLE
-.\scripts\fetch-dataset.ps1 -Url "https://datasets.example.com/rgraph/icij-offshore-leaks/latest/icij-offshore-leaks.rgraph.gz" -Sha256 "<hex>" -Out .\data\graph.rgraph
+.\scripts\fetch-dataset.ps1 -Url "https://data.unbatch.dev/rgraph/cc-2026-domain/latest/cc-2026-domain.rgraph.gz" -Sha256 "1c75f4556fcd6e46178326be32e6ecb64ae83c321b23230050b3293d626f6b51" -Out .\data\cc-2026-domain.rgraph
 #>
 
 [CmdletBinding()]
@@ -31,6 +31,7 @@ if ([string]::IsNullOrWhiteSpace($Url)) {
     throw "Parameter -Url (or environment variable RGRAPH_SNAPSHOT_URL) is required."
 }
 
+$explicitRgraph = $PSBoundParameters.ContainsKey("RgraphBin")
 $outFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 $outDir = Split-Path -Parent $outFull
 if (-not [string]::IsNullOrEmpty($outDir)) {
@@ -41,10 +42,12 @@ $pidTag = $PID
 $tmpDl = "$outFull.download.$pidTag"
 $tmpOut = "$outFull.tmp.$pidTag"
 
+$protoRedir = if ($Url.StartsWith("https://", [System.StringComparison]::OrdinalIgnoreCase)) { "=https" } else { "=https,http" }
+
 try {
     Write-Host "[fetch] Downloading $Url ..."
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-        & curl.exe -fsSL --proto '=https,http' --proto-redir '=https,http' --retry 3 --retry-delay 2 -o $tmpDl $Url
+        & curl.exe -fsSL --connect-timeout 30 --proto '=https,http' --proto-redir $protoRedir --retry 3 --retry-delay 2 -o $tmpDl -- $Url
         if ($LASTEXITCODE -ne 0) {
             throw "curl.exe failed with exit code $LASTEXITCODE"
         }
@@ -110,6 +113,8 @@ try {
             if ($LASTEXITCODE -ne 0) {
                 throw "rgraph inspect --verify failed with exit code $LASTEXITCODE"
             }
+        } elseif ($explicitRgraph) {
+            throw "Explicit -RgraphBin '$RgraphBin' not found in PATH or filesystem."
         } else {
             Write-Host "[fetch] Warning: '$RgraphBin' not found; skipping RGRAPH01 verification"
         }

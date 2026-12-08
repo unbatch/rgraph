@@ -9,6 +9,7 @@ URL="${RGRAPH_SNAPSHOT_URL:-}"
 SHA256="${RGRAPH_SNAPSHOT_SHA256:-}"
 OUT=""
 RGRAPH_BIN="${RGRAPH_BIN:-rgraph}"
+RGRAPH_EXPLICIT=0
 SKIP_VERIFY=0
 
 usage() {
@@ -50,6 +51,7 @@ while [ $# -gt 0 ]; do
     --rgraph)
       require_arg "$1" "$#"
       RGRAPH_BIN="$2"
+      RGRAPH_EXPLICIT=1
       shift 2
       ;;
     --no-verify)
@@ -74,32 +76,40 @@ if [ -z "$URL" ] || [ -z "$OUT" ]; then
   exit 2
 fi
 
-OUT_DIR="$(dirname "$OUT")"
-mkdir -p "$OUT_DIR"
+OUT_DIR="$(dirname -- "$OUT")"
+mkdir -p -- "$OUT_DIR"
 
 TMP_DL="${OUT}.download.$$"
 TMP_OUT="${OUT}.tmp.$$"
 cleanup() {
-  rm -f "$TMP_DL" "$TMP_OUT"
+  rm -f -- "$TMP_DL" "$TMP_OUT"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Disallow HTTPS -> HTTP downgrade on redirects.
+PROTO_REDIR='=https,http'
+case "$URL" in
+  https://*|HTTPS://*) PROTO_REDIR='=https' ;;
+esac
 
 echo "[fetch] Downloading $URL ..."
-curl -fsSL --proto '=https,http' --proto-redir '=https,http' --retry 3 --retry-delay 2 -o "$TMP_DL" "$URL"
+curl -fsSL --connect-timeout 30 --proto '=https,http' --proto-redir "$PROTO_REDIR" --retry 3 --retry-delay 2 -o "$TMP_DL" -- "$URL"
 
 compute_sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print tolower($1)}'
+    sha256sum -- "$1" | awk '{print tolower($1)}'
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print tolower($1)}'
+    shasum -a 256 -- "$1" | awk '{print tolower($1)}'
   else
     echo "error: neither sha256sum nor shasum found in PATH" >&2
     exit 1
   fi
 }
 
-if [ -n "$SHA256" ]; then
-  EXPECTED="$(printf '%s' "$SHA256" | tr 'A-F' 'a-f' | awk '{print $1}')"
+EXPECTED="$(printf '%s' "$SHA256" | LC_ALL=C tr '[:upper:]' '[:lower:]' | awk '{print $1}')"
+if [ -n "$EXPECTED" ]; then
   ACTUAL="$(compute_sha256 "$TMP_DL")"
   if [ "$ACTUAL" != "$EXPECTED" ]; then
     echo "error: SHA-256 mismatch for downloaded artifact" >&2
@@ -119,7 +129,7 @@ case "$URL_NO_QUERY" in
   *.gz|*.GZ) IS_GZIP=1 ;;
 esac
 if [ "$IS_GZIP" -eq 0 ] && command -v od >/dev/null 2>&1; then
-  MAGIC="$(od -An -tx1 -N2 "$TMP_DL" | tr -d ' \n\r')"
+  MAGIC="$(od -An -tx1 -N2 -- "$TMP_DL" | tr -d '[:space:]')"
   if [ "$MAGIC" = "1f8b" ]; then
     IS_GZIP=1
   fi
@@ -127,20 +137,23 @@ fi
 
 if [ "$IS_GZIP" -eq 1 ]; then
   echo "[fetch] Decompressing gzip archive -> $OUT"
-  gzip -dc "$TMP_DL" > "$TMP_OUT"
-  rm -f "$TMP_DL"
+  gzip -dc -- "$TMP_DL" > "$TMP_OUT"
+  rm -f -- "$TMP_DL"
 else
-  mv -f "$TMP_DL" "$TMP_OUT"
+  mv -f -- "$TMP_DL" "$TMP_OUT"
 fi
 
 if [ "$SKIP_VERIFY" -eq 0 ]; then
   if command -v "$RGRAPH_BIN" >/dev/null 2>&1; then
     echo "[fetch] Verifying RGRAPH01 checksums & structure..."
     "$RGRAPH_BIN" inspect "$TMP_OUT" --verify >/dev/null
+  elif [ "$RGRAPH_EXPLICIT" -eq 1 ]; then
+    echo "error: explicit --rgraph binary '$RGRAPH_BIN' not found" >&2
+    exit 1
   else
     echo "[fetch] Warning: '$RGRAPH_BIN' not found; skipping RGRAPH01 verification"
   fi
 fi
 
-mv -f "$TMP_OUT" "$OUT"
+mv -f -- "$TMP_OUT" "$OUT"
 echo "[fetch] Snapshot ready: $OUT"

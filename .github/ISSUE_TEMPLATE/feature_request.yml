@@ -1,0 +1,39 @@
+name: Feature request
+description: Propose a new query capability, binding improvement, or operational feature
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Area
+      options:
+        - rgraph-core (engine / snapshot format)
+        - rgraph-cli (build / query / Parquet)
+        - rgraph-service / MCP / Web Explorer
+        - Language bindings (C-ABI / Go / Python / WASM)
+        - Datasets / Docs / Tooling
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What graph workflow or operational bottleneck are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the API, CLI flags, or behavior you'd like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Scale & constraints
+      description: Approximate node/edge counts, latency/RAM targets, or compatibility considerations (optional).

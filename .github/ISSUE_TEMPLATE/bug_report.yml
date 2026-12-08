@@ -1,0 +1,58 @@
+name: Bug report
+description: Report a bug, crash, or unexpected query result in rgraph
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! For security vulnerabilities, please follow [SECURITY.md](https://github.com/unbatch/rgraph/blob/main/SECURITY.md) instead of opening a public issue.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - rgraph-core
+        - rgraph-cli
+        - rgraph-service (rgraphd / HTTP / Web Explorer)
+        - rgraph-mcp (MCP stdio / Streamable HTTP)
+        - rgraph-ffi / Go bindings
+        - rgraph-py (Python bindings)
+        - rgraph-wasm / Browser demo
+        - Packaging / Docker / CI
+        - Documentation
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version & Environment
+      description: Output of `rgraph --version` (or crate/package version), OS, and CPU architecture.
+      placeholder: "rgraph 0.1.1 (abc1234), Linux x86_64"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal command, API request, or small CSV/JSONL/Python/Rust snippet to reproduce the problem.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error output
+      description: Paste any error messages, stack traces, or HTTP responses (redact tokens/secrets).
+      render: text

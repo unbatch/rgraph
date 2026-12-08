@@ -16,7 +16,6 @@ import gzip
 import hashlib
 import io
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -166,14 +165,18 @@ def download_file(url: str, dest: Path) -> None:
     tmp = dest.with_suffix(dest.suffix + ".part")
     total = 0
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
-        while True:
-            chunk = resp.read(1 << 20)
-            if not chunk:
-                break
-            out.write(chunk)
-            total += len(chunk)
-    tmp.replace(dest)
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+                total += len(chunk)
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     dt_s = max(time.monotonic() - t0, 1e-6)
     print(f"[download] {total / (1 << 20):.2f} MiB in {dt_s:.1f}s", flush=True)
 
@@ -198,9 +201,13 @@ def write_sha256(path: Path, digest: str) -> Path:
 def gzip_file(src: Path, dst: Path) -> None:
     t0 = time.monotonic()
     tmp = dst.with_suffix(dst.suffix + ".part")
-    with src.open("rb") as fin, gzip.open(tmp, "wb", compresslevel=6) as fout:
-        shutil.copyfileobj(fin, fout, length=1 << 20)
-    tmp.replace(dst)
+    try:
+        with src.open("rb") as fin, gzip.open(tmp, "wb", compresslevel=6) as fout:
+            shutil.copyfileobj(fin, fout, length=1 << 20)
+        tmp.replace(dst)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     ratio = (dst.stat().st_size / max(src.stat().st_size, 1)) * 100.0
     print(
         f"[gzip] {src.name} ({src.stat().st_size / (1 << 20):.2f} MiB) -> "
