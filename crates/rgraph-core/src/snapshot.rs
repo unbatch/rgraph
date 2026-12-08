@@ -261,7 +261,7 @@ impl Snapshot {
         self
     }
 
-    /// Returns `true` when this snapshot carries a 4 KiB page-fence [`KeyRadixIndex`].
+    /// Returns `true` when this snapshot carries a 4 KiB page-fence `KeyRadixIndex`.
     #[must_use]
     #[inline]
     pub fn has_key_radix(&self) -> bool {
