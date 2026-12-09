@@ -83,4 +83,4 @@ The demo accepts an R2 `.rgraph.gz` URL (with CORS enabled on the bucket) or a l
 
 ## Documentation
 
-[Wiki: Language Bindings](https://github.com/unbatch/rgraph/wiki/Language-Bindings) · [Architecture](https://github.com/unbatch/rgraph/blob/main/docs/architecture.md)
+[Docs: Language Bindings](https://unbatch.dev/docs/rgraph/language-bindings/) · [Architecture](https://github.com/unbatch/rgraph/blob/main/docs/architecture.md)

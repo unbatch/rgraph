@@ -56,4 +56,4 @@ cargo run -p rgraph-core --example custom_filter
 
 ## Documentation
 
-[Wiki: Getting Started](https://github.com/unbatch/rgraph/wiki/Getting-Started) · [CLI Reference](https://github.com/unbatch/rgraph/wiki/Ingestion-and-CLI-Reference)
+[Docs: Getting Started](https://unbatch.dev/docs/rgraph/getting-started/) · [CLI Reference](https://unbatch.dev/docs/rgraph/ingestion-and-cli-reference/)

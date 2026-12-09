@@ -100,13 +100,13 @@ docker run --rm -i -v "$PWD/data:/var/lib/rgraph/data" --entrypoint rgraph-mcp r
 - `max_results_mb` defaults to `256 MiB` and `max_job_result_mb` defaults to `64 MiB`.
 - When `max_results_mb` is omitted, `State::load` scales `max_results_bytes` to `clamp(memory_limit / 4, 16 MiB, 256 MiB)` and clamps `max_job_result_bytes` down to match, so `rgraphd` boots inside `<= 512 MiB` containers.
 - Explicit `--max-results-mb`, `RGRAPHD_MAX_RESULTS_MB`, or TOML `max_results_mb` values are checked strictly against `memory_limit_mb` at startup.
-- [`examples/rgraphd.toml`](../examples/rgraphd.toml) sets `max_results_mb = 1024` for multi-gigabyte hosts. Lower or omit it when running inside a `<= 1 GiB` container.
+- [`examples/rgraphd.toml`](https://github.com/unbatch/rgraph/blob/main/examples/rgraphd.toml) sets `max_results_mb = 1024` for multi-gigabyte hosts. Lower or omit it when running inside a `<= 1 GiB` container.
 
 ---
 
 ## Configuration File (`rgraphd.toml`)
 
-See [`examples/rgraphd.toml`](../examples/rgraphd.toml) for a commented template. Unknown keys are rejected at startup (`deny_unknown_fields`).
+See [`examples/rgraphd.toml`](https://github.com/unbatch/rgraph/blob/main/examples/rgraphd.toml) for a commented template. Unknown keys are rejected at startup (`deny_unknown_fields`).
 
 | Key | Default | Description |
 |---|---|---|
@@ -158,7 +158,7 @@ See [`examples/rgraphd.toml`](../examples/rgraphd.toml) for a commented template
 - `GET /`: embedded single-file **Web Graph Explorer** (no external CDN dependencies, entity search, 10 query modes, dataset switcher, edge-type and label chips, hot timestamp/amount filters, temporal `monotonic`/`maxGap`/`hopTemplate` on `pair`/`yens`, curved parallel edges, node/edge inspectors, URL hash state, dark/light themes, DOT/Mermaid copy).
 - `GET /healthz`: unauthenticated liveness check (`status`, `version`, `gitSha`).
 - `GET /openapi.json`: OpenAPI 3.1 JSON specification.
-- `GET /readyz`: readiness check (`503` during graceful shutdown). Authenticated clients with access to `default_graph` (or requests when `allow_anonymous = true`) receive snapshot metadata alongside `ready` and `version`; unauthenticated probes and clients lacking access to `default_graph` receive only `{"ready":true,"version":"0.1.2"}`.
+- `GET /readyz`: readiness check (`503` during graceful shutdown). Authenticated clients with access to `default_graph` (or requests when `allow_anonymous = true`) receive snapshot metadata alongside `ready` and `version`; unauthenticated probes and clients lacking access to `default_graph` receive only `{"ready":true,"version":"0.1.3"}`.
 - `GET /metrics`: Prometheus exposition format (request counters/histograms, snapshot gauges, `rgraph_sparse_arenas_*`, `rgraph_dense_arenas_*`, `rgraph_dense_spills_total`). Requires a Bearer token (`401` with `WWW-Authenticate: Bearer`) when `allow_anonymous = false`.
 
 ### Graph Query Routes

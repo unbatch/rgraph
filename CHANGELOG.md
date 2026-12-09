@@ -3,6 +3,24 @@
 All notable changes to `rgraph` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-09
+
+### Added
+- **Static type annotations across Python, WASM, Go, C-ABI, OpenAPI, and Rust (`rgraph-py`, `rgraph-wasm`, `bindings/go`, `rgraph-ffi`, `rgraph-service`, `rgraph-core`)**:
+  - **Python (`rgraph-py`)**: added `_types.py` with Python 3.9+ `TypedDict`, `Literal`, `Protocol`, and `@overload` definitions across every public query, option, delta, and interop API (`0` `Any` in public signatures), updated `_rgraph.pyi` stubs, and annotated repository Python scripts.
+  - **WebAssembly (`rgraph-wasm`)**: added `#[wasm_bindgen(typescript_custom_section)]` TypeScript interfaces, branded `JsonString<T>` payload types, and `unchecked_optional_param_type` annotations for all `WasmSnapshot` exports.
+  - **Go (`bindings/go`)**: added `Direction`, `HotColScope`, `HotColType`, and `Attrs` aliases, `VerifyMode.String()`, typed `Named*` hot-column predicate constructors (`NamedI64Range`, `NamedU32Range`, `NamedU32In`, `NamedF32Range`, `NamedF64Range`), and `Node`/`Edge` `Attr*` helpers (`AttrString`, `AttrInt`, `AttrFloat`, `AttrBool`).
+  - **C-ABI (`rgraph-ffi`)**: added `RGRAPH_WARN_UNUSED` return-value macros, `RgraphVerifyMode` enum, and explicit nullability/ownership contracts in `include/rgraph.h`.
+  - **OpenAPI 3.1 (`rgraph-service`)**: added typed `AttrValue`, `AttrMap`, `ScalarAttrMap`, and `JsonRpc*` (`JsonRpcError`, `JsonRpcRequest`, `JsonRpcResponse`) schemas.
+  - **Rust (`rgraph-core`, `rgraph-py`)**: marked query builders `#[must_use]` and enabled strict clippy lints in `rgraph-py`.
+- **Single-source-of-truth in-repo versioned documentation (`docs/`, `.github/workflows/`)**:
+  - Consolidated all 12 documentation pages into `docs/` with `docs/nav.json` navigation metadata, clean relative intra-doc links, and canonical `https://unbatch.dev/docs/rgraph/...` links across repository READMEs.
+  - Replaced legacy GitHub Wiki dispatch (`wiki-docs.yml`) with `docs-next.yml` (`docs/**` push dispatch) and a post-release `docs-updated` dispatch step in `release.yml`.
+
+### Changed
+- **Python tooling & CI (`crates/rgraph-py`, `.github/workflows/ci.yml`)**: migrated Python environment setup, linting, and static type checking from `pip` + `mypy` to `uv` + `ruff` + `ty`.
+- **Dependencies (`Cargo.lock`)**: updated `serde`, `serde_core`, and `serde_derive` from yanked `1.0.229` to `1.0.230`.
+
 ## [0.1.2] - 2026-12-08
 
 ### Added

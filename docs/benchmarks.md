@@ -20,6 +20,7 @@ An `RGRAPH01` snapshot with `N` nodes and `M` undirected/directed edges (`2M` st
 | Optional `CsrArcAmounts` (`30`) | `f64` | `2M * 8` B (`16 * M` B) | Hot CSR amounts (`f64::NAN` sentinel) |
 | Optional `NodeHotCodes` (`31`) | `u32` | `N * 4` B | Hot category / jurisdiction codes (`0` = unset) |
 | Optional `NodeHotScores` (`32`) | `f32` | `N * 4` B | Hot node risk scores (`f32::NAN` sentinel) |
+| Opt-in Tier 2 `ProfileAccelerator` | `u32` + `f32` + bitset | `8 * arcs_in_profile + N / 8` B | Pre-checkable via `ProfileAccelerator::estimate_bytes` and bounded by `accelerate_max_mb` |
 
 Base hot CSR footprint (up to 4.29B CSR arcs, without optional explicit weights or hot columns):
 - **`9 * N + 10 * M` bytes** with implicit CSR degrees (`node.deg` omitted).
@@ -124,10 +125,15 @@ Across a 500× increase in graph size (`10k` to `5M` nodes), full-graph `compone
 
 ## Kernel Microbenchmarks and 50k-Node Suite
 
-Run the built-in zero-extra-dependency benchmark suite:
+Run the built-in zero-extra-dependency benchmark suite or benchmark any synthetic or production snapshot via the CLI:
 
 ```bash
+# Built-in 50k-node / 250k-edge microbenchmark suite (no extra crates)
 cargo bench --locked -p rgraph-core --bench engine_bench
+
+# Benchmark any synthetic or production snapshot via CLI
+rgraph generate --nodes 50000 --avg-degree 10 --out bench.rgraph
+rgraph bench bench.rgraph --queries 200 -k 5
 ```
 
 Measured on `Intel Core i9-14900KF` against the deterministic synthetic heterogeneous graph (**50,000 nodes, 250,000 edges, 10 hubs, hot CSR = 2.81 MiB**):

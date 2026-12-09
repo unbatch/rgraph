@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "rgraph-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1059,21 +1059,21 @@ dependencies = [
 
 [[package]]
 name = "rgraph-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "memmap2",
 ]
 
 [[package]]
 name = "rgraph-ffi"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "rgraph-core",
 ]
 
 [[package]]
 name = "rgraph-service"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "axum",
  "flate2",
@@ -1089,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "rgraph-wasm"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "rgraph-core",
  "wasm-bindgen",

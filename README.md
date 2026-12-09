@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/unbatch/rgraph/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/unbatch/rgraph/ci.yml?branch=main&label=ci&style=flat-square&labelColor=101418" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v0.1.2-ff5a1f?style=flat-square&labelColor=101418" alt="Release v0.1.2"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v0.1.3-ff5a1f?style=flat-square&labelColor=101418" alt="Release v0.1.3"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.100%2B-ff5a1f?style=flat-square&labelColor=101418" alt="Rust 1.100+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-ff5a1f?style=flat-square&labelColor=101418" alt="Apache-2.0"></a>
 </p>
@@ -50,7 +50,7 @@ Serve the snapshot locally with the embedded **Web Graph Explorer** (or boot a 5
 # Open http://127.0.0.1:8080/ or POST JSON to http://127.0.0.1:8080/paths/pair
 ```
 
-For Parquet imports, `--external` builds, `rgraph-mcp` setup, multi-dataset routing, and open datasets (`Common Crawl 2026`, `ICIJ`, `EU TED`), see the [Getting Started](https://github.com/unbatch/rgraph/wiki/Getting-Started) and [CLI Reference](https://github.com/unbatch/rgraph/wiki/Ingestion-and-CLI-Reference) wiki pages.
+For Parquet imports, `--external` builds, `rgraph-mcp` setup, multi-dataset routing, and open datasets (`Common Crawl 2026`, `ICIJ`, `EU TED`), see the [Getting Started](https://unbatch.dev/docs/rgraph/getting-started/) and [CLI Reference](https://unbatch.dev/docs/rgraph/ingestion-and-cli-reference/) documentation.
 
 ---
 
@@ -58,7 +58,7 @@ For Parquet imports, `--external` builds, `rgraph-mcp` setup, multi-dataset rout
 
 ```toml
 [dependencies]
-rgraph-core = "0.1.2"
+rgraph-core = "0.1.3"
 ```
 
 ```rust
@@ -164,8 +164,8 @@ Verified inside OS-enforced **8 GiB**, **16 GiB**, and **64 GiB** RAM caps (`cc-
 
 ## Documentation
 
-- **Wiki**: [Home](https://github.com/unbatch/rgraph/wiki) · [Getting Started](https://github.com/unbatch/rgraph/wiki/Getting-Started) · [Architecture](https://github.com/unbatch/rgraph/wiki/Architecture) · [RGRAPH01 Format](https://github.com/unbatch/rgraph/wiki/RGRAPH01-Binary-Format) · [CLI Reference](https://github.com/unbatch/rgraph/wiki/Ingestion-and-CLI-Reference) · [HTTP & MCP](https://github.com/unbatch/rgraph/wiki/HTTP-Service-and-MCP) · [Language Bindings](https://github.com/unbatch/rgraph/wiki/Language-Bindings) · [Benchmarks](https://github.com/unbatch/rgraph/wiki/Benchmarks-and-Memory) · [Open Datasets](https://github.com/unbatch/rgraph/wiki/Open-Datasets-and-R2)
-- **Repository docs**: [Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [HTTP Service & MCP](docs/service.md) · [Roadmap](docs/roadmap.md) · [Open Datasets ETL](scripts/datasets/README.md)
+- **Docs ([unbatch.dev](https://unbatch.dev/docs/rgraph/))**: [Home](https://unbatch.dev/docs/rgraph/) · [Why rgraph](https://unbatch.dev/docs/rgraph/why-rgraph/) · [Getting Started](https://unbatch.dev/docs/rgraph/getting-started/) · [Architecture](https://unbatch.dev/docs/rgraph/architecture/) · [RGRAPH01 Format](https://unbatch.dev/docs/rgraph/rgraph01-binary-format/) · [CLI Reference](https://unbatch.dev/docs/rgraph/ingestion-and-cli-reference/) · [HTTP & MCP](https://unbatch.dev/docs/rgraph/http-service-and-mcp/) · [Language Bindings](https://unbatch.dev/docs/rgraph/language-bindings/) · [Benchmarks](https://unbatch.dev/docs/rgraph/benchmarks-and-memory/) · [Open Datasets](https://unbatch.dev/docs/rgraph/open-datasets-and-r2/) · [Security & Fuzzing](https://unbatch.dev/docs/rgraph/security-and-fuzzing/) · [Roadmap](https://unbatch.dev/docs/rgraph/roadmap/)
+- **Repository docs**: [Docs Index](docs/index.md) · [Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [HTTP Service & MCP](docs/service.md) · [Roadmap](docs/roadmap.md) · [Open Datasets ETL](scripts/datasets/README.md)
 - **Project**: [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 
 ## License

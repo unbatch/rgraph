@@ -31,4 +31,4 @@ cargo test --locked -p rgraph-core --test fuzz_smoke
 
 ## Documentation
 
-[Security Policy](../SECURITY.md) · [Wiki: Security & Fuzzing](https://github.com/unbatch/rgraph/wiki/Security-and-Fuzzing)
+[Security Policy](../SECURITY.md) · [Docs: Security & Fuzzing](https://unbatch.dev/docs/rgraph/security-and-fuzzing/)

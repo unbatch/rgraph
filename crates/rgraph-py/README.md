@@ -76,4 +76,4 @@ PYTHONPATH=crates/rgraph-py/python python -m pytest crates/rgraph-py/tests/test_
 
 ## Documentation
 
-[Wiki: Language Bindings](https://github.com/unbatch/rgraph/wiki/Language-Bindings) · [Architecture](https://github.com/unbatch/rgraph/blob/main/docs/architecture.md)
+[Docs: Language Bindings](https://unbatch.dev/docs/rgraph/language-bindings/) · [Architecture](https://github.com/unbatch/rgraph/blob/main/docs/architecture.md)

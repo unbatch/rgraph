@@ -1,0 +1,37 @@
+{
+  "home": "index.md",
+  "sections": [
+    {
+      "title": "Overview",
+      "items": [
+        { "title": "Home", "file": "index.md", "slug": "" },
+        { "title": "Why rgraph & Non-Goals", "file": "why-rgraph.md", "slug": "why-rgraph" },
+        { "title": "Getting Started", "file": "getting-started.md", "slug": "getting-started" },
+        { "title": "Benchmarks & Memory", "file": "benchmarks.md", "slug": "benchmarks-and-memory" }
+      ]
+    },
+    {
+      "title": "Core Engine & Format",
+      "items": [
+        { "title": "Architecture", "file": "architecture.md", "slug": "architecture" },
+        { "title": "RGRAPH01 Binary Format", "file": "rgraph01-binary-format.md", "slug": "rgraph01-binary-format" },
+        { "title": "Ingestion & CLI Reference", "file": "ingestion-and-cli-reference.md", "slug": "ingestion-and-cli-reference" }
+      ]
+    },
+    {
+      "title": "Service & Integrations",
+      "items": [
+        { "title": "HTTP Service & MCP", "file": "service.md", "slug": "http-service-and-mcp" },
+        { "title": "Language Bindings", "file": "language-bindings.md", "slug": "language-bindings" },
+        { "title": "Open Datasets & R2", "file": "open-datasets-and-r2.md", "slug": "open-datasets-and-r2" }
+      ]
+    },
+    {
+      "title": "Operations & Quality",
+      "items": [
+        { "title": "Security & Fuzzing", "file": "security-and-fuzzing.md", "slug": "security-and-fuzzing" },
+        { "title": "Roadmap", "file": "roadmap.md", "slug": "roadmap" }
+      ]
+    }
+  ]
+}

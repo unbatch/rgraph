@@ -91,4 +91,4 @@ rgraph bench demo.rgraph --queries 200 -k 3
 
 ## Documentation
 
-[Wiki: Ingestion & CLI Reference](https://github.com/unbatch/rgraph/wiki/Ingestion-and-CLI-Reference) · [Examples](https://github.com/unbatch/rgraph/blob/main/examples/README.md) · [Benchmarks](https://github.com/unbatch/rgraph/blob/main/docs/benchmarks.md)
+[Docs: Ingestion & CLI Reference](https://unbatch.dev/docs/rgraph/ingestion-and-cli-reference/) · [Examples](https://github.com/unbatch/rgraph/blob/main/examples/README.md) · [Benchmarks](https://github.com/unbatch/rgraph/blob/main/docs/benchmarks.md)

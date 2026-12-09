@@ -30,4 +30,4 @@ Produces two binaries:
 
 ## Documentation
 
-[HTTP Service & MCP Guide](https://github.com/unbatch/rgraph/blob/main/docs/service.md) · [Wiki: HTTP Service & MCP](https://github.com/unbatch/rgraph/wiki/HTTP-Service-and-MCP) · [Example `rgraphd.toml`](https://github.com/unbatch/rgraph/blob/main/examples/rgraphd.toml)
+[HTTP Service & MCP Guide](https://github.com/unbatch/rgraph/blob/main/docs/service.md) · [Docs: HTTP Service & MCP](https://unbatch.dev/docs/rgraph/http-service-and-mcp/) · [Example `rgraphd.toml`](https://github.com/unbatch/rgraph/blob/main/examples/rgraphd.toml)

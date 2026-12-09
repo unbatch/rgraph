@@ -8,10 +8,10 @@ Depends only on optional `memmap2` by default, and zero external crates under `d
 
 ```toml
 [dependencies]
-rgraph-core = "0.1.2"
+rgraph-core = "0.1.3"
 
 # Zero-dependency buffer-backed mode (no memmap2, ready for wasm32):
-# rgraph-core = { version = "0.1.2", default-features = false }
+# rgraph-core = { version = "0.1.3", default-features = false }
 ```
 
 ## Quick Example
@@ -91,4 +91,4 @@ cargo bench -p rgraph-core --bench engine_bench
 
 ## Documentation
 
-[Architecture](https://github.com/unbatch/rgraph/blob/main/docs/architecture.md) · [Benchmarks](https://github.com/unbatch/rgraph/blob/main/docs/benchmarks.md) · [Wiki: Architecture](https://github.com/unbatch/rgraph/wiki/Architecture) · [Wiki: RGRAPH01 Format](https://github.com/unbatch/rgraph/wiki/RGRAPH01-Binary-Format)
+[Architecture](https://github.com/unbatch/rgraph/blob/main/docs/architecture.md) · [Benchmarks](https://github.com/unbatch/rgraph/blob/main/docs/benchmarks.md) · [Docs: Architecture](https://unbatch.dev/docs/rgraph/architecture/) · [Docs: RGRAPH01 Format](https://unbatch.dev/docs/rgraph/rgraph01-binary-format/)

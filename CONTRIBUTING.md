@@ -35,7 +35,7 @@ cargo deny --manifest-path crates/rgraph-py/Cargo.toml check
 # 4. Shell, Python, and release-metadata script checks
 shellcheck scripts/docker-entrypoint.sh scripts/fetch-dataset.sh
 python3 -m py_compile scripts/release_meta.py scripts/datasets/build_icij.py scripts/datasets/build_eu_ted.py
-python3 scripts/release_meta.py --tag "v0.1.2" --verify
+python3 scripts/release_meta.py --tag "v0.1.3" --verify
 
 # 5. Workspace tests, zero-dep core, Parquet, WASM, docs, and packaging
 cargo test --locked --workspace
