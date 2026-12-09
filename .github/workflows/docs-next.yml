@@ -1,7 +1,7 @@
 name: Docs next
 
 # Docs edits on main trigger a redeploy of unbatch.dev, which renders in-repo
-# docs/ at https://unbatch.dev/docs/rgraph/next/. Without SITE_DISPATCH_TOKEN
+# docs/ at https://docs.unbatch.dev/rgraph/next/. Without SITE_DISPATCH_TOKEN
 # the site still picks up changes on its daily build. Run manually to force a
 # rebuild.
 on:

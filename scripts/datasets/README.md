@@ -181,4 +181,4 @@ Omit `--exclude "*.rgraph"` if you also host the uncompressed snapshot for range
 
 ## Documentation
 
-[Docs: Open Datasets & R2](https://unbatch.dev/docs/rgraph/open-datasets-and-r2/) · [HTTP Service & Sync](../../docs/service.md#r2--s3-manifestjson-sync-puller-adminsync)
+[Docs: Open Datasets & R2](https://docs.unbatch.dev/rgraph/open-datasets-and-r2/) · [HTTP Service & Sync](../../docs/service.md#r2--s3-manifestjson-sync-puller-adminsync)

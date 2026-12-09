@@ -14,7 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - **OpenAPI 3.1 (`rgraph-service`)**: added typed `AttrValue`, `AttrMap`, `ScalarAttrMap`, and `JsonRpc*` (`JsonRpcError`, `JsonRpcRequest`, `JsonRpcResponse`) schemas.
   - **Rust (`rgraph-core`, `rgraph-py`)**: marked query builders `#[must_use]` and enabled strict clippy lints in `rgraph-py`.
 - **Single-source-of-truth in-repo versioned documentation (`docs/`, `.github/workflows/`)**:
-  - Consolidated all 12 documentation pages into `docs/` with `docs/nav.json` navigation metadata, clean relative intra-doc links, and canonical `https://unbatch.dev/docs/rgraph/...` links across repository READMEs.
+  - Consolidated all 12 documentation pages into `docs/` with `docs/nav.json` navigation metadata, clean relative intra-doc links, and canonical `https://docs.unbatch.dev/rgraph/...` links across repository READMEs.
   - Replaced legacy GitHub Wiki dispatch (`wiki-docs.yml`) with `docs-next.yml` (`docs/**` push dispatch) and a post-release `docs-updated` dispatch step in `release.yml`.
 
 ### Changed

@@ -50,7 +50,7 @@ Serve the snapshot locally with the embedded **Web Graph Explorer** (or boot a 5
 # Open http://127.0.0.1:8080/ or POST JSON to http://127.0.0.1:8080/paths/pair
 ```
 
-For Parquet imports, `--external` builds, `rgraph-mcp` setup, multi-dataset routing, and open datasets (`Common Crawl 2026`, `ICIJ`, `EU TED`), see the [Getting Started](https://unbatch.dev/docs/rgraph/getting-started/) and [CLI Reference](https://unbatch.dev/docs/rgraph/ingestion-and-cli-reference/) documentation.
+For Parquet imports, `--external` builds, `rgraph-mcp` setup, multi-dataset routing, and open datasets (`Common Crawl 2026`, `ICIJ`, `EU TED`), see the [Getting Started](https://docs.unbatch.dev/rgraph/getting-started/) and [CLI Reference](https://docs.unbatch.dev/rgraph/ingestion-and-cli-reference/) documentation.
 
 ---
 
@@ -164,7 +164,7 @@ Verified inside OS-enforced **8 GiB**, **16 GiB**, and **64 GiB** RAM caps (`cc-
 
 ## Documentation
 
-- **Docs ([unbatch.dev](https://unbatch.dev/docs/rgraph/))**: [Home](https://unbatch.dev/docs/rgraph/) · [Why rgraph](https://unbatch.dev/docs/rgraph/why-rgraph/) · [Getting Started](https://unbatch.dev/docs/rgraph/getting-started/) · [Architecture](https://unbatch.dev/docs/rgraph/architecture/) · [RGRAPH01 Format](https://unbatch.dev/docs/rgraph/rgraph01-binary-format/) · [CLI Reference](https://unbatch.dev/docs/rgraph/ingestion-and-cli-reference/) · [HTTP & MCP](https://unbatch.dev/docs/rgraph/http-service-and-mcp/) · [Language Bindings](https://unbatch.dev/docs/rgraph/language-bindings/) · [Benchmarks](https://unbatch.dev/docs/rgraph/benchmarks-and-memory/) · [Open Datasets](https://unbatch.dev/docs/rgraph/open-datasets-and-r2/) · [Security & Fuzzing](https://unbatch.dev/docs/rgraph/security-and-fuzzing/) · [Roadmap](https://unbatch.dev/docs/rgraph/roadmap/)
+- **Docs ([docs.unbatch.dev](https://docs.unbatch.dev/rgraph/))**: [Home](https://docs.unbatch.dev/rgraph/) · [Why rgraph](https://docs.unbatch.dev/rgraph/why-rgraph/) · [Getting Started](https://docs.unbatch.dev/rgraph/getting-started/) · [Architecture](https://docs.unbatch.dev/rgraph/architecture/) · [RGRAPH01 Format](https://docs.unbatch.dev/rgraph/rgraph01-binary-format/) · [CLI Reference](https://docs.unbatch.dev/rgraph/ingestion-and-cli-reference/) · [HTTP & MCP](https://docs.unbatch.dev/rgraph/http-service-and-mcp/) · [Language Bindings](https://docs.unbatch.dev/rgraph/language-bindings/) · [Benchmarks](https://docs.unbatch.dev/rgraph/benchmarks-and-memory/) · [Open Datasets](https://docs.unbatch.dev/rgraph/open-datasets-and-r2/) · [Security & Fuzzing](https://docs.unbatch.dev/rgraph/security-and-fuzzing/) · [Roadmap](https://docs.unbatch.dev/rgraph/roadmap/)
 - **Repository docs**: [Docs Index](docs/index.md) · [Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [HTTP Service & MCP](docs/service.md) · [Roadmap](docs/roadmap.md) · [Open Datasets ETL](scripts/datasets/README.md)
 - **Project**: [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 

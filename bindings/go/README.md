@@ -103,4 +103,4 @@ RGRAPH_FFI_LIB=../../target/release/librgraph_ffi.so go test -v ./...
 
 ## Documentation
 
-[`rgraph-ffi` C-ABI](../../crates/rgraph-ffi/README.md) · [Docs: Language Bindings](https://unbatch.dev/docs/rgraph/language-bindings/)
+[`rgraph-ffi` C-ABI](../../crates/rgraph-ffi/README.md) · [Docs: Language Bindings](https://docs.unbatch.dev/rgraph/language-bindings/)

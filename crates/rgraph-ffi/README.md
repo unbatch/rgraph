@@ -89,4 +89,4 @@ Accepted (nullable) by `rgraph_pair_json`, `rgraph_yens_json`, `rgraph_shortest_
 
 ## Documentation
 
-[Go SDK (`bindings/go`)](https://github.com/unbatch/rgraph/blob/main/bindings/go/README.md) · [Docs: Language Bindings](https://unbatch.dev/docs/rgraph/language-bindings/)
+[Go SDK (`bindings/go`)](https://github.com/unbatch/rgraph/blob/main/bindings/go/README.md) · [Docs: Language Bindings](https://docs.unbatch.dev/rgraph/language-bindings/)

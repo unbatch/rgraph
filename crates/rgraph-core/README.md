@@ -91,4 +91,4 @@ cargo bench -p rgraph-core --bench engine_bench
 
 ## Documentation
 
-[Architecture](https://github.com/unbatch/rgraph/blob/main/docs/architecture.md) · [Benchmarks](https://github.com/unbatch/rgraph/blob/main/docs/benchmarks.md) · [Docs: Architecture](https://unbatch.dev/docs/rgraph/architecture/) · [Docs: RGRAPH01 Format](https://unbatch.dev/docs/rgraph/rgraph01-binary-format/)
+[Architecture](https://github.com/unbatch/rgraph/blob/main/docs/architecture.md) · [Benchmarks](https://github.com/unbatch/rgraph/blob/main/docs/benchmarks.md) · [Docs: Architecture](https://docs.unbatch.dev/rgraph/architecture/) · [Docs: RGRAPH01 Format](https://docs.unbatch.dev/rgraph/rgraph01-binary-format/)
