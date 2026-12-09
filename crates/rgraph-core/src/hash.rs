@@ -2,8 +2,8 @@
 //!
 //! `FastMap` and `FastSet` use `FxHash` (multiply-XOR), keeping lookup overhead minimal on
 //! dense integer keys (`NodeId`, `(NodeId, u8)`) without pulling in external crates.
-//! Section checksums support hardware-accelerated CRC32C (SSE4.2 on `x86_64`, slice-by-8
-//! Castagnoli fallback elsewhere) as well as legacy 64-bit FNV-1a.
+//! Section checksums support hardware-accelerated CRC32C (SSE4.2 on `x86_64`, `ARMv8` CRC on
+//! `aarch64`, and slice-by-8 Castagnoli fallback elsewhere) as well as legacy 64-bit FNV-1a.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -170,6 +170,23 @@ unsafe fn crc32c_sse42_update(initial_crc: u32, bytes: &[u8]) -> u32 {
     !crc32
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32c_aarch64_update(initial_crc: u32, bytes: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cb, __crc32cd};
+
+    let mut crc = !initial_crc;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        crc = __crc32cd(crc, word);
+    }
+    for &b in remainder {
+        crc = __crc32cb(crc, b);
+    }
+    !crc
+}
+
 /// Hardware-accelerated streaming CRC32C (Castagnoli) update.
 #[must_use]
 #[inline]
@@ -181,12 +198,20 @@ pub fn crc32c_update(initial_crc: u32, bytes: &[u8]) -> u32 {
             return unsafe { crc32c_sse42_update(initial_crc, bytes) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: ARMv8 CRC support was just verified at runtime.
+            return unsafe { crc32c_aarch64_update(initial_crc, bytes) };
+        }
+    }
     crc32c_software_update(initial_crc, bytes)
 }
 
 /// Hardware-accelerated CRC32C (Castagnoli) checksum.
 ///
 /// Uses SSE4.2 (`_mm_crc32_u64` / `_mm_crc32_u8`) when detected at runtime on `x86_64`,
+/// or `ARMv8` CRC32C (`__crc32cd` / `__crc32cb`) when detected at runtime on `aarch64`,
 /// falling back to a pure-Rust slice-by-8 implementation on other CPUs and `wasm32`.
 #[must_use]
 #[inline]
@@ -262,5 +287,68 @@ mod tests {
             let f2 = fnv1a_64_update(f1, &data[split..]);
             assert_eq!(f2, full_fnv, "fnv1a_64 split={split}");
         }
+    }
+
+    #[test]
+    fn crc32c_update_matches_software_empty_unaligned_large_and_chunked() {
+        // Empty input with zero and non-zero seeds.
+        for seed in [0u32, 1, 0x1234_5678, 0xffff_ffff] {
+            assert_eq!(
+                crc32c_update(seed, &[]),
+                crc32c_software_update(seed, &[]),
+                "empty mismatch for seed={seed:#x}"
+            );
+        }
+
+        // Unaligned offsets 0..8 and lengths 1..=129 with zero and non-zero seeds.
+        let mut small = vec![0u8; 144];
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        for b in &mut small {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            *b = (rng >> 56) as u8;
+        }
+        for offset in 0..8 {
+            for len in 1..=129 {
+                let slice = &small[offset..offset + len];
+                assert_eq!(
+                    crc32c_update(0, slice),
+                    crc32c_software_update(0, slice),
+                    "mismatch at offset={offset}, len={len}"
+                );
+                let seed = 0xa5a5_5a5a ^ ((offset as u32) << 16) ^ (len as u32);
+                assert_eq!(
+                    crc32c_update(seed, slice),
+                    crc32c_software_update(seed, slice),
+                    "seeded mismatch at offset={offset}, len={len}"
+                );
+            }
+        }
+
+        // Multi-megabyte buffer (2 MiB + 13 bytes) with one-shot, unaligned, and chunked streaming.
+        let large_len = 2 * 1024 * 1024 + 13;
+        let mut large = vec![0u8; large_len];
+        for (i, b) in large.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 7) ^ 0x5d) & 0xff) as u8;
+        }
+        let expected_large = crc32c_software_update(0, &large);
+        assert_eq!(crc32c_update(0, &large), expected_large);
+        assert_eq!(crc32c_update(0, &large[3..]), crc32c_software_update(0, &large[3..]));
+
+        // Chunked streaming with varying unaligned chunk sizes across the entire 2 MiB + 13 buffer.
+        let chunk_sizes = [1usize, 3, 7, 8, 9, 15, 31, 64, 129, 4099, 65_537, 262_151];
+        let mut pos = 0usize;
+        let mut idx = 0usize;
+        let mut hw_crc = 0u32;
+        let mut sw_crc = 0u32;
+        while pos < large.len() {
+            let step = chunk_sizes[idx % chunk_sizes.len()].min(large.len() - pos);
+            let chunk = &large[pos..pos + step];
+            hw_crc = crc32c_update(hw_crc, chunk);
+            sw_crc = crc32c_software_update(sw_crc, chunk);
+            assert_eq!(hw_crc, sw_crc, "chunked mismatch at pos={pos}, step={step}");
+            pos += step;
+            idx += 1;
+        }
+        assert_eq!(hw_crc, expected_large);
     }
 }

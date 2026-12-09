@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.100-slim-bookworm AS builder
+FROM rust:1.100-slim-trixie AS builder
 WORKDIR /src
 
 # Build-time git SHA fallback when .git is excluded from Docker context.
@@ -10,9 +10,14 @@ ENV RGRAPH_GIT_SHA=${RGRAPH_GIT_SHA}
 COPY Cargo.toml Cargo.lock README.md LICENSE ./
 COPY crates ./crates
 
-RUN cargo build --locked --release -p rgraph-cli -p rgraph-service --features rgraph-cli/parquet
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --locked --release -p rgraph-cli -p rgraph-service --features rgraph-cli/parquet \
+    && install -D target/release/rgraph /out/rgraph \
+    && install -D target/release/rgraphd /out/rgraphd \
+    && install -D target/release/rgraph-mcp /out/rgraph-mcp
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 ARG RGRAPH_GIT_SHA=unknown
 LABEL org.opencontainers.image.title="rgraph" \
@@ -21,15 +26,19 @@ LABEL org.opencontainers.image.title="rgraph" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.revision="${RGRAPH_GIT_SHA}"
 
+# System root CAs, CLI utilities, and jemalloc (returns dirty pages to the OS without glibc
+# arena fragmentation across snapshot hot-reloads and delta-overlay churn).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl gzip \
+    && apt-get install -y --no-install-recommends ca-certificates curl gzip libjemalloc2 \
+    && ln -s /usr/lib/*/libjemalloc.so.2 /usr/local/lib/libjemalloc.so \
+    && test -f /usr/local/lib/libjemalloc.so \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --home-dir /var/lib/rgraph rgraph
 
 WORKDIR /var/lib/rgraph
-COPY --from=builder /src/target/release/rgraph /usr/local/bin/rgraph
-COPY --from=builder /src/target/release/rgraphd /usr/local/bin/rgraphd
-COPY --from=builder /src/target/release/rgraph-mcp /usr/local/bin/rgraph-mcp
+COPY --from=builder /out/rgraph /usr/local/bin/rgraph
+COPY --from=builder /out/rgraphd /usr/local/bin/rgraphd
+COPY --from=builder /out/rgraph-mcp /usr/local/bin/rgraph-mcp
 COPY LICENSE /usr/share/doc/rgraph/LICENSE
 COPY scripts/fetch-dataset.sh /usr/local/bin/rgraph-fetch-dataset
 COPY scripts/docker-entrypoint.sh /usr/local/bin/rgraph-entrypoint.sh
@@ -40,6 +49,9 @@ RUN sed -i 's/\r$//' /usr/local/bin/rgraph-fetch-dataset /usr/local/bin/rgraph-e
     && chmod 0755 /usr/local/bin/rgraph-fetch-dataset /usr/local/bin/rgraph-entrypoint.sh \
     && mkdir -p /var/lib/rgraph/data/jobs \
     && chown -R rgraph:rgraph /var/lib/rgraph
+
+ENV LD_PRELOAD=/usr/local/lib/libjemalloc.so \
+    MALLOC_CONF=dirty_decay_ms:5000,muzzy_decay_ms:10000
 
 USER rgraph
 EXPOSE 8080

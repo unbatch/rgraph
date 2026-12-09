@@ -1,8 +1,4 @@
-//! Native Model Context Protocol (MCP) JSON-RPC 2.0 server for `GraphRAG` and investigation agents.
-//!
-//! Shared between two transports:
-//! - **Streamable HTTP**: `POST /mcp` in `rgraphd` (enforcing Bearer auth and per-client `allowed_graphs` ACLs);
-//! - **stdio**: the standalone `rgraph-mcp` binary reading newline-delimited JSON-RPC from stdin.
+//! `GraphRAG` MCP tool schemas (`tools/list`) and implementations for all 8 investigation tools.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,267 +15,22 @@ use rgraph_core::schema::Profile;
 use rgraph_core::search::{Mask, Path, Potential};
 use rgraph_core::snapshot::Snapshot;
 
-use super::dto::{
+use crate::dto::{
     ExpandResponse, HopStageRequest, MAX_NAMED_PREDICATES, MeetBridgeOut, MeetLegOut, NamedPredicateRequest, NodeOut,
     PathOut, PprScoreOut, SchemaResponse, StatsOut, TemporalRequest, parse_direction, parse_edge_predicate_with_named,
     parse_edge_types, parse_hop_template, parse_label_filter, parse_temporal,
 };
-use super::pool::{AcquireError, ClientSlot, SlotRefusal};
-use super::{GraphSlot, State, build_resolved_view, select_accelerator};
+use crate::handlers::CancelOnDrop;
+use crate::pool::{AcquireError, ClientSlot, Lease, SlotRefusal};
+use crate::{GraphSlot, State, build_resolved_view, select_accelerator};
 
-/// Default MCP protocol version advertised during `initialize`.
-pub const PROTOCOL_VERSION: &str = "2025-03-26";
-const SUPPORTED_PROTOCOL_VERSIONS: [&str; 2] = ["2025-03-26", "2024-11-05"];
-
-const ERR_PARSE: i64 = -32700;
-const ERR_INVALID_REQUEST: i64 = -32600;
-const ERR_METHOD_NOT_FOUND: i64 = -32601;
-const ERR_INVALID_PARAMS: i64 = -32602;
-const ERR_INTERNAL: i64 = -32603;
-const ERR_FORBIDDEN: i64 = -32003;
-const ERR_NOT_FOUND: i64 = -32004;
-const ERR_BUSY: i64 = -32029;
+use super::protocol::{DispatchErr, ERR_BUSY, ERR_FORBIDDEN, ERR_NOT_FOUND, tool_ok};
+use super::{McpContext, McpLimits};
 
 const MAX_HOPS_LIMIT: u8 = 16;
 const MAX_EXPAND_DEPTH: u8 = 6;
 const MAX_MEET_SEEDS: usize = 64;
 const MAX_PPR_PUSHES: usize = 500_000;
-/// Maximum byte length accepted for a JSON-RPC 2.0 string `id`.
-pub const MAX_JSONRPC_ID_LEN: usize = 256;
-
-/// Hard output budgets enforced across all MCP tools to keep LLM agent context bounded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct McpLimits {
-    /// Maximum nodes / entities / bridges / scores returned by a single tool invocation.
-    pub max_nodes: usize,
-    /// Maximum paths / cycles returned by a single tool invocation.
-    pub max_paths: usize,
-}
-
-impl Default for McpLimits {
-    fn default() -> Self {
-        Self { max_nodes: 50, max_paths: 10 }
-    }
-}
-
-/// Caller identity and dataset ACL context for one MCP invocation.
-#[derive(Debug, Clone)]
-pub struct McpContext {
-    pub client_name: String,
-    pub allowed_graphs: Option<Vec<String>>,
-    pub limits: McpLimits,
-    /// Set to `true` when the transport layer (`POST /mcp`) already holds a [`ClientSlot`]
-    /// for this request so tool handlers do not double-acquire.
-    pub slot_held: bool,
-}
-
-impl McpContext {
-    /// Unrestricted context suitable for local `rgraph-mcp` stdio usage.
-    #[must_use]
-    pub fn unrestricted(limits: McpLimits) -> Self {
-        Self { client_name: "stdio".to_string(), allowed_graphs: None, limits, slot_held: false }
-    }
-
-    #[must_use]
-    pub fn can_access_graph(&self, dataset: &str) -> bool {
-        match self.allowed_graphs.as_deref() {
-            None => true,
-            Some(list) => list.iter().any(|g| g == dataset),
-        }
-    }
-}
-
-fn rpc_ok(id: &Value, result: &Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result,
-    })
-}
-
-fn rpc_err(id: &Value, code: i64, message: impl Into<String>) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {
-            "code": code,
-            "message": message.into(),
-        },
-    })
-}
-
-fn tool_ok(payload: &Value, mermaid: Option<&str>) -> Value {
-    let json_text = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
-    let mut content = vec![json!({ "type": "text", "text": json_text })];
-    if let Some(mmd) = mermaid
-        && !mmd.trim().is_empty()
-    {
-        content.push(json!({ "type": "text", "text": format!("```mermaid\n{mmd}```") }));
-    }
-    json!({
-        "content": content,
-        "structuredContent": payload,
-        "isError": false,
-    })
-}
-
-fn tool_err(message: impl Into<String>) -> Value {
-    let msg = message.into();
-    json!({
-        "content": [{ "type": "text", "text": msg }],
-        "isError": true,
-    })
-}
-
-enum DispatchErr {
-    Rpc(i64, String),
-    Tool(String),
-}
-
-impl DispatchErr {
-    fn invalid_params(msg: impl Into<String>) -> Self {
-        Self::Rpc(ERR_INVALID_PARAMS, msg.into())
-    }
-
-    fn internal(msg: impl Into<String>) -> Self {
-        Self::Rpc(ERR_INTERNAL, msg.into())
-    }
-}
-
-/// Audit metadata extracted from an MCP JSON-RPC 2.0 invocation for HTTP logging & metrics.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct McpAuditMeta {
-    pub method: Option<String>,
-    pub tool: Option<String>,
-    pub dataset: Option<String>,
-    pub rpc_error_code: Option<i64>,
-    pub tool_error: bool,
-}
-
-/// Process a single raw JSON-RPC 2.0 payload and return both response and audit metadata.
-pub(crate) async fn handle_jsonrpc_bytes_with_meta(
-    state: &Arc<State>,
-    ctx: &McpContext,
-    raw: &[u8],
-) -> (Option<Value>, McpAuditMeta) {
-    let value: Value = match serde_json::from_slice(raw) {
-        Ok(v) => v,
-        Err(e) => {
-            let meta = McpAuditMeta { rpc_error_code: Some(ERR_PARSE), ..McpAuditMeta::default() };
-            return (Some(rpc_err(&Value::Null, ERR_PARSE, format!("parse error: {e}"))), meta);
-        }
-    };
-    let mut meta = McpAuditMeta::default();
-    if let Some(obj) = value.as_object() {
-        meta.method = obj.get("method").and_then(Value::as_str).map(ToString::to_string);
-        if meta.method.as_deref() == Some("tools/call")
-            && let Some(params) = obj.get("params").and_then(Value::as_object)
-        {
-            meta.tool = params.get("name").and_then(Value::as_str).map(ToString::to_string);
-            meta.dataset = params
-                .get("arguments")
-                .and_then(Value::as_object)
-                .and_then(|a| a.get("dataset"))
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-        }
-    }
-    let resp = handle_jsonrpc_value(state, ctx, value).await;
-    if let Some(ref payload) = resp {
-        if let Some(code) = payload.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64) {
-            meta.rpc_error_code = Some(code);
-        }
-        if let Some(res) = payload.get("result") {
-            if res.get("isError").and_then(Value::as_bool) == Some(true) {
-                meta.tool_error = true;
-            }
-            if meta.dataset.is_none()
-                && let Some(ds) = res.get("structuredContent").and_then(|sc| sc.get("dataset")).and_then(Value::as_str)
-            {
-                meta.dataset = Some(ds.to_string());
-            }
-        }
-    }
-    (resp, meta)
-}
-
-/// Process a single raw JSON-RPC 2.0 payload.
-///
-/// Returns `Some(response)` for requests, `None` for JSON-RPC notifications (no `id`),
-/// and `Some(error_response)` for JSON-RPC parse/protocol errors.
-pub async fn handle_jsonrpc_bytes(state: &Arc<State>, ctx: &McpContext, raw: &[u8]) -> Option<Value> {
-    handle_jsonrpc_bytes_with_meta(state, ctx, raw).await.0
-}
-
-/// Process a parsed JSON-RPC 2.0 request/notification value.
-pub async fn handle_jsonrpc_value(state: &Arc<State>, ctx: &McpContext, req: Value) -> Option<Value> {
-    let Some(obj) = req.as_object() else {
-        return Some(rpc_err(&Value::Null, ERR_INVALID_REQUEST, "JSON-RPC request must be a JSON object"));
-    };
-
-    let has_id = obj.contains_key("id");
-    let id = obj.get("id").cloned().unwrap_or(Value::Null);
-    if has_id && !(id.is_string() || id.is_number() || id.is_null()) {
-        return Some(rpc_err(&Value::Null, ERR_INVALID_REQUEST, "JSON-RPC 'id' must be string, number, or null"));
-    }
-    if let Some(s) = id.as_str()
-        && s.len() > MAX_JSONRPC_ID_LEN
-    {
-        return Some(rpc_err(
-            &Value::Null,
-            ERR_INVALID_REQUEST,
-            format!("JSON-RPC string 'id' exceeds {MAX_JSONRPC_ID_LEN} byte limit"),
-        ));
-    }
-
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(rpc_err(&id, ERR_INVALID_REQUEST, "jsonrpc field must be \"2.0\""));
-    }
-
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return Some(rpc_err(&id, ERR_INVALID_REQUEST, "missing or non-string 'method' field"));
-    };
-
-    let params = obj.get("params").cloned().unwrap_or(Value::Null);
-
-    // JSON-RPC notifications omit `id` and MUST NOT receive a response body.
-    if !has_id {
-        return None;
-    }
-
-    let result = match method {
-        "initialize" => Ok(handle_initialize(&params)),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions(ctx.limits) })),
-        "tools/call" => handle_tools_call(state, ctx, params).await,
-        other if other.starts_with("notifications/") => Ok(json!({})),
-        other => Err((ERR_METHOD_NOT_FOUND, format!("method '{other}' not found"))),
-    };
-
-    Some(match result {
-        Ok(v) => rpc_ok(&id, &v),
-        Err((code, msg)) => rpc_err(&id, code, msg),
-    })
-}
-
-fn handle_initialize(params: &Value) -> Value {
-    let negotiated = params
-        .get("protocolVersion")
-        .and_then(Value::as_str)
-        .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
-        .unwrap_or(PROTOCOL_VERSION);
-    json!({
-        "protocolVersion": negotiated,
-        "capabilities": {
-            "tools": { "listChanged": false }
-        },
-        "serverInfo": {
-            "name": "rgraph-mcp",
-            "version": rgraph_core::VERSION,
-        },
-        "instructions": "Query zero-copy RGRAPH01 graph snapshots for entity search, shortest/k-shortest paths, common bridges, cycles, induced neighbourhoods, and Personalized PageRank proximity. Call graph_schema first to inspect available datasets, labels, edge types, and profiles."
-    })
-}
 
 /// Return the MCP `tools/list` schema definitions for all 8 `GraphRAG` investigation tools.
 #[must_use]
@@ -500,20 +251,13 @@ pub fn tool_definitions(limits: McpLimits) -> Vec<Value> {
     ]
 }
 
-async fn handle_tools_call(state: &Arc<State>, ctx: &McpContext, params: Value) -> Result<Value, (i64, String)> {
-    let Some(obj) = params.as_object() else {
-        return Err((ERR_INVALID_PARAMS, "tools/call params must be an object".to_string()));
-    };
-    let Some(name) = obj.get("name").and_then(Value::as_str) else {
-        return Err((ERR_INVALID_PARAMS, "tools/call missing required string field 'name'".to_string()));
-    };
-    let args = match obj.get("arguments") {
-        None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
-        Some(v) if v.is_object() => v.clone(),
-        Some(_) => return Err((ERR_INVALID_PARAMS, "tools/call 'arguments' must be an object".to_string())),
-    };
-
-    let outcome = match name {
+pub(super) async fn dispatch_tool(
+    state: &Arc<State>,
+    ctx: &McpContext,
+    name: &str,
+    args: Value,
+) -> Result<Value, DispatchErr> {
+    match name {
         "graph_schema" => tool_graph_schema(state, ctx, args),
         "find_entities" => tool_find_entities(state, ctx, args).await,
         "shortest_path" => tool_shortest_path(state, ctx, args).await,
@@ -523,12 +267,6 @@ async fn handle_tools_call(state: &Arc<State>, ctx: &McpContext, params: Value) 
         "expand_neighbourhood" | "expand_neighborhood" => tool_expand_neighbourhood(state, ctx, args).await,
         "ppr_neighborhood" => tool_ppr_neighborhood(state, ctx, args).await,
         other => Err(DispatchErr::invalid_params(format!("unknown tool '{other}'"))),
-    };
-
-    match outcome {
-        Ok(val) => Ok(val),
-        Err(DispatchErr::Rpc(code, msg)) => Err((code, msg)),
-        Err(DispatchErr::Tool(msg)) => Ok(tool_err(msg)),
     }
 }
 
@@ -624,11 +362,7 @@ struct CommonFilterArgs {
     include_attrs: bool,
 }
 
-async fn acquire_sparse(
-    state: &State,
-    timeout: Duration,
-    node_count: usize,
-) -> Result<super::pool::Lease, DispatchErr> {
+async fn acquire_sparse(state: &State, timeout: Duration, node_count: usize) -> Result<Lease, DispatchErr> {
     state.arenas.acquire_sparse(timeout, node_count).await.map_err(|err| match err {
         AcquireError::Timeout => DispatchErr::Tool("timed out waiting for a free search arena".to_string()),
         AcquireError::Closed => DispatchErr::Tool("service is shutting down".to_string()),
@@ -639,7 +373,7 @@ async fn acquire_sparse(
     })
 }
 
-async fn acquire_dense(state: &State, timeout: Duration, node_count: usize) -> Result<super::pool::Lease, DispatchErr> {
+async fn acquire_dense(state: &State, timeout: Duration, node_count: usize) -> Result<Lease, DispatchErr> {
     state.arenas.acquire_dense(timeout, node_count).await.map_err(|err| match err {
         AcquireError::Timeout => DispatchErr::Tool("timed out waiting for a dense search arena".to_string()),
         AcquireError::Closed => DispatchErr::Tool("service is shutting down".to_string()),
@@ -659,7 +393,7 @@ fn remaining_budget(deadline: Instant) -> Result<Duration, DispatchErr> {
     }
 }
 
-async fn run_blocking<T, F>(state: &State, timeout: Duration, f: F) -> Result<T, DispatchErr>
+pub(super) async fn run_blocking<T, F>(state: &State, timeout: Duration, f: F) -> Result<T, DispatchErr>
 where
     T: Send + 'static,
     F: FnOnce(Arc<AtomicBool>, Instant) -> Result<(T, bool), DispatchErr> + Send + 'static,
@@ -668,6 +402,7 @@ where
     let deadline = Instant::now() + timeout;
     let c2 = Arc::clone(&cancel);
     let handle = tokio::task::spawn_blocking(move || f(c2, deadline));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     match tokio::time::timeout(timeout, handle).await {
         Ok(Ok(Ok((val, cancelled)))) => {
             if cancelled || cancel.load(Ordering::Relaxed) {

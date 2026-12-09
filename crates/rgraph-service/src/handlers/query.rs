@@ -1,783 +1,52 @@
-//! Axum HTTP router, request handlers, structured audit logging, and cooperative timeouts.
+//! Graph schema, node lookup/search, weakly connected components, and path/analytics HTTP handlers.
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::Json;
-use axum::Router;
-use axum::body::{Body, Bytes};
-use axum::extract::rejection::{BytesRejection, JsonRejection};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, RawQuery, Request, State as AxumState};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
-use axum::middleware::{self, Next};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path as AxumPath, RawQuery, State as AxumState};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 
-use super::dto::{
-    ComponentOut, ComponentsResponse, CyclesRequest, CyclesResponse, DeltaApplyRequest, DeltaStatsOut,
-    EnumerateRequest, EnumerateResponse, ErrorResponse, ExpandRequest, ExpandResponse, GraphInfoOut,
-    GraphsCatalogResponse, HealthResponse, MeetBridgeOut, MeetLegOut, MeetRequest, MeetResponse, NodeOut,
-    NodeSearchResponse, PairRequest, PairResponse, PathOut, PprRequest, PprResponse, PprScoreOut, ReachEntryOut,
-    ReachRequest, ReachResponse, ReadyResponse, ReloadRequest, SchemaResponse, SnapshotOut, StatsOut, YensRequest,
-    YensResponse, json_to_attr_value, parse_direction, parse_edge_predicate_with_named, parse_edge_types,
-    parse_hop_template, parse_label_filter, parse_temporal,
+use crate::dto::{
+    ComponentOut, ComponentsResponse, CyclesRequest, CyclesResponse, EnumerateRequest, EnumerateResponse,
+    ExpandRequest, ExpandResponse, MeetBridgeOut, MeetLegOut, MeetRequest, MeetResponse, NodeOut, NodeSearchResponse,
+    PairRequest, PairResponse, PathOut, PprRequest, PprResponse, PprScoreOut, ReachEntryOut, ReachRequest,
+    ReachResponse, SchemaResponse, StatsOut, YensRequest, YensResponse, parse_direction,
+    parse_edge_predicate_with_named, parse_edge_types, parse_hop_template, parse_label_filter, parse_temporal,
 };
-use super::jobs::{delete_job, get_job, list_jobs, resolve_reload_path, submit_cross, submit_cross_graph};
-use super::mcp::{self, McpContext, McpLimits};
-use super::memory::MemoryPlan;
-use super::metrics::{Endpoint, Gauges, Reject};
-use super::openapi;
-use super::pool::{AcquireError, ClientSlot, Lease, SlotRefusal};
-use super::sync::{self, SyncError, SyncRequest};
-use super::{
-    ComponentsCacheEntry, GraphSlot, Loaded, ReloadStrategy, State, StorageMode, build_accelerators,
-    build_resolved_view, check_dataset_hot_quota_bytes, select_accelerator, validate_accelerate_profiles,
-    validate_accelerate_profiles_schema,
-};
+use crate::metrics::{Endpoint, Reject};
+use crate::pool::Lease;
+use crate::{ComponentsCacheEntry, State, build_resolved_view, select_accelerator};
 use rgraph_core::analytics;
 use rgraph_core::components;
-use rgraph_core::delta::{DeltaEdge, DeltaError};
 use rgraph_core::engine::{QueryEngine, QuerySpec};
 use rgraph_core::graph::{CancelToken, HopFilter, View};
-use rgraph_core::pack::{OpenOptions, VerifyMode, inspect_snapshot, open_snapshot_with_options};
-use rgraph_core::schema::Profile;
 use rgraph_core::search::{Mask, Path, Potential};
-use rgraph_core::snapshot::Snapshot;
+
+use super::{
+    Audit, Failure, MAX_HOPS_LIMIT, SparseAttempt, acquire_client_slot, dense_budget_failure, resolve_graph_slot,
+    resolve_profile, run_blocking_cancellable, run_blocking_cancellable_with_timeout, run_with_sparse_or_dense,
+    timeout_failure, validate_cost_cap, validate_hops,
+};
 
 const MAX_EXPAND_NODES: usize = 20_000;
 const MAX_ENUMERATE_PATHS: usize = 200;
 const MAX_ENUMERATE_BUDGET: u64 = 20_000_000;
 const MAX_YENS_K: usize = 100;
 const MAX_YENS_CANDIDATES: usize = 500;
-const MAX_HOPS_LIMIT: u8 = 16;
 const MAX_REACH_ENTRIES: usize = 10_000;
 const MAX_MEET_SEEDS: usize = 64;
 const MAX_PPR_PUSHES: usize = 2_000_000;
 const MAX_PPR_LIMIT: usize = 1_000;
-const MAX_MCP_BODY_BYTES: usize = 1 << 20;
 
-const EXPLORER_HTML: &str = include_str!("explorer.html");
-
-/// Construct the Axum [`Router`] for `rgraphd`.
-pub fn router(state: Arc<State>) -> Router {
-    let max_body = state.config.max_body_bytes;
-    let cors_origin = state.config.cors_allow_origin.clone();
-    let app = Router::new()
-        .route("/", get(explorer_ui))
-        .route("/paths/pair", post(pair))
-        .route("/paths/yens", post(yens))
-        .route("/paths/shortest", post(shortest))
-        .route("/paths/pattern", post(pattern))
-        .route("/paths/expand", post(expand_handler))
-        .route("/paths/reach", post(reach_handler))
-        .route("/paths/meet", post(meet_handler))
-        .route("/paths/cycles", post(cycles_handler))
-        .route("/paths/ppr", post(ppr_handler))
-        .route("/nodes", get(node_get_query))
-        .route("/nodes/search", get(nodes_search))
-        .route("/nodes/{ref}", get(node_get))
-        .route("/components", get(components_handler))
-        .route("/jobs/cross", post(submit_cross))
-        .route("/jobs", get(list_jobs))
-        .route("/jobs/{id}", get(get_job).delete(delete_job))
-        .route("/schema", get(schema_handler))
-        .route("/openapi.json", get(openapi_handler))
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/metrics", get(metrics_handler))
-        .route("/admin/reload", post(reload))
-        .route("/admin/delta", get(delta_get).post(delta_apply).delete(delta_clear))
-        .route("/admin/sync", get(sync_get).post(sync_trigger))
-        .route("/mcp", post(mcp_handler).layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES.min(max_body))))
-        // Multi-snapshot v1 API
-        .route("/v1/graphs", get(graphs_catalog))
-        .route("/v1/graphs/{dataset}/schema", get(schema_handler_graph))
-        .route("/v1/graphs/{dataset}/nodes", get(node_get_query_graph))
-        .route("/v1/graphs/{dataset}/nodes/search", get(nodes_search_graph))
-        .route("/v1/graphs/{dataset}/nodes/{ref}", get(node_get_graph))
-        .route("/v1/graphs/{dataset}/components", get(components_handler_graph))
-        .route("/v1/graphs/{dataset}/paths/pair", post(pair_graph))
-        .route("/v1/graphs/{dataset}/paths/yens", post(yens_graph))
-        .route("/v1/graphs/{dataset}/paths/shortest", post(shortest_graph))
-        .route("/v1/graphs/{dataset}/paths/pattern", post(pattern_graph))
-        .route("/v1/graphs/{dataset}/paths/expand", post(expand_handler_graph))
-        .route("/v1/graphs/{dataset}/paths/reach", post(reach_handler_graph))
-        .route("/v1/graphs/{dataset}/paths/meet", post(meet_handler_graph))
-        .route("/v1/graphs/{dataset}/paths/cycles", post(cycles_handler_graph))
-        .route("/v1/graphs/{dataset}/paths/ppr", post(ppr_handler_graph))
-        .route("/v1/graphs/{dataset}/jobs/cross", post(submit_cross_graph))
-        .route("/v1/graphs/{dataset}/admin/reload", post(reload_graph))
-        .route(
-            "/v1/graphs/{dataset}/admin/delta",
-            get(delta_get_graph).post(delta_apply_graph).delete(delta_clear_graph),
-        )
-        .route("/v1/graphs/{dataset}/admin/sync", get(sync_get_graph).post(sync_trigger_graph))
-        .layer(DefaultBodyLimit::max(max_body))
-        .with_state(state);
-
-    if let Some(origin) = cors_origin {
-        app.layer(middleware::from_fn(move |req: Request<Body>, next: Next| {
-            let origin = origin.clone();
-            async move { cors_middleware(req, next, &origin).await }
-        }))
-    } else {
-        app
-    }
-}
-
-async fn cors_middleware(req: Request<Body>, next: Next, origin: &str) -> Response {
-    let mut resp =
-        if req.method() == Method::OPTIONS { StatusCode::NO_CONTENT.into_response() } else { next.run(req).await };
-    let h = resp.headers_mut();
-    if let Ok(val) = HeaderValue::from_str(origin) {
-        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
-        if origin != "*" {
-            h.append(header::VARY, HeaderValue::from_static("Origin"));
-        }
-    }
-    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, DELETE, OPTIONS"));
-    h.insert(
-        header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version"),
-    );
-    h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
-    resp
-}
-
-/// Structured HTTP error carrying status code, error code, and metric rejection category.
-#[derive(Debug)]
-pub(super) struct Failure {
-    status: StatusCode,
-    error: &'static str,
-    detail: String,
-    reason: Reject,
-    retry_after: bool,
-}
-
-impl Failure {
-    pub(super) fn new(status: StatusCode, error: &'static str, reason: Reject, detail: impl Into<String>) -> Self {
-        Self { status, error, detail: detail.into(), reason, retry_after: false }
-    }
-
-    pub(super) fn bad_request(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "bad_request", Reject::BadRequest, detail)
-    }
-
-    pub(super) fn not_found(error: &'static str, detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::NOT_FOUND, error, Reject::NotFound, detail)
-    }
-
-    pub(super) fn internal(error: &'static str, detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, error, Reject::Internal, detail)
-    }
-
-    pub(super) fn busy(error: &'static str, reason: Reject, detail: impl Into<String>) -> Self {
-        Self { retry_after: true, ..Self::new(StatusCode::SERVICE_UNAVAILABLE, error, reason, detail) }
-    }
-
-    pub(super) fn shutting_down() -> Self {
-        Self::new(StatusCode::SERVICE_UNAVAILABLE, "shutting_down", Reject::QueueTimeout, "service is shutting down")
-    }
-
-    pub(super) fn from_json(rejection: &JsonRejection) -> Self {
-        let status = rejection.status();
-        if status == StatusCode::PAYLOAD_TOO_LARGE {
-            Self::new(status, "payload_too_large", Reject::PayloadTooLarge, rejection.body_text())
-        } else {
-            Self::new(status, "bad_request", Reject::BadRequest, rejection.body_text())
-        }
-    }
-
-    pub(super) fn from_bytes(rejection: &BytesRejection) -> Self {
-        let status = rejection.status();
-        if status == StatusCode::PAYLOAD_TOO_LARGE {
-            Self::new(status, "payload_too_large", Reject::PayloadTooLarge, rejection.body_text())
-        } else {
-            Self::new(status, "bad_request", Reject::BadRequest, rejection.body_text())
-        }
-    }
-
-    fn into_response(self) -> Response {
-        let body = Json(ErrorResponse { error: self.error.to_string(), detail: self.detail });
-        if self.retry_after {
-            (self.status, [(header::RETRY_AFTER, HeaderValue::from_static("1"))], body).into_response()
-        } else {
-            (self.status, body).into_response()
-        }
-    }
-}
-
-/// Request-scoped audit & metrics helper.
-pub(super) struct Audit<'s> {
-    state: &'s State,
-    client_name: String,
-    admin: bool,
-    allowed_graphs: Option<Vec<String>>,
-    endpoint: Endpoint,
-    started: Instant,
-    fields: Map<String, Value>,
-}
-
-impl<'s> Audit<'s> {
-    #[allow(clippy::result_large_err)]
-    pub(super) fn begin(state: &'s State, headers: &HeaderMap, endpoint: Endpoint) -> Result<Self, Response> {
-        let (client_name, admin, allowed_graphs) = authorize(state, headers, endpoint)?;
-        Ok(Self { state, client_name, admin, allowed_graphs, endpoint, started: Instant::now(), fields: Map::new() })
-    }
-
-    pub(super) fn client_name(&self) -> &str {
-        &self.client_name
-    }
-
-    pub(super) fn is_admin(&self) -> bool {
-        self.admin
-    }
-
-    pub(super) fn can_access_graph(&self, dataset: &str) -> bool {
-        match self.allowed_graphs.as_deref() {
-            None => true,
-            Some(list) => list.iter().any(|g| g == dataset),
-        }
-    }
-
-    pub(super) fn allowed_graphs(&self) -> Option<&[String]> {
-        self.allowed_graphs.as_deref()
-    }
-
-    pub(super) fn set(&mut self, key: &str, val: Value) {
-        self.fields.insert(key.to_string(), val);
-    }
-
-    pub(super) fn finish(self, result: Result<Response, Failure>) -> Response {
-        let dur = self.started.elapsed();
-        let (resp, status_code, error_code) = match result {
-            Ok(resp) => {
-                self.state.metrics.record_ok(self.endpoint, dur);
-                let code = resp.status().as_u16();
-                (resp, code, None)
-            }
-            Err(fail) => {
-                self.state.metrics.record_err(self.endpoint, fail.reason, dur);
-                let code = fail.status.as_u16();
-                let err = fail.error;
-                (fail.into_response(), code, Some(err))
-            }
-        };
-        self.write_audit_line(dur, status_code, error_code);
-        resp
-    }
-
-    fn finish_with_outcome(self, resp: Response, metric_err: Option<(Reject, &'static str)>) -> Response {
-        let dur = self.started.elapsed();
-        let status_code = resp.status().as_u16();
-        let error_code = if let Some((reason, code)) = metric_err {
-            self.state.metrics.record_err(self.endpoint, reason, dur);
-            Some(code)
-        } else {
-            self.state.metrics.record_ok(self.endpoint, dur);
-            None
-        };
-        self.write_audit_line(dur, status_code, error_code);
-        resp
-    }
-
-    fn write_audit_line(self, dur: Duration, status_code: u16, error_code: Option<&'static str>) {
-        let elapsed_ms = dur.as_secs_f64() * 1000.0;
-        let mut line = Map::new();
-        line.insert("kind".into(), Value::String("request".into()));
-        line.insert("endpoint".into(), Value::String(self.endpoint.label().into()));
-        line.insert("client".into(), Value::String(self.client_name));
-        line.insert("status".into(), Value::from(status_code));
-        line.insert("elapsedMs".into(), json!((elapsed_ms * 1000.0).round() / 1000.0));
-        if let Some(err) = error_code {
-            line.insert("error".into(), Value::String(err.into()));
-        }
-        for (k, v) in self.fields {
-            line.insert(k, v);
-        }
-        if let Ok(s) = serde_json::to_string(&Value::Object(line)) {
-            self.state.config.audit.write(&s);
-        }
-    }
-}
-
-#[allow(clippy::result_large_err)]
-fn authorize(
-    state: &State,
-    headers: &HeaderMap,
-    endpoint: Endpoint,
-) -> Result<(String, bool, Option<Vec<String>>), Response> {
-    let has_auth = headers.contains_key(header::AUTHORIZATION);
-    let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    if let Some(client) = state.config.client(auth_header) {
-        return Ok((client.name.clone(), client.admin, client.allowed_graphs.clone()));
-    }
-    if !has_auth && state.config.allow_anonymous {
-        return Ok(("anonymous".to_string(), false, None));
-    }
-
-    state.metrics.record_err(endpoint, Reject::Unauthorized, std::time::Duration::ZERO);
-    let audit = json!({
-        "kind": "auth",
-        "endpoint": endpoint.label(),
-        "status": 401,
-        "reason": "unauthorized",
-    });
-    state.config.audit.write(&audit.to_string());
-    Err((
-        StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
-        Json(ErrorResponse {
-            error: "unauthorized".to_string(),
-            detail: "valid Authorization: Bearer <token> header required".to_string(),
-        }),
-    )
-        .into_response())
-}
-
-pub(super) fn resolve_graph_slot(
-    state: &State,
-    audit: &Audit<'_>,
-    dataset: Option<&str>,
-) -> Result<Arc<GraphSlot>, Failure> {
-    let name = dataset.unwrap_or(&state.default_graph);
-    if !audit.can_access_graph(name) {
-        let detail = if dataset.is_some() {
-            format!("client '{}' is not permitted to access dataset '{name}'", audit.client_name())
-        } else {
-            format!("client '{}' is not permitted to access the default dataset", audit.client_name())
-        };
-        return Err(Failure::new(StatusCode::FORBIDDEN, "forbidden", Reject::Forbidden, detail));
-    }
-    state
-        .graph(name)
-        .cloned()
-        .ok_or_else(|| Failure::not_found("graph_not_found", format!("dataset '{name}' not found")))
-}
-
-fn resolve_profile(slot: &GraphSlot, snap: &Snapshot, requested: Option<&str>) -> Result<Profile, Failure> {
-    QueryEngine::new(snap)
-        .with_default_profile(&slot.config.default_profile)
-        .resolve_profile(requested)
-        .map_err(|e| Failure::bad_request(e.to_string()))
-}
-
-pub(super) fn validate_hops(hops: u8) -> Result<u8, Failure> {
-    if hops == 0 || hops > MAX_HOPS_LIMIT {
-        return Err(Failure::bad_request(format!("maxHops must be in 1..={MAX_HOPS_LIMIT}, got {hops}")));
-    }
-    Ok(hops)
-}
-
-pub(super) fn validate_cost_cap(cap: f64) -> Result<f64, Failure> {
-    if !cap.is_finite() || cap <= 0.0 {
-        return Err(Failure::bad_request(format!("costCap must be finite and > 0.0, got {cap}")));
-    }
-    Ok(cap)
-}
-
-fn acquire_client_slot(state: &State, client_name: &str) -> Result<ClientSlot, Failure> {
-    if state.is_shutting_down() {
-        return Err(Failure::shutting_down());
-    }
-    state.client_limits.try_acquire(client_name).map_err(|refusal| match refusal {
-        SlotRefusal::ClientLimit => {
-            Failure::busy("client_limit", Reject::ClientLimit, "client concurrency limit reached")
-        }
-        SlotRefusal::BatchLimit => {
-            Failure::busy("batch_limit", Reject::ClientLimit, "shared batch concurrency limit reached")
-        }
-    })
-}
-
-enum SparseAttempt<T, C = ()> {
-    Done(T),
-    NeedsDense(C),
-}
-
-fn dense_disabled_failure() -> Failure {
-    Failure::new(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "dense_disabled",
-        Reject::BadRequest,
-        "query exceeded sparse arena capacity and dense arenas are disabled (dense_permits = 0); narrow maxHops/costCap or increase sparse_max_cap/dense_permits",
-    )
-}
-
-fn dense_budget_failure() -> Failure {
-    Failure::new(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "dense_budget_exceeded",
-        Reject::BadRequest,
-        "query exceeded dense_arena_max_mb limit; narrow maxHops/costCap or increase dense_arena_max_mb",
-    )
-}
-
-async fn acquire_sparse_arena(state: &State, timeout: Duration, node_count: usize) -> Result<Lease, Failure> {
-    state.arenas.acquire_sparse(timeout, node_count).await.map_err(|err| match err {
-        AcquireError::Timeout => {
-            Failure::busy("queue_timeout", Reject::QueueTimeout, "timed out waiting for a free sparse search arena")
-        }
-        AcquireError::Closed => Failure::shutting_down(),
-        AcquireError::DenseDisabled => dense_disabled_failure(),
-    })
-}
-
-async fn acquire_dense_arena(state: &State, timeout: Duration, node_count: usize) -> Result<Lease, Failure> {
-    state.arenas.acquire_dense(timeout, node_count).await.map_err(|err| match err {
-        AcquireError::Timeout => {
-            Failure::busy("queue_timeout", Reject::QueueTimeout, "timed out waiting for a free dense search arena")
-        }
-        AcquireError::Closed => Failure::shutting_down(),
-        AcquireError::DenseDisabled => dense_disabled_failure(),
-    })
-}
-
-/// Run a search query on the high-concurrency sparse pool first and transparently promote to a
-/// bounded dense spill lease only if `spilled_blocked` triggers. The sparse lease is always
-/// dropped *before* acquiring the dense lease so there is zero deadlock.
-async fn run_with_sparse_or_dense<T, C, F1, F2>(
-    state: &State,
-    client_name: &str,
-    node_count: usize,
-    sparse_fn: F1,
-    dense_fn: F2,
-) -> Result<T, Failure>
-where
-    T: Send + 'static,
-    C: Send + 'static,
-    F1: FnOnce(Lease, Arc<AtomicBool>, Instant) -> Result<(SparseAttempt<T, C>, bool), Failure> + Send + 'static,
-    F2: FnOnce(Lease, C, Arc<AtomicBool>, Instant) -> Result<(T, bool), Failure> + Send + 'static,
-{
-    let slot = Arc::new(acquire_client_slot(state, client_name)?);
-    let overall_deadline = Instant::now() + state.config.request_timeout;
-
-    let rem0 = overall_deadline.saturating_duration_since(Instant::now());
-    if rem0.is_zero() {
-        return Err(timeout_failure(state));
-    }
-    let sparse_lease = acquire_sparse_arena(state, state.config.queue_timeout.min(rem0), node_count).await?;
-    let rem1 = overall_deadline.saturating_duration_since(Instant::now());
-    if rem1.is_zero() {
-        drop(sparse_lease);
-        return Err(timeout_failure(state));
-    }
-    let s1 = Arc::clone(&slot);
-    let attempt = run_blocking_cancellable_with_timeout(state, rem1, move |cancel, dl| {
-        let _slot_guard = s1;
-        sparse_fn(sparse_lease, cancel, dl)
-    })
-    .await?;
-
-    match attempt {
-        SparseAttempt::Done(val) => Ok(val),
-        SparseAttempt::NeedsDense(ctx) => {
-            // `sparse_lease` was owned by the Phase 1 blocking closure and is already released.
-            let rem2 = overall_deadline.saturating_duration_since(Instant::now());
-            if rem2.is_zero() {
-                return Err(timeout_failure(state));
-            }
-            state.metrics.record_dense_spill();
-            let dense_lease = acquire_dense_arena(state, state.config.queue_timeout.min(rem2), node_count).await?;
-            let rem3 = overall_deadline.saturating_duration_since(Instant::now());
-            if rem3.is_zero() {
-                drop(dense_lease);
-                return Err(timeout_failure(state));
-            }
-            let s2 = Arc::clone(&slot);
-            run_blocking_cancellable_with_timeout(state, rem3, move |cancel, dl| {
-                let _slot_guard = s2;
-                dense_fn(dense_lease, ctx, cancel, dl)
-            })
-            .await
-        }
-    }
-}
-
-fn timeout_failure(state: &State) -> Failure {
-    state.metrics.record_cancelled();
-    Failure::new(
-        StatusCode::GATEWAY_TIMEOUT,
-        "request_timeout",
-        Reject::RequestTimeout,
-        format!("search exceeded request_timeout ({} ms) and was cancelled", state.config.request_timeout.as_millis()),
-    )
-}
-
-/// Run a blocking search with both an atomic flag and an exact [`Instant`] deadline passed into
-/// [`CancelToken`]. Guarantees cooperative cancellation inside the hot loop even when OS timer
-/// granularity exceeds `request_timeout`.
-async fn run_blocking_cancellable<T, F>(state: &State, task: F) -> Result<T, Failure>
-where
-    T: Send + 'static,
-    F: FnOnce(Arc<AtomicBool>, Instant) -> Result<(T, bool), Failure> + Send + 'static,
-{
-    run_blocking_cancellable_with_timeout(state, state.config.request_timeout, task).await
-}
-
-async fn run_blocking_cancellable_with_timeout<T, F>(state: &State, timeout: Duration, task: F) -> Result<T, Failure>
-where
-    T: Send + 'static,
-    F: FnOnce(Arc<AtomicBool>, Instant) -> Result<(T, bool), Failure> + Send + 'static,
-{
-    let cancel = Arc::new(AtomicBool::new(false));
-    let deadline = Instant::now() + timeout;
-    let c_worker = Arc::clone(&cancel);
-    let handle = tokio::task::spawn_blocking(move || task(c_worker, deadline));
-    match tokio::time::timeout(timeout, handle).await {
-        Ok(Ok(Ok((val, cancelled)))) => {
-            if cancelled || cancel.load(Ordering::Relaxed) {
-                Err(timeout_failure(state))
-            } else {
-                Ok(val)
-            }
-        }
-        Ok(Ok(Err(fail))) => Err(fail),
-        Ok(Err(e)) => Err(Failure::internal("worker_panic", format!("search worker failed: {e}"))),
-        Err(_) => {
-            cancel.store(true, Ordering::Relaxed);
-            Err(timeout_failure(state))
-        }
-    }
-}
-
-async fn explorer_ui() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8")),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(
-                    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
-                ),
-            ),
-            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
-            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
-        ],
-        EXPLORER_HTML,
-    )
-}
-
-async fn healthz() -> impl IntoResponse {
-    Json(HealthResponse { status: "ok", version: rgraph_core::VERSION, git_sha: rgraph_core::GIT_SHA })
-}
-
-async fn readyz(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> impl IntoResponse {
-    if state.is_shutting_down() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorResponse { error: "shutting_down".to_string(), detail: "service is shutting down".to_string() }),
-        )
-            .into_response();
-    }
-    let has_auth = headers.contains_key(header::AUTHORIZATION);
-    let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    let include_snapshot = if let Some(client) = state.config.client(auth_header) {
-        client.allowed_graphs.as_deref().is_none_or(|list| list.iter().any(|g| g == &state.default_graph))
-    } else {
-        !has_auth && state.config.allow_anonymous
-    };
-    let snapshot = include_snapshot.then(|| SnapshotOut::from_loaded(&state.loaded()));
-    Json(ReadyResponse { ready: true, version: rgraph_core::VERSION, snapshot }).into_response()
-}
-
-async fn metrics_handler(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> Response {
-    let has_auth = headers.contains_key(header::AUTHORIZATION);
-    let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    let allowed = state.config.client(auth_header).is_some() || (!has_auth && state.config.allow_anonymous);
-    if !allowed {
-        let audit = json!({
-            "kind": "auth",
-            "endpoint": "metrics",
-            "status": 401,
-            "reason": "unauthorized",
-        });
-        state.config.audit.write(&audit.to_string());
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
-            Json(ErrorResponse {
-                error: "unauthorized".to_string(),
-                detail: "valid Authorization: Bearer <token> header required".to_string(),
-            }),
-        )
-            .into_response();
-    }
-    let mut total_nodes = 0u64;
-    let mut total_edges = 0u64;
-    let mut total_hot = 0u64;
-    let mut total_accel_bytes = 0u64;
-    let mut latest_created_at = 0i64;
-    for slot in state.graphs().values() {
-        let loaded = slot.loaded();
-        let snap = &loaded.snapshot;
-        total_nodes = total_nodes.saturating_add(u64::from(snap.provenance.node_count));
-        total_edges = total_edges.saturating_add(snap.provenance.edge_count);
-        total_hot = total_hot.saturating_add(snap.hot_bytes() as u64);
-        total_accel_bytes = total_accel_bytes.saturating_add(loaded.accelerator_bytes as u64);
-        latest_created_at = latest_created_at.max(snap.provenance.created_at);
-    }
-    let (jobs_running, jobs_queued, jobs_stored, jobs_result_bytes) = state.jobs.counts();
-    let body = state.metrics.render(Gauges {
-        snapshot_nodes: total_nodes,
-        snapshot_edges: total_edges,
-        snapshot_created_at: latest_created_at,
-        snapshot_hot_bytes: total_hot,
-        accelerator_bytes: total_accel_bytes,
-        arenas_total: state.arenas.total(),
-        arenas_in_use: state.arenas.in_use(),
-        sparse_arenas_total: state.arenas.sparse_total(),
-        sparse_arenas_in_use: state.arenas.sparse_in_use(),
-        dense_arenas_total: state.arenas.dense_total(),
-        dense_arenas_in_use: state.arenas.dense_in_use(),
-        jobs_running,
-        jobs_queued,
-        jobs_stored,
-        jobs_result_bytes,
-    });
-    ([(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"))], body)
-        .into_response()
-}
-
-async fn openapi_handler() -> impl IntoResponse {
-    Json(openapi::spec())
-}
-
-fn is_mcp_origin_allowed(state: &State, headers: &HeaderMap) -> bool {
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    let Some(first) = origins.next() else {
-        return true;
-    };
-    for origin in std::iter::once(first).chain(origins) {
-        let Ok(origin_str) = origin.to_str() else {
-            return false;
-        };
-        let ok = match state.config.cors_allow_origin.as_deref() {
-            Some("*") => true,
-            Some(allowed) => origin_str == allowed,
-            None => false,
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
-}
-
-fn map_mcp_rpc_error(code: i64) -> (Reject, &'static str) {
-    match code {
-        -32700 => (Reject::BadRequest, "mcp_parse_error"),
-        -32600 => (Reject::BadRequest, "mcp_invalid_request"),
-        -32601 => (Reject::BadRequest, "mcp_method_not_found"),
-        -32602 => (Reject::BadRequest, "mcp_invalid_params"),
-        -32003 => (Reject::Forbidden, "mcp_forbidden"),
-        -32004 => (Reject::NotFound, "mcp_not_found"),
-        -32029 => (Reject::ClientLimit, "mcp_busy"),
-        _ => (Reject::Internal, "mcp_internal_error"),
-    }
-}
-
-async fn mcp_handler(
-    AxumState(state): AxumState<Arc<State>>,
-    headers: HeaderMap,
-    body: Result<Bytes, BytesRejection>,
-) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Mcp) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-    if !is_mcp_origin_allowed(&state, &headers) {
-        return audit.finish(Err(Failure::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            Reject::Forbidden,
-            "Origin header is not permitted by cors_allow_origin for POST /mcp",
-        )));
-    }
-    if state.is_shutting_down() {
-        return audit.finish(Err(Failure::shutting_down()));
-    }
-    let body = match body {
-        Ok(b) => b,
-        Err(rej) => return audit.finish(Err(Failure::from_bytes(&rej))),
-    };
-    if body.len() > MAX_MCP_BODY_BYTES {
-        return audit.finish(Err(Failure::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
-            Reject::PayloadTooLarge,
-            format!("MCP request body exceeds {MAX_MCP_BODY_BYTES} byte limit"),
-        )));
-    }
-    // Do not acquire ClientSlot before JSON-RPC parsing so notifications return 202 Accepted and
-    // lightweight control methods (`initialize`, `ping`, `tools/list`, `graph_schema`) remain
-    // responsive; search tool handlers inside `mcp.rs` acquire `ClientSlot` when `slot_held == false`.
-    let ctx = McpContext {
-        client_name: audit.client_name().to_string(),
-        allowed_graphs: audit.allowed_graphs().map(<[String]>::to_vec),
-        limits: McpLimits::default(),
-        slot_held: false,
-    };
-    let (maybe_payload, meta) = mcp::handle_jsonrpc_bytes_with_meta(&state, &ctx, &body).await;
-    if let Some(m) = meta.method {
-        audit.set("mcpMethod", Value::String(m));
-    }
-    if let Some(t) = meta.tool {
-        audit.set("mcpTool", Value::String(t));
-    }
-    if let Some(ds) = meta.dataset {
-        audit.set("dataset", Value::String(ds));
-    }
-    if let Some(code) = meta.rpc_error_code {
-        audit.set("mcpError", json!(code));
-    }
-    if meta.tool_error {
-        audit.set("mcpToolError", Value::Bool(true));
-    }
-    let resp = match maybe_payload {
-        Some(payload) => Json(payload).into_response(),
-        None => StatusCode::ACCEPTED.into_response(),
-    };
-    let metric_err = meta.rpc_error_code.map(map_mcp_rpc_error);
-    audit.finish_with_outcome(resp, metric_err)
-}
-
-async fn graphs_catalog(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> Response {
-    let audit = match Audit::begin(&state, &headers, Endpoint::Graphs) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-    let mut graphs = Vec::new();
-    for (name, slot) in state.graphs() {
-        if !audit.can_access_graph(name) {
-            continue;
-        }
-        let (loaded, delta_stats) = slot.loaded_with_delta_stats();
-        graphs.push(GraphInfoOut {
-            name: name.clone(),
-            default: name == &state.default_graph,
-            default_profile: slot.config.default_profile.clone(),
-            max_hot_bytes: slot.config.max_hot_bytes,
-            snapshot: SnapshotOut::from_loaded(&loaded),
-            delta: DeltaStatsOut::from(delta_stats),
-        });
-    }
-    let default_graph = if audit.can_access_graph(&state.default_graph) {
-        state.default_graph.clone()
-    } else {
-        graphs.first().map_or_else(String::new, |g| g.name.clone())
-    };
-    audit.finish(Ok(Json(GraphsCatalogResponse { default_graph, graphs }).into_response()))
-}
-
-async fn schema_handler(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> Response {
+pub(super) async fn schema_handler(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> Response {
     schema_handler_impl(state, headers, None).await
 }
 
-async fn schema_handler_graph(
+pub(super) async fn schema_handler_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(dataset): AxumPath<String>,
@@ -801,7 +70,7 @@ async fn schema_handler_impl(state: Arc<State>, headers: HeaderMap, dataset: Opt
     audit.finish(res)
 }
 
-fn percent_decode(input: &str) -> String {
+pub(super) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -832,7 +101,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn query_param(raw: Option<&str>, key: &str) -> Option<String> {
+pub(super) fn query_param(raw: Option<&str>, key: &str) -> Option<String> {
     let raw = raw?;
     for pair in raw.split('&') {
         if let Some((k, v)) = pair.split_once('=')
@@ -844,7 +113,7 @@ fn query_param(raw: Option<&str>, key: &str) -> Option<String> {
     None
 }
 
-async fn node_get_query(
+pub(super) async fn node_get_query(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
@@ -852,7 +121,7 @@ async fn node_get_query(
     node_get_query_impl(state, headers, None, raw_query).await
 }
 
-async fn node_get_query_graph(
+pub(super) async fn node_get_query_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(dataset): AxumPath<String>,
@@ -897,7 +166,7 @@ async fn node_get_query_impl(
     audit.finish(res)
 }
 
-async fn nodes_search(
+pub(super) async fn nodes_search(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
@@ -905,7 +174,7 @@ async fn nodes_search(
     nodes_search_impl(state, headers, None, raw_query).await
 }
 
-async fn nodes_search_graph(
+pub(super) async fn nodes_search_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(dataset): AxumPath<String>,
@@ -986,7 +255,7 @@ async fn nodes_search_impl(
     audit.finish(res)
 }
 
-async fn node_get(
+pub(super) async fn node_get(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(node_ref): AxumPath<String>,
@@ -995,7 +264,7 @@ async fn node_get(
     node_get_impl(state, headers, None, node_ref, raw_query).await
 }
 
-async fn node_get_graph(
+pub(super) async fn node_get_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath((dataset, node_ref)): AxumPath<(String, String)>,
@@ -1038,7 +307,7 @@ async fn node_get_impl(
     audit.finish(res)
 }
 
-async fn components_handler(
+pub(super) async fn components_handler(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
@@ -1046,7 +315,7 @@ async fn components_handler(
     components_handler_impl(state, headers, None, raw_query).await
 }
 
-async fn components_handler_graph(
+pub(super) async fn components_handler_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(dataset): AxumPath<String>,
@@ -1227,7 +496,7 @@ fn run_pair_with_view<F: HopFilter>(
     }
 }
 
-async fn pair(
+pub(super) async fn pair(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     body: Result<Json<PairRequest>, JsonRejection>,
@@ -1235,7 +504,7 @@ async fn pair(
     pair_impl(state, headers, None, body).await
 }
 
-async fn pair_graph(
+pub(super) async fn pair_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(dataset): AxumPath<String>,
@@ -1497,7 +766,7 @@ async fn pair_impl(
     audit.finish(res)
 }
 
-async fn yens(
+pub(super) async fn yens(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     body: Result<Json<YensRequest>, JsonRejection>,
@@ -1505,7 +774,7 @@ async fn yens(
     yens_impl(state, headers, None, body).await
 }
 
-async fn yens_graph(
+pub(super) async fn yens_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(dataset): AxumPath<String>,
@@ -1701,7 +970,7 @@ async fn yens_impl(
     audit.finish(res)
 }
 
-async fn shortest(
+pub(super) async fn shortest(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     body: Result<Json<EnumerateRequest>, JsonRejection>,
@@ -1709,7 +978,7 @@ async fn shortest(
     enumerate_endpoint(state, headers, None, body, true, Endpoint::Shortest).await
 }
 
-async fn shortest_graph(
+pub(super) async fn shortest_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(dataset): AxumPath<String>,
@@ -1718,7 +987,7 @@ async fn shortest_graph(
     enumerate_endpoint(state, headers, Some(dataset), body, true, Endpoint::Shortest).await
 }
 
-async fn pattern(
+pub(super) async fn pattern(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     body: Result<Json<EnumerateRequest>, JsonRejection>,
@@ -1726,7 +995,7 @@ async fn pattern(
     enumerate_endpoint(state, headers, None, body, false, Endpoint::Pattern).await
 }
 
-async fn pattern_graph(
+pub(super) async fn pattern_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(dataset): AxumPath<String>,
@@ -1849,7 +1118,7 @@ async fn enumerate_endpoint(
     audit.finish(res)
 }
 
-async fn expand_handler(
+pub(super) async fn expand_handler(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     body: Result<Json<ExpandRequest>, JsonRejection>,
@@ -1857,7 +1126,7 @@ async fn expand_handler(
     expand_handler_impl(state, headers, None, body).await
 }
 
-async fn expand_handler_graph(
+pub(super) async fn expand_handler_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(dataset): AxumPath<String>,
@@ -1953,7 +1222,7 @@ async fn expand_handler_impl(
     audit.finish(res)
 }
 
-async fn reach_handler(
+pub(super) async fn reach_handler(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     body: Result<Json<ReachRequest>, JsonRejection>,
@@ -1961,7 +1230,7 @@ async fn reach_handler(
     reach_handler_impl(state, headers, None, body).await
 }
 
-async fn reach_handler_graph(
+pub(super) async fn reach_handler_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(dataset): AxumPath<String>,
@@ -2135,7 +1404,7 @@ async fn reach_handler_impl(
     audit.finish(res)
 }
 
-async fn meet_handler(
+pub(super) async fn meet_handler(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     body: Result<Json<MeetRequest>, JsonRejection>,
@@ -2143,7 +1412,7 @@ async fn meet_handler(
     meet_handler_impl(state, headers, None, body).await
 }
 
-async fn meet_handler_graph(
+pub(super) async fn meet_handler_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(dataset): AxumPath<String>,
@@ -2377,7 +1646,7 @@ async fn meet_handler_impl(
     audit.finish(res)
 }
 
-async fn cycles_handler(
+pub(super) async fn cycles_handler(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     body: Result<Json<CyclesRequest>, JsonRejection>,
@@ -2385,7 +1654,7 @@ async fn cycles_handler(
     cycles_handler_impl(state, headers, None, body).await
 }
 
-async fn cycles_handler_graph(
+pub(super) async fn cycles_handler_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(dataset): AxumPath<String>,
@@ -2510,7 +1779,7 @@ async fn cycles_handler_impl(
     audit.finish(res)
 }
 
-async fn ppr_handler(
+pub(super) async fn ppr_handler(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     body: Result<Json<PprRequest>, JsonRejection>,
@@ -2518,7 +1787,7 @@ async fn ppr_handler(
     ppr_handler_impl(state, headers, None, body).await
 }
 
-async fn ppr_handler_graph(
+pub(super) async fn ppr_handler_graph(
     AxumState(state): AxumState<Arc<State>>,
     headers: HeaderMap,
     AxumPath(dataset): AxumPath<String>,
@@ -2643,525 +1912,6 @@ async fn ppr_handler_impl(
         .await?;
 
         Ok(Json(resp).into_response())
-    }
-    .await;
-    audit.finish(res)
-}
-
-struct OwnedReloadGuard(Arc<GraphSlot>);
-
-impl Drop for OwnedReloadGuard {
-    fn drop(&mut self) {
-        self.0.finish_reload();
-    }
-}
-
-async fn reload(
-    AxumState(state): AxumState<Arc<State>>,
-    headers: HeaderMap,
-    body: Result<Json<ReloadRequest>, JsonRejection>,
-) -> Response {
-    reload_impl(state, headers, None, body).await
-}
-
-async fn reload_graph(
-    AxumState(state): AxumState<Arc<State>>,
-    headers: HeaderMap,
-    AxumPath(dataset): AxumPath<String>,
-    body: Result<Json<ReloadRequest>, JsonRejection>,
-) -> Response {
-    reload_impl(state, headers, Some(dataset), body).await
-}
-
-#[allow(clippy::too_many_lines)]
-async fn reload_impl(
-    state: Arc<State>,
-    headers: HeaderMap,
-    dataset: Option<String>,
-    body: Result<Json<ReloadRequest>, JsonRejection>,
-) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Reload) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-    let res = async {
-        if state.is_shutting_down() {
-            return Err(Failure::shutting_down());
-        }
-        if !audit.is_admin() {
-            return Err(Failure::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                Reject::Forbidden,
-                "admin privilege required for /admin/reload",
-            ));
-        }
-        let graph_slot = resolve_graph_slot(&state, &audit, dataset.as_deref())?;
-        audit.set("dataset", Value::String(graph_slot.name.clone()));
-
-        let Json(req) = body.map_err(|r| Failure::from_json(&r))?;
-        if !graph_slot.try_begin_reload() {
-            return Err(Failure::new(
-                StatusCode::CONFLICT,
-                "reload_in_progress",
-                Reject::Conflict,
-                "another snapshot reload is already in progress",
-            ));
-        }
-        let guard = OwnedReloadGuard(Arc::clone(&graph_slot));
-        let st = Arc::clone(&state);
-        let sl = Arc::clone(&graph_slot);
-
-        // Run inside a detached task so client disconnects cannot prematurely drop the reload
-        // guard or leave memory plan / swap half-completed.
-        let out = tokio::spawn(async move {
-            let _guard = guard;
-            let (candidate, relative_to_snapshot_dir) = match req.path {
-                Some(p) => (PathBuf::from(p), true),
-                None => (sl.config.snapshot.clone(), false),
-            };
-            let base_dir = sl.config.snapshot_dir.clone();
-            let safe_path = tokio::task::spawn_blocking(move || {
-                resolve_reload_path(&base_dir, &candidate, relative_to_snapshot_dir)
-            })
-            .await
-            .map_err(|e| Failure::internal("reload_panic", format!("reload path worker panicked: {e}")))?
-            .map_err(|e| Failure::bad_request(e.to_string()))?;
-
-            let mem_guard = st.reload_mem_lock.lock().await;
-            let verify_checksums = req.verify_checksums;
-            let reload_strategy = st.config.reload_strategy;
-            let storage_mode = sl.config.storage_mode;
-            let trusted_open = sl.config.trusted_open;
-            let sparse_permits = st.config.effective_sparse_permits();
-            let dense_permits = st.config.effective_dense_permits();
-            let sparse_max_cap = st.config.sparse_max_cap;
-            let dense_arena_max_bytes = st.config.dense_arena_max_bytes;
-            let results_budget = st.config.max_results_bytes;
-            let mem_limit = st.memory_limit;
-            let accel_budget = st.remaining_accel_budget_excluding(&sl.name);
-            let existing_planned_hot = st.planned_hot_bytes();
-            let has_hybrid = st.has_hybrid_graph();
-            let old_loaded_cur = sl.loaded();
-            let old_slot_hot = match storage_mode {
-                StorageMode::Ram => old_loaded_cur.snapshot.hot_bytes() as u64,
-                StorageMode::Hybrid => MemoryPlan::hybrid_index_bytes_for_snapshot(&old_loaded_cur.snapshot),
-            };
-            let old_slot_accel = old_loaded_cur.accelerator_bytes as u64;
-            drop(old_loaded_cur);
-            let existing_max_nodes = st.max_node_count();
-            let other_max_nodes = st.max_node_count_excluding(&sl.name);
-            let active_comp_bytes = st.components_reserved_bytes() as u64;
-            let slot_for_check = Arc::clone(&sl);
-
-            let new_loaded = tokio::task::spawn_blocking(move || -> std::io::Result<Arc<Loaded>> {
-                // O(1) header-only pre-check so oversized reloads reject with OutOfMemory BEFORE
-                // mapping, structurally scanning, or checksum-hashing gigabytes of file pages.
-                let pre_info = inspect_snapshot(&safe_path, false)?;
-                let pre_full_hot = MemoryPlan::hot_bytes_from_info(&pre_info);
-                check_dataset_hot_quota_bytes(&slot_for_check.name, slot_for_check.config.max_hot_bytes, pre_full_hot)?;
-                validate_accelerate_profiles_schema(
-                    &slot_for_check.name,
-                    &pre_info.schema,
-                    &slot_for_check.config.accelerate_profiles,
-                )?;
-                let pre_slot_hot = match storage_mode {
-                    StorageMode::Ram => pre_full_hot,
-                    StorageMode::Hybrid => MemoryPlan::hybrid_index_bytes_from_info(&pre_info),
-                };
-                let pre_nodes = pre_info.provenance.node_count as usize;
-                let (pre_base_hot, pre_max_nodes) = match reload_strategy {
-                    ReloadStrategy::DoubleBuffer => {
-                        (existing_planned_hot.saturating_add(pre_slot_hot), existing_max_nodes.max(pre_nodes))
-                    }
-                    ReloadStrategy::EvictThenWarm => (
-                        existing_planned_hot
-                            .saturating_sub(old_slot_hot.saturating_add(old_slot_accel))
-                            .saturating_add(pre_slot_hot),
-                        other_max_nodes.max(pre_nodes),
-                    ),
-                };
-                let pre_plan = MemoryPlan::estimate_configured(
-                    pre_base_hot,
-                    pre_max_nodes,
-                    sparse_permits,
-                    dense_permits,
-                    sparse_max_cap,
-                    dense_arena_max_bytes,
-                    results_budget,
-                    has_hybrid,
-                );
-                pre_plan.check_with_reserved(mem_limit, active_comp_bytes)?;
-
-                let verify = if verify_checksums {
-                    VerifyMode::Full
-                } else if trusted_open {
-                    VerifyMode::HeaderOnly
-                } else {
-                    VerifyMode::Structural
-                };
-                let snap = open_snapshot_with_options(&safe_path, OpenOptions { verify })?;
-                slot_for_check.check_hot_quota(&snap)?;
-                validate_accelerate_profiles(&slot_for_check.name, &snap, &slot_for_check.config.accelerate_profiles)?;
-                let new_slot_hot = match storage_mode {
-                    StorageMode::Ram => snap.hot_bytes() as u64,
-                    StorageMode::Hybrid => MemoryPlan::hybrid_index_bytes_for_snapshot(&snap),
-                };
-                let (base_hot, max_nodes) = match reload_strategy {
-                    ReloadStrategy::DoubleBuffer => (
-                        existing_planned_hot.saturating_add(new_slot_hot),
-                        existing_max_nodes.max(snap.graph.node_count()),
-                    ),
-                    ReloadStrategy::EvictThenWarm => (
-                        existing_planned_hot
-                            .saturating_sub(old_slot_hot.saturating_add(old_slot_accel))
-                            .saturating_add(new_slot_hot),
-                        other_max_nodes.max(snap.graph.node_count()),
-                    ),
-                };
-                let plan = MemoryPlan::estimate_configured(
-                    base_hot,
-                    max_nodes,
-                    sparse_permits,
-                    dense_permits,
-                    sparse_max_cap,
-                    dense_arena_max_bytes,
-                    results_budget,
-                    has_hybrid,
-                );
-                plan.check_with_reserved(mem_limit, active_comp_bytes)?;
-                let (accelerators, accelerator_bytes) = build_accelerators(
-                    &slot_for_check.name,
-                    &snap,
-                    &slot_for_check.config.accelerate_profiles,
-                    accel_budget,
-                )?;
-                plan.with_accelerator_bytes(accelerator_bytes as u64)
-                    .check_with_reserved(mem_limit, active_comp_bytes)?;
-                if reload_strategy == ReloadStrategy::DoubleBuffer {
-                    match storage_mode {
-                        StorageMode::Ram => snap.warm(),
-                        StorageMode::Hybrid => snap.warm_hybrid(),
-                    }
-                }
-                Ok(Arc::new(Loaded { snapshot: Arc::new(snap), path: safe_path, accelerators, accelerator_bytes }))
-            })
-            .await
-            .map_err(|e| Failure::internal("reload_panic", format!("reload worker panicked: {e}")))?
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::OutOfMemory {
-                    Failure::new(
-                        StatusCode::INSUFFICIENT_STORAGE,
-                        "out_of_memory",
-                        Reject::Internal,
-                        format!("snapshot reload exceeds memory limit: {e}"),
-                    )
-                } else {
-                    Failure::bad_request(format!("failed to load snapshot: {e}"))
-                }
-            })?;
-
-            let out = SnapshotOut::from_loaded(&new_loaded);
-            let new_snap_for_warm = Arc::clone(&new_loaded.snapshot);
-            let old_loaded = sl.swap_loaded(new_loaded);
-            if reload_strategy == ReloadStrategy::EvictThenWarm {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let old_path = old_loaded.path.clone();
-                    drop(old_loaded);
-                    rgraph_core::region::evict_file_cache(&old_path);
-                    match storage_mode {
-                        StorageMode::Ram => new_snap_for_warm.warm(),
-                        StorageMode::Hybrid => new_snap_for_warm.warm_hybrid(),
-                    }
-                })
-                .await;
-            } else {
-                drop(old_loaded);
-            }
-            let peak_nodes = st.max_node_count();
-            drop(mem_guard);
-
-            // Resize idle arenas off the async worker thread to cover the largest active dataset.
-            let resize_state = Arc::clone(&st);
-            let _ = tokio::task::spawn_blocking(move || resize_state.arenas.resize_to(peak_nodes)).await;
-
-            st.metrics.record_reload();
-            Ok(out)
-        })
-        .await
-        .map_err(|e| Failure::internal("reload_panic", format!("reload task failed: {e}")))??;
-
-        Ok(Json(out).into_response())
-    }
-    .await;
-    audit.finish(res)
-}
-
-fn require_admin_delta(audit: &Audit<'_>) -> Result<(), Failure> {
-    if audit.is_admin() {
-        Ok(())
-    } else {
-        Err(Failure::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            Reject::Forbidden,
-            "admin privilege required for /admin/delta",
-        ))
-    }
-}
-
-fn map_delta_error(err: DeltaError) -> Failure {
-    match err {
-        DeltaError::InvalidEdge(msg) => Failure::bad_request(msg),
-        DeltaError::CapacityExceeded { kind, limit } => Failure::new(
-            StatusCode::CONFLICT,
-            "delta_capacity_exceeded",
-            Reject::Conflict,
-            format!("delta overlay capacity exceeded for {kind} (limit {limit})"),
-        ),
-    }
-}
-
-async fn delta_get(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> Response {
-    delta_get_impl(state, headers, None).await
-}
-
-async fn delta_get_graph(
-    AxumState(state): AxumState<Arc<State>>,
-    headers: HeaderMap,
-    AxumPath(dataset): AxumPath<String>,
-) -> Response {
-    delta_get_impl(state, headers, Some(dataset)).await
-}
-
-async fn delta_get_impl(state: Arc<State>, headers: HeaderMap, dataset: Option<String>) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Delta) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-    let res = async {
-        require_admin_delta(&audit)?;
-        let graph_slot = resolve_graph_slot(&state, &audit, dataset.as_deref())?;
-        audit.set("dataset", Value::String(graph_slot.name.clone()));
-        let out = DeltaStatsOut::from(graph_slot.delta_stats());
-        Ok(Json(out).into_response())
-    }
-    .await;
-    audit.finish(res)
-}
-
-async fn delta_apply(
-    AxumState(state): AxumState<Arc<State>>,
-    headers: HeaderMap,
-    body: Result<Json<DeltaApplyRequest>, JsonRejection>,
-) -> Response {
-    delta_apply_impl(state, headers, None, body).await
-}
-
-async fn delta_apply_graph(
-    AxumState(state): AxumState<Arc<State>>,
-    headers: HeaderMap,
-    AxumPath(dataset): AxumPath<String>,
-    body: Result<Json<DeltaApplyRequest>, JsonRejection>,
-) -> Response {
-    delta_apply_impl(state, headers, Some(dataset), body).await
-}
-
-async fn delta_apply_impl(
-    state: Arc<State>,
-    headers: HeaderMap,
-    dataset: Option<String>,
-    body: Result<Json<DeltaApplyRequest>, JsonRejection>,
-) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Delta) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-    let res = async {
-        if state.is_shutting_down() {
-            return Err(Failure::shutting_down());
-        }
-        require_admin_delta(&audit)?;
-        let graph_slot = resolve_graph_slot(&state, &audit, dataset.as_deref())?;
-        audit.set("dataset", Value::String(graph_slot.name.clone()));
-        let Json(req) = body.map_err(|r| Failure::from_json(&r))?;
-        let slot_for_work = Arc::clone(&graph_slot);
-        let delta_stats = tokio::task::spawn_blocking(move || {
-            slot_for_work.update_delta(|snap, delta| -> Result<(), Failure> {
-                for e in &req.delete_edges {
-                    let from = snap
-                        .resolve_ref(&e.from)
-                        .ok_or_else(|| Failure::not_found("node_not_found", format!("node '{}' not found", e.from)))?;
-                    let to = snap
-                        .resolve_ref(&e.to)
-                        .ok_or_else(|| Failure::not_found("node_not_found", format!("node '{}' not found", e.to)))?;
-                    let et = snap
-                        .schema
-                        .edge_type_by_name(&e.edge_type)
-                        .ok_or_else(|| Failure::bad_request(format!("unknown edge type '{}'", e.edge_type)))?;
-                    delta.delete_edge(from, to, et).map_err(map_delta_error)?;
-                }
-                for e in &req.add_edges {
-                    let from = snap
-                        .resolve_ref(&e.from)
-                        .ok_or_else(|| Failure::not_found("node_not_found", format!("node '{}' not found", e.from)))?;
-                    let to = snap
-                        .resolve_ref(&e.to)
-                        .ok_or_else(|| Failure::not_found("node_not_found", format!("node '{}' not found", e.to)))?;
-                    let et = snap
-                        .schema
-                        .edge_type_by_name(&e.edge_type)
-                        .ok_or_else(|| Failure::bad_request(format!("unknown edge type '{}'", e.edge_type)))?;
-                    let edge = DeltaEdge {
-                        from,
-                        to,
-                        edge_type: et,
-                        weight: e.weight,
-                        timestamp: e.timestamp,
-                        amount: e.amount,
-                    };
-                    delta.add_edge(edge).map_err(map_delta_error)?;
-                }
-                for p in &req.patch_node_attrs {
-                    let node = snap
-                        .resolve_ref(&p.node)
-                        .ok_or_else(|| Failure::not_found("node_not_found", format!("node '{}' not found", p.node)))?;
-                    let mut converted = Vec::with_capacity(p.attrs.len());
-                    for (k, v) in &p.attrs {
-                        let av = json_to_attr_value(v).map_err(Failure::bad_request)?;
-                        converted.push((k.clone(), av));
-                    }
-                    delta.patch_node_attrs(node, converted).map_err(map_delta_error)?;
-                }
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| Failure::internal("worker_panic", format!("delta apply worker failed: {e}")))??;
-        Ok(Json(DeltaStatsOut::from(delta_stats)).into_response())
-    }
-    .await;
-    audit.finish(res)
-}
-
-async fn delta_clear(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> Response {
-    delta_clear_impl(state, headers, None).await
-}
-
-async fn delta_clear_graph(
-    AxumState(state): AxumState<Arc<State>>,
-    headers: HeaderMap,
-    AxumPath(dataset): AxumPath<String>,
-) -> Response {
-    delta_clear_impl(state, headers, Some(dataset)).await
-}
-
-async fn delta_clear_impl(state: Arc<State>, headers: HeaderMap, dataset: Option<String>) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Delta) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-    let res = async {
-        require_admin_delta(&audit)?;
-        let graph_slot = resolve_graph_slot(&state, &audit, dataset.as_deref())?;
-        audit.set("dataset", Value::String(graph_slot.name.clone()));
-        let delta_stats = graph_slot.clear_delta();
-        Ok(Json(DeltaStatsOut::from(delta_stats)).into_response())
-    }
-    .await;
-    audit.finish(res)
-}
-
-fn require_admin_sync(audit: &Audit<'_>) -> Result<(), Failure> {
-    if audit.is_admin() {
-        Ok(())
-    } else {
-        Err(Failure::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            Reject::Forbidden,
-            "admin privilege required for /admin/sync",
-        ))
-    }
-}
-
-async fn sync_get(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> Response {
-    sync_get_impl(state, headers, None).await
-}
-
-async fn sync_get_graph(
-    AxumState(state): AxumState<Arc<State>>,
-    headers: HeaderMap,
-    AxumPath(dataset): AxumPath<String>,
-) -> Response {
-    sync_get_impl(state, headers, Some(dataset)).await
-}
-
-async fn sync_get_impl(state: Arc<State>, headers: HeaderMap, dataset: Option<String>) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Sync) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-    let res = async {
-        require_admin_sync(&audit)?;
-        let graph_slot = resolve_graph_slot(&state, &audit, dataset.as_deref())?;
-        audit.set("dataset", Value::String(graph_slot.name.clone()));
-        Ok(Json(graph_slot.sync_status()).into_response())
-    }
-    .await;
-    audit.finish(res)
-}
-
-async fn sync_trigger(
-    AxumState(state): AxumState<Arc<State>>,
-    headers: HeaderMap,
-    body: Result<Bytes, BytesRejection>,
-) -> Response {
-    sync_trigger_impl(state, headers, None, body).await
-}
-
-async fn sync_trigger_graph(
-    AxumState(state): AxumState<Arc<State>>,
-    headers: HeaderMap,
-    AxumPath(dataset): AxumPath<String>,
-    body: Result<Bytes, BytesRejection>,
-) -> Response {
-    sync_trigger_impl(state, headers, Some(dataset), body).await
-}
-
-async fn sync_trigger_impl(
-    state: Arc<State>,
-    headers: HeaderMap,
-    dataset: Option<String>,
-    body: Result<Bytes, BytesRejection>,
-) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Sync) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-    let res = async {
-        if state.is_shutting_down() {
-            return Err(Failure::shutting_down());
-        }
-        require_admin_sync(&audit)?;
-        let graph_slot = resolve_graph_slot(&state, &audit, dataset.as_deref())?;
-        audit.set("dataset", Value::String(graph_slot.name.clone()));
-
-        let body = body.map_err(|rej| Failure::from_bytes(&rej))?;
-        let req: SyncRequest = if body.iter().all(u8::is_ascii_whitespace) {
-            SyncRequest::default()
-        } else {
-            serde_json::from_slice(&body).map_err(|e| Failure::bad_request(format!("invalid sync JSON body: {e}")))?
-        };
-
-        let out = sync::sync_dataset(&state, &graph_slot, req.manifest_url.as_deref()).await.map_err(|e| match e {
-            SyncError::NotConfigured(msg) | SyncError::Failed(msg) => Failure::bad_request(msg),
-            SyncError::Busy(msg) => Failure::new(StatusCode::CONFLICT, "reload_in_progress", Reject::Conflict, msg),
-            SyncError::OutOfMemory(msg) => {
-                Failure::new(StatusCode::INSUFFICIENT_STORAGE, "out_of_memory", Reject::Internal, msg)
-            }
-        })?;
-        Ok(Json(out).into_response())
     }
     .await;
     audit.finish(res)
