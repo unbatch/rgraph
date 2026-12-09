@@ -147,11 +147,18 @@ python3 scripts/datasets/build_icij.py \
   - 4 labels: `Buyer` (penalized), `Supplier`, `Sector` (CPV, penalized), `Region` (NUTS, penalized).
   - `AWARDED_TO` (`Buyer -> Supplier`) assigns an explicit EUR-volume weight `w = clamp(3.5 / (1 + 0.35 * log10(1 + total_eur)), 0.25, 3.5)` (`2.0` if `total_eur <= 0`).
   - Multi-winner rows (`---`-delimited) emit undirected `CO_AWARDED` edges; buyers and suppliers link to `Sector` (`IN_SECTOR`) and `Region` (`IN_REGION`).
+  - **Optional `rmatch` Entity Resolution (`--rmatch`)**: passes extracted `Buyer` and `Supplier` pools through [`rmatch`](https://github.com/unbatch/rmatch) (`dedupe --external`) using a calibrated high-precision EU organization model (hard `cannot-link` vetoes on distinct country, valid national ID, numeric tokens, and differing towns; Unicode-safe diacritic/Greek/Cyrillic folding and EU legal-form stripping; anti-chaining correlation clustering). Consolidates duplicate `AWARDED_TO` EUR totals/weights, annotates merged nodes with `merged_variants`, and records `graph.entityResolution` metrics in `manifest.json`. On the full EU TED 2023 archive (`1,098,451` rows), `--rmatch` collapses **37,863** duplicate org nodes (`3,130` buyers + `34,733` suppliers) in **~1.1 s** of `rmatch` runtime, consolidates **14,948** duplicate `AWARDED_TO` edges, shrinks the verified snapshot from `140.18 MiB` (`307,553` nodes) to `130.91 MiB` (`269,690` nodes), and uncovers **7,894** previously disconnected single-buyer suppliers as multi-buyer contractors.
 
 ```bash
 python3 scripts/datasets/build_eu_ted.py \
   --rgraph ./target/release/rgraph \
   --out-dir ./r2_ready/eu-ted-2023
+
+# With optional rmatch entity resolution (requires rmatch CLI binary):
+python3 scripts/datasets/build_eu_ted.py \
+  --rgraph ./target/release/rgraph \
+  --rmatch /path/to/rmatch \
+  --out-dir ./r2_ready/eu-ted-2023-er
 
 # Local smoke test (--max-rows is supported by build_eu_ted.py only):
 python3 scripts/datasets/build_eu_ted.py \
