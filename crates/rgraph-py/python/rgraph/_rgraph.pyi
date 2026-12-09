@@ -1,8 +1,5 @@
-"""Type stubs for the native PyO3 extension module `rgraph._rgraph`."""
-
-from __future__ import annotations
-
-from typing import Final, Sequence
+from collections.abc import Sequence
+from typing import Final
 
 from ._types import VerifyMode
 

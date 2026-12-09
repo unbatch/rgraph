@@ -707,10 +707,7 @@ def extract_csvs(zf: zipfile.ZipFile, nodes_csv: Path, edges_csv: Path) -> IcijE
         writer = csv.writer(ef)
         writer.writerow(["src", "dst", "type", "roles", "start_date", "end_date", "source_id"])
         for (u, v), rec in collapsed.items():
-            if isinstance(rec.roles, set):
-                roles_str = "; ".join(sorted(rec.roles))
-            else:
-                roles_str = rec.roles
+            roles_str = "; ".join(sorted(rec.roles)) if isinstance(rec.roles, set) else rec.roles
             edge_type_counts[rec.edge_type] += 1
             writer.writerow(
                 [

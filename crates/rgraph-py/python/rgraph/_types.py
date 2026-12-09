@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, Literal, Mapping, Protocol, Sequence, TypedDict, Union
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, Union
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -167,17 +168,6 @@ class DeltaMutationDict(TypedDict, total=False):
     addEdges: Sequence[DeltaAddEdgeDict]
     deleteEdges: Sequence[DeltaDeleteEdgeDict]
     patchNodes: Sequence[DeltaPatchNodeDict]
-
-
-class _QueryOptionsDict(TypedDict, total=False):
-    direction: DirectionName
-    hubThreshold: int
-    edgeTypes: list[str]
-    allowedLabels: list[str]
-    excludeLabels: list[str]
-    predicate: EdgePredicateDict
-    temporal: TemporalBoundsDict
-    hopTemplate: str | list[HopStageDict]
 
 
 # ---------------------------------------------------------------------------
@@ -510,5 +500,5 @@ class ComponentsNumpyDict(TypedDict):
 NumpyResultDict = Union[ReachNumpyDict, PprNumpyDict, ComponentsNumpyDict]
 
 if TYPE_CHECKING:
-    NxDiGraph = nx.DiGraph[int]
-    NxMultiDiGraph = nx.MultiDiGraph[int]
+    NxDiGraph = nx.DiGraph
+    NxMultiDiGraph = nx.MultiDiGraph

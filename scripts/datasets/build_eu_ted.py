@@ -70,7 +70,7 @@ def make_org_key(prefix: str, country: str, national_id: str, name: str) -> str:
     if len(nid) >= 4:
         return f"{prefix}_{cc}_{nid[:48]}"
     norm_name = re.sub(r"\s+", " ", name.strip().upper())
-    digest = hashlib.sha1(f"{cc}|{norm_name}".encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha1(f"{cc}|{norm_name}".encode()).hexdigest()[:16]
     return f"{prefix}_{cc}_H{digest}"
 
 

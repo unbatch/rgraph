@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Mapping
 
 import networkx as nx
 import numpy as np
 import pyarrow as pa
 import pytest
-
 import rgraph
 
 
@@ -342,7 +341,7 @@ def test_v04_parity_predicate_temporal_hop_template_and_delta() -> None:
             "p0",
             "p3",
             predicate=rgraph.EdgePredicate(
-                named=[rgraph.NamedHotPredicate(name="fee", scope="graph", col_type="f64", min_val=1.0)]  # type: ignore[arg-type]
+                named=[rgraph.NamedHotPredicate(name="fee", scope="graph", col_type="f64", min_val=1.0)]  # ty: ignore[invalid-argument-type]
             ),
         )
     with pytest.raises(ValueError):
@@ -381,11 +380,11 @@ def test_milestone_1c_verify_mode_warm_hybrid_and_searcher_controls(tmp_path: Pa
         s_mem.clear_searchers()
 
     with pytest.raises(ValueError):
-        rgraph.Snapshot.open(str(path), verify_mode="invalid")  # type: ignore[arg-type]
+        rgraph.Snapshot.open(str(path), verify_mode="invalid")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError):
         rgraph.Snapshot.open(str(path), verify=True, verify_mode="header_only")
     with pytest.raises(ValueError):
-        rgraph.Snapshot.from_bytes(raw, verify_mode="invalid")  # type: ignore[arg-type]
+        rgraph.Snapshot.from_bytes(raw, verify_mode="invalid")  # ty: ignore[invalid-argument-type]
     with pytest.raises(TypeError):
         rgraph.Snapshot.open(str(path), max_dense_bytes=True)
     with pytest.raises(ValueError):

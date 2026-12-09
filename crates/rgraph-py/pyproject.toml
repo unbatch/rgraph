@@ -37,21 +37,25 @@ arrow = ["pyarrow>=14.0"]
 numpy = ["numpy>=1.24"]
 networkx = ["networkx>=3.0"]
 all = ["pyarrow>=14.0", "numpy>=1.24", "networkx>=3.0"]
-dev = ["pytest>=8.0", "mypy>=1.10", "pyarrow>=14.0", "numpy>=1.24", "networkx>=3.0"]
+dev = ["pytest>=8.0", "ruff>=0.15", "ty>=1.0", "pyarrow>=14.0", "numpy>=1.24", "networkx>=3.0"]
 
-[tool.mypy]
-strict = true
-warn_unreachable = true
-warn_unused_ignores = true
+[tool.ruff]
+target-version = "py39"
+line-length = 120
 
-[[tool.mypy.overrides]]
-module = ["pyarrow", "pyarrow.*", "numpy", "numpy.*", "networkx", "networkx.*"]
-ignore_missing_imports = true
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "PYI", "RUF"]
+ignore = [
+    "E501",   # line length handled where practical without breaking long literals/SQL/URLs
+    "PYI019", # requires-python >= 3.9 without typing_extensions (no stdlib typing.Self)
+]
 
-[tool.pyright]
-pythonVersion = "3.9"
-typeCheckingMode = "strict"
-include = ["python"]
+[tool.ty.environment]
+python-version = "3.9"
+extra-paths = ["python"]
+
+[tool.ty.src]
+include = ["python", "tests"]
 
 [tool.maturin]
 python-source = "python"

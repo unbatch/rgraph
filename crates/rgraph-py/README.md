@@ -8,8 +8,10 @@ Requires Rust `1.100+` and Python `3.9+`.
 
 ```bash
 cd crates/rgraph-py
-pip install -e ".[dev]"   # or: maturin develop --release
-python -m pytest
+uv venv && uv pip install -e ".[dev]"   # or: maturin develop --release
+uv run --no-sync ruff check
+uv run --no-sync ty check
+uv run --no-sync pytest
 ```
 
 ## Quick Example

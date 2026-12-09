@@ -156,22 +156,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
+          enable-cache: true
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             . -> target
             crates/rgraph-py -> crates/rgraph-py/target
-      - name: Create virtualenv & install Python test dependencies
+      - name: Create virtualenv & install Python test dependencies (uv)
         run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install --upgrade pip maturin pytest mypy pyarrow numpy networkx
-      - name: Type-check Python bindings & scripts (mypy --strict)
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python maturin pytest ruff ty pyarrow numpy networkx
+      - name: Lint & type-check Python bindings and scripts (ruff + ty)
         run: |
-          MYPYPATH=crates/rgraph-py/python .venv/bin/mypy --config-file crates/rgraph-py/pyproject.toml crates/rgraph-py/python/rgraph crates/rgraph-py/tests/test_rgraph.py
-          .venv/bin/mypy --strict --warn-unreachable scripts/release_meta.py scripts/datasets/build_eu_ted.py scripts/datasets/build_icij.py
+          .venv/bin/ruff check --config crates/rgraph-py/pyproject.toml crates/rgraph-py/python crates/rgraph-py/tests scripts/release_meta.py scripts/datasets/build_eu_ted.py scripts/datasets/build_icij.py
+          .venv/bin/ty check --project crates/rgraph-py --python .venv
+          .venv/bin/ty check --python .venv --python-version 3.9 scripts/release_meta.py scripts/datasets/build_eu_ted.py scripts/datasets/build_icij.py
       - name: Build Python extension & run pytest
         env:
           VIRTUAL_ENV: ${{ github.workspace }}/.venv

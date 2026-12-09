@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import datetime
 import json
 import math
 import os
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Final,
-    Iterable,
     Literal,
-    Mapping,
-    Sequence,
+    TypedDict,
     TypeVar,
     Union,
     cast,
@@ -77,7 +76,6 @@ from ._types import (
     _HasToDictAsSeries,
     _HasToDictOrient,
     _HasToPydict,
-    _QueryOptionsDict,
 )
 
 if TYPE_CHECKING:
@@ -85,77 +83,85 @@ if TYPE_CHECKING:
 
 __version__: Final[str] = _rgraph.__version__
 __all__ = [
-    "Snapshot",
-    "NamedHotPredicate",
-    "EdgePredicate",
-    "TemporalBounds",
-    "HopStage",
-    "HopTemplate",
-    "DeltaOverlay",
-    "from_arrow",
-    "to_numpy",
-    "to_networkx",
-    "to_mermaid",
-    "__version__",
-    # Type aliases & Literals
-    "NodeRef",
+    "AttrMap",
     "AttrScalar",
     "AttrValue",
-    "AttrMap",
-    "VerifyMode",
-    "DirectionName",
-    "ProfileDirection",
-    "HotColScope",
-    "HotColType",
-    "TabularInput",
-    "GraphResultDict",
-    "NumpyResultInput",
-    "NumpyResultDict",
-    # Wire input TypedDicts
-    "NamedHotPredicateDict",
-    "EdgePredicateDict",
-    "TemporalBoundsDict",
-    "HopStageDict",
+    "ComponentEntryDict",
+    "ComponentsNumpyDict",
+    "ComponentsResultDict",
+    "CyclesResultDict",
     "DeltaAddEdgeDict",
     "DeltaDeleteEdgeDict",
-    "DeltaPatchNodeDict",
     "DeltaMutationDict",
-    # Output TypedDicts
-    "LabelSpecDict",
-    "EdgeTypeSpecDict",
-    "ProfileSpecDict",
-    "SchemaDict",
-    "SnapshotInfoDict",
+    "DeltaOverlay",
+    "DeltaPatchNodeDict",
     "DeltaStatsDict",
-    "NodeDict",
-    "HopEdgeDict",
-    "PathDict",
-    "SearchStatsDict",
-    "YenStatsDict",
-    "PairResultDict",
-    "YenResultDict",
+    "DirectionName",
+    "EdgePredicate",
+    "EdgePredicateDict",
+    "EdgeTypeSpecDict",
     "EnumerateResultDict",
-    "ExpandNodeDict",
     "ExpandEdgeDict",
+    "ExpandNodeDict",
     "ExpandResultDict",
-    "ReachEntryDict",
-    "ReachResultDict",
-    "MeetLegDict",
+    "GraphResultDict",
+    "HopEdgeDict",
+    "HopStage",
+    "HopStageDict",
+    "HopTemplate",
+    "HotColScope",
+    "HotColType",
+    "LabelSpecDict",
     "MeetBridgeDict",
+    "MeetLegDict",
     "MeetResultDict",
-    "CyclesResultDict",
-    "PprScoreDict",
-    "PprResultDict",
-    "ComponentEntryDict",
-    "ComponentsResultDict",
-    "ReachNumpyDict",
+    "NamedHotPredicate",
+    "NamedHotPredicateDict",
+    "NodeDict",
+    "NodeRef",
+    "NumpyResultDict",
+    "NumpyResultInput",
+    "PairResultDict",
+    "PathDict",
     "PprNumpyDict",
-    "ComponentsNumpyDict",
+    "PprResultDict",
+    "PprScoreDict",
+    "ProfileDirection",
+    "ProfileSpecDict",
+    "ReachEntryDict",
+    "ReachNumpyDict",
+    "ReachResultDict",
+    "SchemaDict",
+    "SearchStatsDict",
+    "Snapshot",
+    "SnapshotInfoDict",
+    "TabularInput",
+    "TemporalBounds",
+    "TemporalBoundsDict",
+    "VerifyMode",
+    "YenResultDict",
+    "YenStatsDict",
+    "__version__",
+    "from_arrow",
+    "to_mermaid",
+    "to_networkx",
+    "to_numpy",
 ]
 
 _DeltaT = TypeVar("_DeltaT", bound="DeltaOverlay")
 _SnapT = TypeVar("_SnapT", bound="Snapshot")
 _PathInput = Union[str, os.PathLike[str]]
+
+
+class _QueryOptionsDict(TypedDict, total=False):
+    direction: DirectionName
+    hubThreshold: int
+    edgeTypes: list[str]
+    allowedLabels: list[str]
+    excludeLabels: list[str]
+    predicate: EdgePredicateDict
+    temporal: TemporalBoundsDict
+    hopTemplate: str | list[HopStageDict]
 
 
 @dataclass(frozen=True)
