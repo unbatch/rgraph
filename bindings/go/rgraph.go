@@ -11,6 +11,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"runtime"
 	"sync"
 )
@@ -29,6 +31,69 @@ const (
 	// VerifyHeaderOnly validates only header/directory checksum and section layout (<1ms trusted open).
 	VerifyHeaderOnly VerifyMode = 2
 )
+
+// String returns a human-readable name for VerifyMode.
+func (m VerifyMode) String() string {
+	switch m {
+	case VerifyStructural:
+		return "structural"
+	case VerifyFull:
+		return "full"
+	case VerifyHeaderOnly:
+		return "header_only"
+	default:
+		return fmt.Sprintf("VerifyMode(%d)", uint8(m))
+	}
+}
+
+// Direction selects edge traversal orientation for queries and schema profiles.
+// Declared as a type alias for string to remain 100% backwards-compatible.
+type Direction = string
+
+const (
+	// DirectionUndirected traverses edges in both directions regardless of stored orientation.
+	DirectionUndirected Direction = "undirected"
+	// DirectionOutgoing traverses only along stored edge direction (u -> v).
+	DirectionOutgoing Direction = "outgoing"
+	// DirectionIncoming traverses only against stored edge direction (v -> u).
+	DirectionIncoming Direction = "incoming"
+	// DirectionSchema follows stored direction on directed edge types and both directions on undirected edge types.
+	DirectionSchema Direction = "schema"
+	// DirectionSchemaReverse is the exact reverse of DirectionSchema.
+	DirectionSchemaReverse Direction = "schema_reverse"
+)
+
+// HotColScope identifies whether a named hot column attaches to nodes or arcs (edges).
+// Declared as a type alias for string to remain 100% backwards-compatible.
+type HotColScope = string
+
+const (
+	// HotColScopeNode targets a per-node named hot column.
+	HotColScopeNode HotColScope = "node"
+	// HotColScopeArc targets a per-arc named hot column.
+	HotColScopeArc HotColScope = "arc"
+	// HotColScopeEdge is an alias for HotColScopeArc accepted by rgraph-core.
+	HotColScopeEdge HotColScope = "edge"
+)
+
+// HotColType identifies the scalar element type of an RGRAPH01 named hot column.
+// Declared as a type alias for string to remain 100% backwards-compatible.
+type HotColType = string
+
+const (
+	// HotColTypeI64 targets a signed 64-bit integer hot column.
+	HotColTypeI64 HotColType = "i64"
+	// HotColTypeU32 targets an unsigned 32-bit integer hot column.
+	HotColTypeU32 HotColType = "u32"
+	// HotColTypeF32 targets a 32-bit floating-point hot column.
+	HotColTypeF32 HotColType = "f32"
+	// HotColTypeF64 targets a 64-bit floating-point hot column.
+	HotColTypeF64 HotColType = "f64"
+)
+
+// Attrs is a node or edge attribute map decoded from JSON (or supplied in DeltaPatchNode).
+// Declared as a type alias for map[string]any to remain 100% backwards-compatible.
+type Attrs = map[string]any
 
 // OpenOptions configures snapshot verification, paged dense arena bounds, and searcher pool size.
 type OpenOptions struct {
@@ -81,24 +146,80 @@ type ffiLib interface {
 
 // NamedHotPredicate targets an extensible RGRAPH01 named typed hot column (node or arc scope).
 type NamedHotPredicate struct {
-	Name   string   `json:"name"`
-	Scope  string   `json:"scope"`
-	Type   string   `json:"type,omitempty"`
-	Min    any      `json:"min,omitempty"`
-	Max    any      `json:"max,omitempty"`
-	Values []uint32 `json:"in,omitempty"`
+	Name   string      `json:"name"`
+	Scope  HotColScope `json:"scope"`
+	Type   HotColType  `json:"type,omitempty"`
+	Min    any         `json:"min,omitempty"`
+	Max    any         `json:"max,omitempty"`
+	Values []uint32    `json:"in,omitempty"`
+}
+
+// NamedI64Range constructs a typed range predicate targeting an i64 named hot column.
+func NamedI64Range(name string, scope HotColScope, min, max *int64) NamedHotPredicate {
+	p := NamedHotPredicate{Name: name, Scope: scope, Type: HotColTypeI64}
+	if min != nil {
+		p.Min = *min
+	}
+	if max != nil {
+		p.Max = *max
+	}
+	return p
+}
+
+// NamedU32Range constructs a typed range predicate targeting a u32 named hot column.
+func NamedU32Range(name string, scope HotColScope, min, max *uint32) NamedHotPredicate {
+	p := NamedHotPredicate{Name: name, Scope: scope, Type: HotColTypeU32}
+	if min != nil {
+		p.Min = *min
+	}
+	if max != nil {
+		p.Max = *max
+	}
+	return p
+}
+
+// NamedU32In constructs a typed set-membership predicate targeting a u32 named hot column.
+// Calling with zero values produces a non-nil empty slice that serializes as `"in":[]` (fail-closed).
+func NamedU32In(name string, scope HotColScope, values ...uint32) NamedHotPredicate {
+	copied := make([]uint32, len(values))
+	copy(copied, values)
+	return NamedHotPredicate{Name: name, Scope: scope, Type: HotColTypeU32, Values: copied}
+}
+
+// NamedF32Range constructs a typed range predicate targeting an f32 named hot column.
+func NamedF32Range(name string, scope HotColScope, min, max *float32) NamedHotPredicate {
+	p := NamedHotPredicate{Name: name, Scope: scope, Type: HotColTypeF32}
+	if min != nil {
+		p.Min = *min
+	}
+	if max != nil {
+		p.Max = *max
+	}
+	return p
+}
+
+// NamedF64Range constructs a typed range predicate targeting an f64 named hot column.
+func NamedF64Range(name string, scope HotColScope, min, max *float64) NamedHotPredicate {
+	p := NamedHotPredicate{Name: name, Scope: scope, Type: HotColTypeF64}
+	if min != nil {
+		p.Min = *min
+	}
+	if max != nil {
+		p.Max = *max
+	}
+	return p
 }
 
 // MarshalJSON preserves an explicit non-nil empty Values slice (`[]uint32{}`) as `"in":[]`
 // rather than omitting it as a wildcard, while still omitting a nil Values slice.
 func (p NamedHotPredicate) MarshalJSON() ([]byte, error) {
 	type wire struct {
-		Name   string    `json:"name"`
-		Scope  string    `json:"scope"`
-		Type   string    `json:"type,omitempty"`
-		Min    any       `json:"min,omitempty"`
-		Max    any       `json:"max,omitempty"`
-		Values *[]uint32 `json:"in,omitempty"`
+		Name   string      `json:"name"`
+		Scope  HotColScope `json:"scope"`
+		Type   HotColType  `json:"type,omitempty"`
+		Min    any         `json:"min,omitempty"`
+		Max    any         `json:"max,omitempty"`
+		Values *[]uint32   `json:"in,omitempty"`
 	}
 	w := wire{
 		Name:  p.Name,
@@ -160,8 +281,8 @@ type DeltaDeleteEdge struct {
 
 // DeltaPatchNode overlays attribute patches onto an existing node in a Snapshot's DeltaOverlay.
 type DeltaPatchNode struct {
-	Node  string         `json:"node"`
-	Attrs map[string]any `json:"attrs"`
+	Node  string `json:"node"`
+	Attrs Attrs  `json:"attrs"`
 }
 
 // DeltaMutation describes one transactional CDC batch applied via Snapshot.ApplyDelta.
@@ -184,37 +305,37 @@ type DeltaStats struct {
 
 // QueryOptions holds optional parameters for graph search and analytics queries.
 type QueryOptions struct {
-	Profile          string          `json:"profile,omitempty"`
-	Direction        string          `json:"direction,omitempty"`
-	MaxHops          *uint8          `json:"maxHops,omitempty"`
-	MinHops          *uint8          `json:"minHops,omitempty"`
-	CostCap          *float64        `json:"costCap,omitempty"`
-	Limit            *int            `json:"limit,omitempty"`
-	MaxCandidates    *int            `json:"maxCandidates,omitempty"`
-	Budget           *uint64         `json:"budget,omitempty"`
-	UsePotential     *bool           `json:"usePotential,omitempty"`
-	IncludeAttrs     bool            `json:"includeAttrs,omitempty"`
-	HubThreshold     *uint32         `json:"hubThreshold,omitempty"`
-	AllowedTypes     *uint64         `json:"allowedTypes,omitempty"`
-	EdgeTypes        []string        `json:"edgeTypes,omitempty"`
-	AllowedLabels    []string        `json:"allowedLabels,omitempty"`
-	ExcludeLabels    []string        `json:"excludeLabels,omitempty"`
-	MinSeeds         *int            `json:"minSeeds,omitempty"`
-	Alpha            *float64        `json:"alpha,omitempty"`
-	Eps              *float64        `json:"eps,omitempty"`
-	MaxPushes        *int            `json:"maxPushes,omitempty"`
-	MinTs            *int64          `json:"minTs,omitempty"`
-	MaxTs            *int64          `json:"maxTs,omitempty"`
-	MinAmount        *float64        `json:"minAmount,omitempty"`
-	MaxAmount        *float64        `json:"maxAmount,omitempty"`
-	AllowedNodeCodes []uint32        `json:"allowedNodeCodes,omitempty"`
+	Profile          string              `json:"profile,omitempty"`
+	Direction        Direction           `json:"direction,omitempty"`
+	MaxHops          *uint8              `json:"maxHops,omitempty"`
+	MinHops          *uint8              `json:"minHops,omitempty"`
+	CostCap          *float64            `json:"costCap,omitempty"`
+	Limit            *int                `json:"limit,omitempty"`
+	MaxCandidates    *int                `json:"maxCandidates,omitempty"`
+	Budget           *uint64             `json:"budget,omitempty"`
+	UsePotential     *bool               `json:"usePotential,omitempty"`
+	IncludeAttrs     bool                `json:"includeAttrs,omitempty"`
+	HubThreshold     *uint32             `json:"hubThreshold,omitempty"`
+	AllowedTypes     *uint64             `json:"allowedTypes,omitempty"`
+	EdgeTypes        []string            `json:"edgeTypes,omitempty"`
+	AllowedLabels    []string            `json:"allowedLabels,omitempty"`
+	ExcludeLabels    []string            `json:"excludeLabels,omitempty"`
+	MinSeeds         *int                `json:"minSeeds,omitempty"`
+	Alpha            *float64            `json:"alpha,omitempty"`
+	Eps              *float64            `json:"eps,omitempty"`
+	MaxPushes        *int                `json:"maxPushes,omitempty"`
+	MinTs            *int64              `json:"minTs,omitempty"`
+	MaxTs            *int64              `json:"maxTs,omitempty"`
+	MinAmount        *float64            `json:"minAmount,omitempty"`
+	MaxAmount        *float64            `json:"maxAmount,omitempty"`
+	AllowedNodeCodes []uint32            `json:"allowedNodeCodes,omitempty"`
 	MinNodeScore     *float32            `json:"minNodeScore,omitempty"`
 	MaxNodeScore     *float32            `json:"maxNodeScore,omitempty"`
 	NamedPredicates  []NamedHotPredicate `json:"namedPredicates,omitempty"`
 	Predicate        *EdgePredicate      `json:"-"`
-	Temporal         *TemporalBounds `json:"temporal,omitempty"`
-	HopTemplate      []HopStage      `json:"hopTemplate,omitempty"`
-	HopTemplateSpec  string          `json:"-"`
+	Temporal         *TemporalBounds     `json:"temporal,omitempty"`
+	HopTemplate      []HopStage          `json:"hopTemplate,omitempty"`
+	HopTemplateSpec  string              `json:"-"`
 }
 
 func encodeOpts(opts *QueryOptions) (string, error) {
@@ -259,7 +380,7 @@ func encodeOpts(opts *QueryOptions) (string, error) {
 	// (e.g. `[]uint32{}` or `[]string{}`) serialize as `[]` rather than being dropped by `omitempty`.
 	type wireOpts struct {
 		Profile          string              `json:"profile,omitempty"`
-		Direction        string              `json:"direction,omitempty"`
+		Direction        Direction           `json:"direction,omitempty"`
 		MaxHops          *uint8              `json:"maxHops,omitempty"`
 		MinHops          *uint8              `json:"minHops,omitempty"`
 		CostCap          *float64            `json:"costCap,omitempty"`
@@ -360,14 +481,14 @@ type EdgeTypeSpec struct {
 
 // ProfileSpec describes a named query profile in a snapshot schema.
 type ProfileSpec struct {
-	Name            string  `json:"name"`
-	Direction       string  `json:"direction"`
-	MaxHops         uint8   `json:"maxHops"`
-	DefaultCostCap  float64 `json:"defaultCostCap"`
-	HubThreshold    uint32  `json:"hubThreshold"`
-	ExemptEndpoints bool    `json:"exemptEndpoints"`
-	AllowedTypes    uint64  `json:"allowedTypes"`
-	MassLimits      int     `json:"massLimits"`
+	Name            string    `json:"name"`
+	Direction       Direction `json:"direction"`
+	MaxHops         uint8     `json:"maxHops"`
+	DefaultCostCap  float64   `json:"defaultCostCap"`
+	HubThreshold    uint32    `json:"hubThreshold"`
+	ExemptEndpoints bool      `json:"exemptEndpoints"`
+	AllowedTypes    uint64    `json:"allowedTypes"`
+	MassLimits      int       `json:"massLimits"`
 }
 
 // Schema is the embedded schema of an RGRAPH01 snapshot.
@@ -397,23 +518,182 @@ type SnapshotInfo struct {
 
 // Node represents a single graph node with optional attributes.
 type Node struct {
-	ID     uint32         `json:"id"`
-	Label  string         `json:"label"`
-	Key    string         `json:"key"`
-	Name   string         `json:"name"`
-	Degree uint32         `json:"degree"`
-	Hop    *uint8         `json:"hop,omitempty"`
-	Attrs  map[string]any `json:"attrs,omitempty"`
+	ID     uint32 `json:"id"`
+	Label  string `json:"label"`
+	Key    string `json:"key"`
+	Name   string `json:"name"`
+	Degree uint32 `json:"degree"`
+	Hop    *uint8 `json:"hop,omitempty"`
+	Attrs  Attrs  `json:"attrs,omitempty"`
 }
 
 // Edge represents one hop or induced edge in query output.
 type Edge struct {
-	From    uint32         `json:"from"`
-	To      uint32         `json:"to"`
-	Type    string         `json:"type"`
-	Forward *bool          `json:"forward,omitempty"`
-	Attrs   map[string]any `json:"attrs,omitempty"`
+	From    uint32 `json:"from"`
+	To      uint32 `json:"to"`
+	Type    string `json:"type"`
+	Forward *bool  `json:"forward,omitempty"`
+	Attrs   Attrs  `json:"attrs,omitempty"`
 }
+
+const maxInt64Float = float64(1 << 63)
+
+func attrString(m Attrs, key string) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	v, ok := m[key]
+	if !ok {
+		return "", false
+	}
+	s, ok := v.(string)
+	return s, ok
+}
+
+func attrInt(m Attrs, key string) (int64, bool) {
+	if m == nil {
+		return 0, false
+	}
+	v, ok := m[key]
+	if !ok {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int8:
+		return int64(n), true
+	case int16:
+		return int64(n), true
+	case int32:
+		return int64(n), true
+	case int64:
+		return n, true
+	case uint:
+		if uint64(n) > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(n), true
+	case uint8:
+		return int64(n), true
+	case uint16:
+		return int64(n), true
+	case uint32:
+		return int64(n), true
+	case uint64:
+		if n > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(n), true
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+			return 0, false
+		}
+		if n < -maxInt64Float || n >= maxInt64Float {
+			return 0, false
+		}
+		return int64(n), true
+	case float32:
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+			return 0, false
+		}
+		if f < -maxInt64Float || f >= maxInt64Float {
+			return 0, false
+		}
+		return int64(f), true
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil {
+			return 0, false
+		}
+		return i, true
+	default:
+		return 0, false
+	}
+}
+
+func attrFloat(m Attrs, key string) (float64, bool) {
+	if m == nil {
+		return 0, false
+	}
+	v, ok := m[key]
+	if !ok {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int8:
+		return float64(n), true
+	case int16:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint:
+		return float64(n), true
+	case uint8:
+		return float64(n), true
+	case uint16:
+		return float64(n), true
+	case uint32:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		if err != nil {
+			return 0, false
+		}
+		return f, true
+	default:
+		return 0, false
+	}
+}
+
+func attrBool(m Attrs, key string) (bool, bool) {
+	if m == nil {
+		return false, false
+	}
+	v, ok := m[key]
+	if !ok {
+		return false, false
+	}
+	b, ok := v.(bool)
+	return b, ok
+}
+
+// AttrString returns the string attribute at key, or ("", false) if absent or not a string.
+func (n Node) AttrString(key string) (string, bool) { return attrString(n.Attrs, key) }
+
+// AttrInt returns the integer attribute at key (converting exact integral float64 values decoded
+// from JSON), or (0, false) if absent, non-integral, out of int64 range, or not numeric.
+func (n Node) AttrInt(key string) (int64, bool) { return attrInt(n.Attrs, key) }
+
+// AttrFloat returns the numeric attribute at key as float64, or (0, false) if absent or non-numeric.
+func (n Node) AttrFloat(key string) (float64, bool) { return attrFloat(n.Attrs, key) }
+
+// AttrBool returns the boolean attribute at key, or (false, false) if absent or not a bool.
+func (n Node) AttrBool(key string) (bool, bool) { return attrBool(n.Attrs, key) }
+
+// AttrString returns the string attribute at key, or ("", false) if absent or not a string.
+func (e Edge) AttrString(key string) (string, bool) { return attrString(e.Attrs, key) }
+
+// AttrInt returns the integer attribute at key (converting exact integral float64 values decoded
+// from JSON), or (0, false) if absent, non-integral, out of int64 range, or not numeric.
+func (e Edge) AttrInt(key string) (int64, bool) { return attrInt(e.Attrs, key) }
+
+// AttrFloat returns the numeric attribute at key as float64, or (0, false) if absent or non-numeric.
+func (e Edge) AttrFloat(key string) (float64, bool) { return attrFloat(e.Attrs, key) }
+
+// AttrBool returns the boolean attribute at key, or (false, false) if absent or not a bool.
+func (e Edge) AttrBool(key string) (bool, bool) { return attrBool(e.Attrs, key) }
 
 // Path represents a reconstructed weighted path.
 type Path struct {

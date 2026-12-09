@@ -18,6 +18,338 @@ use rgraph_core::search::Searcher;
 use rgraph_core::snapshot::Snapshot;
 use wasm_bindgen::prelude::*;
 
+#[wasm_bindgen(typescript_custom_section)]
+const TS_TYPES: &'static str = r#"
+/** Branded UTF-8 JSON string carrying the TypeScript type `T` produced by `JSON.parse(...)`. */
+export type JsonString<T> = string & { readonly __rgraphJson?: T };
+
+/** Canonical traversal direction emitted in snapshot schemas and profiles. */
+export type ProfileDirection = "undirected" | "outgoing" | "incoming" | "schema" | "schema_reverse";
+
+/** Traversal direction accepted in `QueryOptions.direction` (canonical names and aliases). */
+export type Direction =
+  | ProfileDirection
+  | "both"
+  | "out"
+  | "forward"
+  | "in"
+  | "reverse"
+  | "mixed"
+  | "schema-reverse";
+
+/** Scope of an extensible `RGRAPH01` named hot column. */
+export type HotColScope = "node" | "arc" | "edge";
+
+/** Element type of an extensible `RGRAPH01` named hot column. */
+export type HotColType = "i64" | "u32" | "f32" | "f64";
+
+/** Scalar attribute value accepted when patching node attributes. */
+export type AttrScalar = string | number | boolean;
+
+/** Hydrated attribute value (non-finite floats serialize as `null`). */
+export type AttrValue = AttrScalar | null;
+
+export interface LabelSpec {
+  id: number;
+  name: string;
+  penalized: boolean;
+}
+
+export interface EdgeTypeSpec {
+  id: number;
+  name: string;
+  baseWeight: number;
+  reverseWeight?: number;
+  directed: boolean;
+}
+
+export interface ProfileSpec {
+  name: string;
+  direction: ProfileDirection;
+  maxHops: number;
+  defaultCostCap: number;
+  hubThreshold: number;
+  exemptEndpoints: boolean;
+  allowedTypes: number;
+  massLimits: number;
+}
+
+export interface Schema {
+  degreePenaltyAlpha: number;
+  tieBreakEps: number;
+  symmetric: boolean;
+  labels: LabelSpec[];
+  edgeTypes: EdgeTypeSpec[];
+  profiles: ProfileSpec[];
+}
+
+export interface SnapshotInfo {
+  version: string;
+  dataset: string;
+  createdAt: number;
+  nodeCount: number;
+  edgeCount: number;
+  arcCount: number;
+  mappedBytes: number;
+  hotBytes: number;
+  totalBytes: number;
+  ownedBytes: number;
+  schema: Schema;
+}
+
+export interface DeltaStats {
+  revision: number;
+  addedEdges: number;
+  deletedEdges: number;
+  patchedNodes: number;
+  maxAddedEdges: number;
+  maxDeletedEdges: number;
+  maxPatchedNodes: number;
+}
+
+export interface Node {
+  id: number;
+  label: string;
+  key: string;
+  name: string;
+  degree: number;
+  attrs?: Record<string, AttrValue>;
+}
+
+export interface HopEdge {
+  from: number;
+  to: number;
+  type: string;
+  forward: boolean;
+  attrs?: Record<string, AttrValue>;
+}
+
+export interface Path {
+  cost: number;
+  hops: number;
+  nodes: Node[];
+  edges: HopEdge[];
+}
+
+export interface SearchStats {
+  settled: number;
+  relaxed: number;
+  rounds: number;
+  cancelled: boolean;
+}
+
+export interface YenStats {
+  spurSearches: number;
+  candidates: number;
+  rejected: number;
+  settled: number;
+  relaxed: number;
+  budgetExhausted: boolean;
+  pathLost: boolean;
+  cancelled: boolean;
+}
+
+export interface PairResult {
+  found: boolean;
+  path: Path | null;
+  stats: SearchStats;
+}
+
+export interface YenResult {
+  paths: Path[];
+  stats: YenStats;
+}
+
+export interface EnumerateResult {
+  paths: Path[];
+  truncated: boolean;
+  cancelled: boolean;
+  relaxed: number;
+  rejected: number;
+}
+
+export interface ExpandNode extends Node {
+  hop: number;
+}
+
+export interface ExpandEdge {
+  from: number;
+  to: number;
+  type: string;
+  attrs?: Record<string, AttrValue>;
+}
+
+export interface Neighbourhood {
+  nodeCount: number;
+  edgeCount: number;
+  truncated: boolean;
+  hubsHeld: number;
+  nodes: ExpandNode[];
+  edges: ExpandEdge[];
+}
+
+export interface ReachEntry {
+  node: Node;
+  cost: number;
+  hops: number;
+}
+
+export interface ReachResult {
+  entries: ReachEntry[];
+  totalReached: number;
+  truncated: boolean;
+  stats: SearchStats;
+}
+
+export interface MeetLeg {
+  seed: number;
+  cost: number;
+  hops: number;
+}
+
+export interface MeetBridge {
+  node: Node;
+  seedsReached: number;
+  totalCost: number;
+  maxCost: number;
+  maxHops: number;
+  legs: MeetLeg[];
+}
+
+export interface MeetResult {
+  bridges: MeetBridge[];
+  totalCandidates: number;
+  stats: SearchStats;
+}
+
+export interface CyclesResult {
+  cycles: Path[];
+  truncated: boolean;
+  cancelled: boolean;
+  relaxed: number;
+}
+
+export interface PprScore {
+  node: Node;
+  score: number;
+}
+
+export interface PprResult {
+  scores: PprScore[];
+  pushes: number;
+  residualSum: number;
+  cancelled: boolean;
+}
+
+export interface ComponentEntry {
+  root: Node;
+  size: number;
+}
+
+export interface ComponentsResult {
+  componentCount: number;
+  isolated: number;
+  elapsedMs: number;
+  largest: ComponentEntry[];
+}
+
+export interface NamedHotPredicate {
+  name: string;
+  scope: HotColScope;
+  type?: HotColType | null | undefined;
+  min?: number | null | undefined;
+  max?: number | null | undefined;
+  in?: number[] | null | undefined;
+}
+
+export interface EdgePredicate {
+  minTs?: number | null | undefined;
+  maxTs?: number | null | undefined;
+  minAmount?: number | null | undefined;
+  maxAmount?: number | null | undefined;
+  allowedNodeCodes?: number[] | null | undefined;
+  minNodeScore?: number | null | undefined;
+  maxNodeScore?: number | null | undefined;
+  named?: NamedHotPredicate[] | null | undefined;
+}
+
+export interface TemporalBounds {
+  monotonic?: boolean | null | undefined;
+  minTs?: number | null | undefined;
+  maxTs?: number | null | undefined;
+  minGap?: number | null | undefined;
+  maxGap?: number | null | undefined;
+}
+
+export interface HopStage {
+  edgeTypes?: string[] | null | undefined;
+  targetLabels?: string[] | null | undefined;
+}
+
+export interface QueryOptions {
+  profile?: string | null | undefined;
+  direction?: Direction | null | undefined;
+  maxHops?: number | null | undefined;
+  minHops?: number | null | undefined;
+  costCap?: number | null | undefined;
+  limit?: number | null | undefined;
+  maxCandidates?: number | null | undefined;
+  budget?: number | null | undefined;
+  usePotential?: boolean | null | undefined;
+  includeAttrs?: boolean | null | undefined;
+  hubThreshold?: number | null | undefined;
+  hubDegree?: number | null | undefined;
+  allowedTypes?: number | null | undefined;
+  edgeTypes?: string[] | null | undefined;
+  allowedLabels?: string[] | null | undefined;
+  excludeLabels?: string[] | null | undefined;
+  minSeeds?: number | null | undefined;
+  alpha?: number | null | undefined;
+  eps?: number | null | undefined;
+  maxPushes?: number | null | undefined;
+  minTs?: number | null | undefined;
+  maxTs?: number | null | undefined;
+  minAmount?: number | null | undefined;
+  maxAmount?: number | null | undefined;
+  allowedNodeCodes?: number[] | null | undefined;
+  minNodeScore?: number | null | undefined;
+  maxNodeScore?: number | null | undefined;
+  monotonic?: boolean | null | undefined;
+  minGap?: number | null | undefined;
+  maxGap?: number | null | undefined;
+  temporal?: TemporalBounds | null | undefined;
+  predicate?: EdgePredicate | null | undefined;
+  namedPredicates?: NamedHotPredicate[] | null | undefined;
+  hopTemplate?: string | HopStage[] | null | undefined;
+}
+
+export interface DeltaAddEdge {
+  from: string | number;
+  to: string | number;
+  edgeType: string | number;
+  weight?: number | null | undefined;
+  timestamp?: number | null | undefined;
+  amount?: number | null | undefined;
+}
+
+export interface DeltaDeleteEdge {
+  from: string | number;
+  to: string | number;
+  edgeType: string | number;
+}
+
+export interface DeltaPatchNode {
+  node: string | number;
+  attrs: Record<string, AttrScalar>;
+}
+
+export interface DeltaMutation {
+  addEdges?: DeltaAddEdge[] | null | undefined;
+  deleteEdges?: DeltaDeleteEdge[] | null | undefined;
+  patchNodes?: DeltaPatchNode[] | null | undefined;
+}
+"#;
+
 /// Browser-callable `RGRAPH01` snapshot backed by an in-memory `Arc<[u8]>`
 /// buffer, a reusable single-threaded [`Searcher`] arena, and an optional in-memory
 /// [`DeltaOverlay`] for live edge/node mutations.
@@ -383,14 +715,14 @@ impl WasmSnapshot {
 
     /// Return the embedded schema as a JSON string.
     #[must_use]
-    #[wasm_bindgen(js_name = schemaJson)]
+    #[wasm_bindgen(js_name = schemaJson, unchecked_return_type = "JsonString<Schema>")]
     pub fn schema_json(&self) -> String {
         report::schema_to_json(&self.snap.schema)
     }
 
     /// Return snapshot provenance, memory footprint, and schema as a JSON string.
     #[must_use]
-    #[wasm_bindgen(js_name = infoJson)]
+    #[wasm_bindgen(js_name = infoJson, unchecked_return_type = "JsonString<SnapshotInfo>")]
     pub fn info_json(&self) -> String {
         report::snapshot_summary_to_json(&self.snap)
     }
@@ -404,14 +736,17 @@ impl WasmSnapshot {
 
     /// Transactionally apply a JSON [`DeltaMutation`] (`addEdges`, `deleteEdges`, `patchNodes`)
     /// to this snapshot's live in-memory [`DeltaOverlay`], returning updated delta stats JSON.
-    #[wasm_bindgen(js_name = applyDeltaJson)]
-    pub fn apply_delta_json(&self, mutation_json: &str) -> Result<String, JsError> {
+    #[wasm_bindgen(js_name = applyDeltaJson, unchecked_return_type = "JsonString<DeltaStats>")]
+    pub fn apply_delta_json(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "JsonString<DeltaMutation> | string")] mutation_json: &str,
+    ) -> Result<String, JsError> {
         self.apply_delta_json_inner(mutation_json).map_err(|e| to_js_err(&e))
     }
 
     /// Return current in-memory [`DeltaOverlay`] statistics as a JSON string.
     #[must_use]
-    #[wasm_bindgen(js_name = deltaStatsJson)]
+    #[wasm_bindgen(js_name = deltaStatsJson, unchecked_return_type = "JsonString<DeltaStats>")]
     pub fn delta_stats_json(&self) -> String {
         self.delta_stats_json_inner()
     }
@@ -423,13 +758,13 @@ impl WasmSnapshot {
     }
 
     /// Return one node (with optional attributes, including live delta patches) as a JSON string.
-    #[wasm_bindgen(js_name = nodeJson)]
+    #[wasm_bindgen(js_name = nodeJson, unchecked_return_type = "JsonString<Node>")]
     pub fn node_json(&self, node_id: u32, include_attrs: bool) -> Result<String, JsError> {
         self.node_json_inner(node_id, include_attrs).map_err(|e| to_js_err(&e))
     }
 
     /// Case-insensitive substring search over node keys and display names, returning a JSON array.
-    #[wasm_bindgen(js_name = searchNodesJson)]
+    #[wasm_bindgen(js_name = searchNodesJson, unchecked_return_type = "JsonString<Node[]>")]
     pub fn search_nodes_json(
         &self,
         query: &str,
@@ -443,7 +778,7 @@ impl WasmSnapshot {
     }
 
     /// Run a hop-constrained weighted shortest-path query (`source -> target`).
-    #[wasm_bindgen(js_name = pairJson)]
+    #[wasm_bindgen(js_name = pairJson, unchecked_return_type = "JsonString<PairResult>")]
     pub fn pair_json(
         &self,
         source: u32,
@@ -460,14 +795,20 @@ impl WasmSnapshot {
     /// Run a weighted shortest-path query with a full JSON options object supporting
     /// `predicate`, `temporal`, `hopTemplate`, `direction`, `edgeTypes`, `allowedLabels`,
     /// `excludeLabels`, `hubThreshold`, and active [`DeltaOverlay`] mutations.
-    #[wasm_bindgen(js_name = pairWithOptsJson)]
-    pub fn pair_with_opts_json(&self, source: u32, target: u32, opts_json: Option<String>) -> Result<String, JsError> {
+    #[wasm_bindgen(js_name = pairWithOptsJson, unchecked_return_type = "JsonString<PairResult>")]
+    pub fn pair_with_opts_json(
+        &self,
+        source: u32,
+        target: u32,
+        #[wasm_bindgen(unchecked_optional_param_type = "JsonString<QueryOptions> | string | null | undefined")]
+        opts_json: Option<String>,
+    ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.pair_with_spec(source, target, &spec).map_err(|e| to_js_err(&e))
     }
 
     /// Run Yen's `k`-shortest simple paths query (`source -> target`).
-    #[wasm_bindgen(js_name = yensJson)]
+    #[wasm_bindgen(js_name = yensJson, unchecked_return_type = "JsonString<YenResult>")]
     pub fn yens_json(
         &self,
         source: u32,
@@ -483,12 +824,13 @@ impl WasmSnapshot {
     }
 
     /// Run Yen's `k`-shortest simple paths query with a full JSON options object.
-    #[wasm_bindgen(js_name = yensWithOptsJson)]
+    #[wasm_bindgen(js_name = yensWithOptsJson, unchecked_return_type = "JsonString<YenResult>")]
     pub fn yens_with_opts_json(
         &self,
         source: u32,
         target: u32,
         k: u32,
+        #[wasm_bindgen(unchecked_optional_param_type = "JsonString<QueryOptions> | string | null | undefined")]
         opts_json: Option<String>,
     ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
@@ -496,7 +838,7 @@ impl WasmSnapshot {
     }
 
     /// Enumerate all minimum-hop shortest simple paths (`source -> target`).
-    #[wasm_bindgen(js_name = shortestJson)]
+    #[wasm_bindgen(js_name = shortestJson, unchecked_return_type = "JsonString<EnumerateResult>")]
     pub fn shortest_json(
         &self,
         source: u32,
@@ -512,11 +854,12 @@ impl WasmSnapshot {
     }
 
     /// Enumerate all minimum-hop shortest simple paths with a full JSON options object.
-    #[wasm_bindgen(js_name = shortestWithOptsJson)]
+    #[wasm_bindgen(js_name = shortestWithOptsJson, unchecked_return_type = "JsonString<EnumerateResult>")]
     pub fn shortest_with_opts_json(
         &self,
         source: u32,
         target: u32,
+        #[wasm_bindgen(unchecked_optional_param_type = "JsonString<QueryOptions> | string | null | undefined")]
         opts_json: Option<String>,
     ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
@@ -524,7 +867,7 @@ impl WasmSnapshot {
     }
 
     /// Enumerate simple paths within `[min_hops..=max_hops]` (`source -> target`).
-    #[wasm_bindgen(js_name = patternJson)]
+    #[wasm_bindgen(js_name = patternJson, unchecked_return_type = "JsonString<EnumerateResult>")]
     pub fn pattern_json(
         &self,
         source: u32,
@@ -540,11 +883,12 @@ impl WasmSnapshot {
     }
 
     /// Enumerate simple paths within `[min_hops..=max_hops]` with a full JSON options object.
-    #[wasm_bindgen(js_name = patternWithOptsJson)]
+    #[wasm_bindgen(js_name = patternWithOptsJson, unchecked_return_type = "JsonString<EnumerateResult>")]
     pub fn pattern_with_opts_json(
         &self,
         source: u32,
         target: u32,
+        #[wasm_bindgen(unchecked_optional_param_type = "JsonString<QueryOptions> | string | null | undefined")]
         opts_json: Option<String>,
     ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
@@ -552,7 +896,7 @@ impl WasmSnapshot {
     }
 
     /// Expand the deterministic `depth`-hop induced neighbourhood around `source`.
-    #[wasm_bindgen(js_name = expandJson)]
+    #[wasm_bindgen(js_name = expandJson, unchecked_return_type = "JsonString<Neighbourhood>")]
     pub fn expand_json(
         &self,
         source: u32,
@@ -565,12 +909,13 @@ impl WasmSnapshot {
     }
 
     /// Expand the deterministic `depth`-hop induced neighbourhood with a full JSON options object.
-    #[wasm_bindgen(js_name = expandWithOptsJson)]
+    #[wasm_bindgen(js_name = expandWithOptsJson, unchecked_return_type = "JsonString<Neighbourhood>")]
     pub fn expand_with_opts_json(
         &self,
         source: u32,
         depth: u8,
         limit: u32,
+        #[wasm_bindgen(unchecked_optional_param_type = "JsonString<QueryOptions> | string | null | undefined")]
         opts_json: Option<String>,
     ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
@@ -578,7 +923,7 @@ impl WasmSnapshot {
     }
 
     /// Run bounded single-source shortest-path reachability from `source`.
-    #[wasm_bindgen(js_name = reachJson)]
+    #[wasm_bindgen(js_name = reachJson, unchecked_return_type = "JsonString<ReachResult>")]
     pub fn reach_json(
         &self,
         source: u32,
@@ -593,14 +938,19 @@ impl WasmSnapshot {
     }
 
     /// Run bounded single-source reachability with a full JSON options object.
-    #[wasm_bindgen(js_name = reachWithOptsJson)]
-    pub fn reach_with_opts_json(&self, source: u32, opts_json: Option<String>) -> Result<String, JsError> {
+    #[wasm_bindgen(js_name = reachWithOptsJson, unchecked_return_type = "JsonString<ReachResult>")]
+    pub fn reach_with_opts_json(
+        &self,
+        source: u32,
+        #[wasm_bindgen(unchecked_optional_param_type = "JsonString<QueryOptions> | string | null | undefined")]
+        opts_json: Option<String>,
+    ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.reach_with_spec(source, &spec).map_err(|e| to_js_err(&e))
     }
 
     /// Discover bridge / meeting-point nodes reachable from multiple `seeds`.
-    #[wasm_bindgen(js_name = meetJson)]
+    #[wasm_bindgen(js_name = meetJson, unchecked_return_type = "JsonString<MeetResult>")]
     pub fn meet_json(
         &self,
         seeds: &[u32],
@@ -616,14 +966,19 @@ impl WasmSnapshot {
     }
 
     /// Discover bridge / meeting-point nodes with a full JSON options object.
-    #[wasm_bindgen(js_name = meetWithOptsJson)]
-    pub fn meet_with_opts_json(&self, seeds: &[u32], opts_json: Option<String>) -> Result<String, JsError> {
+    #[wasm_bindgen(js_name = meetWithOptsJson, unchecked_return_type = "JsonString<MeetResult>")]
+    pub fn meet_with_opts_json(
+        &self,
+        seeds: &[u32],
+        #[wasm_bindgen(unchecked_optional_param_type = "JsonString<QueryOptions> | string | null | undefined")]
+        opts_json: Option<String>,
+    ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.meet_with_spec(seeds, &spec).map_err(|e| to_js_err(&e))
     }
 
     /// Detect bounded simple cycles starting and ending at `seed`.
-    #[wasm_bindgen(js_name = cyclesJson)]
+    #[wasm_bindgen(js_name = cyclesJson, unchecked_return_type = "JsonString<CyclesResult>")]
     pub fn cycles_json(
         &self,
         seed: u32,
@@ -639,14 +994,19 @@ impl WasmSnapshot {
     }
 
     /// Detect bounded simple cycles with a full JSON options object.
-    #[wasm_bindgen(js_name = cyclesWithOptsJson)]
-    pub fn cycles_with_opts_json(&self, seed: u32, opts_json: Option<String>) -> Result<String, JsError> {
+    #[wasm_bindgen(js_name = cyclesWithOptsJson, unchecked_return_type = "JsonString<CyclesResult>")]
+    pub fn cycles_with_opts_json(
+        &self,
+        seed: u32,
+        #[wasm_bindgen(unchecked_optional_param_type = "JsonString<QueryOptions> | string | null | undefined")]
+        opts_json: Option<String>,
+    ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.cycles_with_spec(seed, &spec).map_err(|e| to_js_err(&e))
     }
 
     /// Compute Local Push Personalized `PageRank` around `seeds`.
-    #[wasm_bindgen(js_name = pprJson)]
+    #[wasm_bindgen(js_name = pprJson, unchecked_return_type = "JsonString<PprResult>")]
     pub fn ppr_json(
         &self,
         seeds: &[u32],
@@ -660,21 +1020,31 @@ impl WasmSnapshot {
     }
 
     /// Compute Local Push Personalized `PageRank` with a full JSON options object.
-    #[wasm_bindgen(js_name = pprWithOptsJson)]
-    pub fn ppr_with_opts_json(&self, seeds: &[u32], opts_json: Option<String>) -> Result<String, JsError> {
+    #[wasm_bindgen(js_name = pprWithOptsJson, unchecked_return_type = "JsonString<PprResult>")]
+    pub fn ppr_with_opts_json(
+        &self,
+        seeds: &[u32],
+        #[wasm_bindgen(unchecked_optional_param_type = "JsonString<QueryOptions> | string | null | undefined")]
+        opts_json: Option<String>,
+    ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.ppr_with_spec(seeds, &spec).map_err(|e| to_js_err(&e))
     }
 
     /// Compute weakly connected components summary.
-    #[wasm_bindgen(js_name = componentsJson)]
+    #[wasm_bindgen(js_name = componentsJson, unchecked_return_type = "JsonString<ComponentsResult>")]
     pub fn components_json(&self, top: u32, profile: Option<String>) -> Result<String, JsError> {
         self.components_json_inner(top, profile.as_deref()).map_err(|e| to_js_err(&e))
     }
 
     /// Compute weakly connected components summary with a full JSON options object.
-    #[wasm_bindgen(js_name = componentsWithOptsJson)]
-    pub fn components_with_opts_json(&self, top: u32, opts_json: Option<String>) -> Result<String, JsError> {
+    #[wasm_bindgen(js_name = componentsWithOptsJson, unchecked_return_type = "JsonString<ComponentsResult>")]
+    pub fn components_with_opts_json(
+        &self,
+        top: u32,
+        #[wasm_bindgen(unchecked_optional_param_type = "JsonString<QueryOptions> | string | null | undefined")]
+        opts_json: Option<String>,
+    ) -> Result<String, JsError> {
         let spec = Self::parse_opts(opts_json.as_deref()).map_err(|e| to_js_err(&e))?;
         self.components_with_spec(top, &spec).map_err(|e| to_js_err(&e))
     }
@@ -870,5 +1240,159 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn ts_types_exports_all_required_declarations() {
+        let src = include_str!("lib.rs");
+        let ts_section = src
+            .split("const TS_TYPES: &'static str = r#\"")
+            .nth(1)
+            .and_then(|rest| rest.split("\"#;").next())
+            .expect("TS_TYPES custom section");
+        for decl in [
+            "export type JsonString<T>",
+            "export type ProfileDirection",
+            "export type Direction",
+            "export type HotColScope",
+            "export type HotColType",
+            "export type AttrScalar",
+            "export type AttrValue",
+            "export interface LabelSpec",
+            "export interface EdgeTypeSpec",
+            "export interface ProfileSpec",
+            "export interface Schema",
+            "export interface SnapshotInfo",
+            "export interface DeltaStats",
+            "export interface Node",
+            "export interface HopEdge",
+            "export interface Path",
+            "export interface SearchStats",
+            "export interface YenStats",
+            "export interface PairResult",
+            "export interface YenResult",
+            "export interface EnumerateResult",
+            "export interface ExpandNode extends Node",
+            "export interface ExpandEdge",
+            "export interface Neighbourhood",
+            "export interface ReachEntry",
+            "export interface ReachResult",
+            "export interface MeetLeg",
+            "export interface MeetBridge",
+            "export interface MeetResult",
+            "export interface CyclesResult",
+            "export interface PprScore",
+            "export interface PprResult",
+            "export interface ComponentEntry",
+            "export interface ComponentsResult",
+            "export interface NamedHotPredicate",
+            "export interface EdgePredicate",
+            "export interface TemporalBounds",
+            "export interface HopStage",
+            "export interface QueryOptions",
+            "export interface DeltaAddEdge",
+            "export interface DeltaDeleteEdge",
+            "export interface DeltaPatchNode",
+            "export interface DeltaMutation",
+        ] {
+            assert!(ts_section.contains(decl), "TS_TYPES missing '{decl}'");
+        }
+    }
+
+    #[test]
+    fn emitted_json_matches_typescript_key_contracts() {
+        let ws = WasmSnapshot::from_shared_bytes(sample_bytes(), true).expect("open");
+
+        let schema = ws.schema_json();
+        for key in [
+            "\"degreePenaltyAlpha\":",
+            "\"tieBreakEps\":",
+            "\"symmetric\":",
+            "\"labels\":",
+            "\"edgeTypes\":",
+            "\"profiles\":",
+        ] {
+            assert!(schema.contains(key), "schema_json missing {key}: {schema}");
+        }
+
+        let info = ws.info_json();
+        for key in [
+            "\"version\":",
+            "\"dataset\":",
+            "\"createdAt\":",
+            "\"nodeCount\":",
+            "\"edgeCount\":",
+            "\"arcCount\":",
+            "\"mappedBytes\":",
+            "\"hotBytes\":",
+            "\"totalBytes\":",
+            "\"ownedBytes\":",
+            "\"schema\":",
+        ] {
+            assert!(info.contains(key), "info_json missing {key}: {info}");
+        }
+
+        let dstats = ws.delta_stats_json_inner();
+        for key in [
+            "\"revision\":",
+            "\"addedEdges\":",
+            "\"deletedEdges\":",
+            "\"patchedNodes\":",
+            "\"maxAddedEdges\":",
+            "\"maxDeletedEdges\":",
+            "\"maxPatchedNodes\":",
+        ] {
+            assert!(dstats.contains(key), "delta_stats_json missing {key}: {dstats}");
+        }
+
+        let pair = ws.pair_json_inner(0, 3, None, Some(4), Some(10.0), true).unwrap();
+        for key in [
+            "\"found\":true",
+            "\"path\":{",
+            "\"cost\":",
+            "\"hops\":",
+            "\"nodes\":[",
+            "\"edges\":[",
+            "\"forward\":",
+            "\"stats\":{",
+            "\"settled\":",
+            "\"relaxed\":",
+            "\"rounds\":",
+            "\"cancelled\":",
+        ] {
+            assert!(pair.contains(key), "pair_json missing {key}: {pair}");
+        }
+
+        let expand = ws.expand_json_inner(0, 2, 20, None, true).unwrap();
+        for key in ["\"nodeCount\":", "\"edgeCount\":", "\"truncated\":", "\"hubsHeld\":", "\"hop\":", "\"attrs\":"] {
+            assert!(expand.contains(key), "expand_json missing {key}: {expand}");
+        }
+        // ExpandEdge intentionally omits `forward`.
+        assert!(!expand.contains("\"forward\":"), "expand_json unexpectedly emitted forward: {expand}");
+
+        let meet = ws.meet_json_inner(&[0, 3], None, Some(4), Some(10.0), 2, 10, false).unwrap();
+        for key in [
+            "\"bridges\":[",
+            "\"seedsReached\":",
+            "\"totalCost\":",
+            "\"maxCost\":",
+            "\"maxHops\":",
+            "\"legs\":[",
+            "\"seed\":",
+            "\"totalCandidates\":",
+        ] {
+            assert!(meet.contains(key), "meet_json missing {key}: {meet}");
+        }
+
+        let ppr = ws.ppr_json_inner(&[0], None, Some(0.15), Some(1e-4), 10, false).unwrap();
+        for key in ["\"scores\":[", "\"score\":", "\"pushes\":", "\"residualSum\":", "\"cancelled\":"] {
+            assert!(ppr.contains(key), "ppr_json missing {key}: {ppr}");
+        }
+
+        let comp = ws.components_json_inner(5, None).unwrap();
+        for key in ["\"componentCount\":", "\"isolated\":", "\"elapsedMs\":", "\"largest\":[", "\"root\":", "\"size\":"]
+        {
+            assert!(comp.contains(key), "components_json missing {key}: {comp}");
+        }
     }
 }

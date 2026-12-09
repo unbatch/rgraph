@@ -167,7 +167,11 @@ jobs:
       - name: Create virtualenv & install Python test dependencies
         run: |
           python -m venv .venv
-          .venv/bin/python -m pip install --upgrade pip maturin pytest pyarrow numpy networkx
+          .venv/bin/python -m pip install --upgrade pip maturin pytest mypy pyarrow numpy networkx
+      - name: Type-check Python bindings & scripts (mypy --strict)
+        run: |
+          MYPYPATH=crates/rgraph-py/python .venv/bin/mypy --config-file crates/rgraph-py/pyproject.toml crates/rgraph-py/python/rgraph crates/rgraph-py/tests/test_rgraph.py
+          .venv/bin/mypy --strict --warn-unreachable scripts/release_meta.py scripts/datasets/build_eu_ted.py scripts/datasets/build_icij.py
       - name: Build Python extension & run pytest
         env:
           VIRTUAL_ENV: ${{ github.workspace }}/.venv

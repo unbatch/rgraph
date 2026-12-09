@@ -6,11 +6,84 @@ from dataclasses import dataclass, field
 import datetime
 import json
 import math
-from typing import Any, Iterable, Mapping, Sequence, Union
+import os
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Iterable,
+    Literal,
+    Mapping,
+    Sequence,
+    TypeVar,
+    Union,
+    cast,
+    overload,
+)
 
 from . import _rgraph
+from ._types import (
+    AttrMap,
+    AttrScalar,
+    AttrValue,
+    ComponentEntryDict,
+    ComponentsNumpyDict,
+    ComponentsResultDict,
+    CyclesResultDict,
+    DeltaAddEdgeDict,
+    DeltaDeleteEdgeDict,
+    DeltaMutationDict,
+    DeltaPatchNodeDict,
+    DeltaStatsDict,
+    DirectionName,
+    EdgePredicateDict,
+    EdgeTypeSpecDict,
+    EnumerateResultDict,
+    ExpandEdgeDict,
+    ExpandNodeDict,
+    ExpandResultDict,
+    GraphResultDict,
+    HopEdgeDict,
+    HopStageDict,
+    HotColScope,
+    HotColType,
+    LabelSpecDict,
+    MeetBridgeDict,
+    MeetLegDict,
+    MeetResultDict,
+    NamedHotPredicateDict,
+    NodeDict,
+    NodeRef,
+    NumpyResultDict,
+    NumpyResultInput,
+    PairResultDict,
+    PathDict,
+    PprNumpyDict,
+    PprResultDict,
+    PprScoreDict,
+    ProfileDirection,
+    ProfileSpecDict,
+    ReachEntryDict,
+    ReachNumpyDict,
+    ReachResultDict,
+    SchemaDict,
+    SearchStatsDict,
+    SnapshotInfoDict,
+    TabularInput,
+    TemporalBoundsDict,
+    VerifyMode,
+    YenResultDict,
+    YenStatsDict,
+    _HasArrowCStream,
+    _HasToDictAsSeries,
+    _HasToDictOrient,
+    _HasToPydict,
+    _QueryOptionsDict,
+)
 
-__version__: str = _rgraph.__version__
+if TYPE_CHECKING:
+    from ._types import NxDiGraph, NxMultiDiGraph
+
+__version__: Final[str] = _rgraph.__version__
 __all__ = [
     "Snapshot",
     "NamedHotPredicate",
@@ -24,9 +97,65 @@ __all__ = [
     "to_networkx",
     "to_mermaid",
     "__version__",
+    # Type aliases & Literals
+    "NodeRef",
+    "AttrScalar",
+    "AttrValue",
+    "AttrMap",
+    "VerifyMode",
+    "DirectionName",
+    "ProfileDirection",
+    "HotColScope",
+    "HotColType",
+    "TabularInput",
+    "GraphResultDict",
+    "NumpyResultInput",
+    "NumpyResultDict",
+    # Wire input TypedDicts
+    "NamedHotPredicateDict",
+    "EdgePredicateDict",
+    "TemporalBoundsDict",
+    "HopStageDict",
+    "DeltaAddEdgeDict",
+    "DeltaDeleteEdgeDict",
+    "DeltaPatchNodeDict",
+    "DeltaMutationDict",
+    # Output TypedDicts
+    "LabelSpecDict",
+    "EdgeTypeSpecDict",
+    "ProfileSpecDict",
+    "SchemaDict",
+    "SnapshotInfoDict",
+    "DeltaStatsDict",
+    "NodeDict",
+    "HopEdgeDict",
+    "PathDict",
+    "SearchStatsDict",
+    "YenStatsDict",
+    "PairResultDict",
+    "YenResultDict",
+    "EnumerateResultDict",
+    "ExpandNodeDict",
+    "ExpandEdgeDict",
+    "ExpandResultDict",
+    "ReachEntryDict",
+    "ReachResultDict",
+    "MeetLegDict",
+    "MeetBridgeDict",
+    "MeetResultDict",
+    "CyclesResultDict",
+    "PprScoreDict",
+    "PprResultDict",
+    "ComponentEntryDict",
+    "ComponentsResultDict",
+    "ReachNumpyDict",
+    "PprNumpyDict",
+    "ComponentsNumpyDict",
 ]
 
-NodeRef = Union[int, str]
+_DeltaT = TypeVar("_DeltaT", bound="DeltaOverlay")
+_SnapT = TypeVar("_SnapT", bound="Snapshot")
+_PathInput = Union[str, os.PathLike[str]]
 
 
 @dataclass(frozen=True)
@@ -34,16 +163,16 @@ class NamedHotPredicate:
     """Predicate clause targeting an extensible RGRAPH01 named typed hot column."""
 
     name: str
-    scope: str
-    col_type: str | None = None
+    scope: HotColScope
+    col_type: HotColType | None = None
     min_val: int | float | None = None
     max_val: int | float | None = None
     values: Sequence[int] | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"name": str(self.name), "scope": str(self.scope)}
+    def to_dict(self) -> NamedHotPredicateDict:
+        out: NamedHotPredicateDict = {"name": str(self.name), "scope": self.scope}
         if self.col_type is not None:
-            out["type"] = str(self.col_type)
+            out["type"] = self.col_type
         if self.min_val is not None:
             out["min"] = self.min_val
         if self.max_val is not None:
@@ -64,10 +193,10 @@ class EdgePredicate:
     allowed_node_codes: Sequence[int] | None = None
     min_node_score: float | None = None
     max_node_score: float | None = None
-    named: Sequence[NamedHotPredicate | Mapping[str, Any]] | None = None
+    named: Sequence[NamedHotPredicate | NamedHotPredicateDict] | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {}
+    def to_dict(self) -> EdgePredicateDict:
+        out: EdgePredicateDict = {}
         if self.min_ts is not None:
             out["minTs"] = int(self.min_ts)
         if self.max_ts is not None:
@@ -84,7 +213,8 @@ class EdgePredicate:
             out["maxNodeScore"] = float(self.max_node_score)
         if self.named is not None:
             out["named"] = [
-                n.to_dict() if isinstance(n, NamedHotPredicate) else dict(n) for n in self.named
+                n.to_dict() if isinstance(n, NamedHotPredicate) else cast(NamedHotPredicateDict, dict(n))
+                for n in self.named
             ]
         return out
 
@@ -99,8 +229,8 @@ class TemporalBounds:
     min_gap: int | None = None
     max_gap: int | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {}
+    def to_dict(self) -> TemporalBoundsDict:
+        out: TemporalBoundsDict = {}
         if self.monotonic:
             out["monotonic"] = True
         if self.min_ts is not None:
@@ -121,8 +251,8 @@ class HopStage:
     edge_types: Sequence[str] | None = None
     target_labels: Sequence[str] | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {}
+    def to_dict(self) -> HopStageDict:
+        out: HopStageDict = {}
         if self.edge_types is not None:
             out["edgeTypes"] = [str(e) for e in self.edge_types]
         if self.target_labels is not None:
@@ -136,7 +266,7 @@ class HopTemplate:
 
     stages: Sequence[HopStage] | str = field(default_factory=tuple)
 
-    def to_wire(self) -> str | list[dict[str, Any]]:
+    def to_wire(self) -> str | list[HopStageDict]:
         if isinstance(self.stages, str):
             return self.stages
         return [st.to_dict() for st in self.stages]
@@ -152,16 +282,22 @@ class DeltaOverlay:
     def __init__(
         self,
         *,
-        add_edges: Sequence[Mapping[str, Any]] | None = None,
-        delete_edges: Sequence[Mapping[str, Any]] | None = None,
-        patch_nodes: Sequence[Mapping[str, Any]] | None = None,
+        add_edges: Sequence[DeltaAddEdgeDict] | None = None,
+        delete_edges: Sequence[DeltaDeleteEdgeDict] | None = None,
+        patch_nodes: Sequence[DeltaPatchNodeDict] | None = None,
     ) -> None:
-        self._add_edges: list[dict[str, Any]] = [dict(e) for e in (add_edges or ())]
-        self._delete_edges: list[dict[str, Any]] = [dict(e) for e in (delete_edges or ())]
-        self._patch_nodes: list[dict[str, Any]] = [dict(n) for n in (patch_nodes or ())]
+        self._add_edges: list[DeltaAddEdgeDict] = [
+            cast(DeltaAddEdgeDict, dict(e)) for e in (add_edges or ())
+        ]
+        self._delete_edges: list[DeltaDeleteEdgeDict] = [
+            cast(DeltaDeleteEdgeDict, dict(e)) for e in (delete_edges or ())
+        ]
+        self._patch_nodes: list[DeltaPatchNodeDict] = [
+            cast(DeltaPatchNodeDict, dict(n)) for n in (patch_nodes or ())
+        ]
 
     def add_edge(
-        self,
+        self: _DeltaT,
         src: NodeRef,
         dst: NodeRef,
         edge_type: str,
@@ -169,8 +305,8 @@ class DeltaOverlay:
         weight: float | None = None,
         timestamp: int | None = None,
         amount: float | None = None,
-    ) -> "DeltaOverlay":
-        entry: dict[str, Any] = {
+    ) -> _DeltaT:
+        entry: DeltaAddEdgeDict = {
             "from": _delta_ref(src),
             "to": _delta_ref(dst),
             "edgeType": str(edge_type),
@@ -184,7 +320,7 @@ class DeltaOverlay:
         self._add_edges.append(entry)
         return self
 
-    def delete_edge(self, src: NodeRef, dst: NodeRef, edge_type: str) -> "DeltaOverlay":
+    def delete_edge(self: _DeltaT, src: NodeRef, dst: NodeRef, edge_type: str) -> _DeltaT:
         self._delete_edges.append(
             {
                 "from": _delta_ref(src),
@@ -194,7 +330,7 @@ class DeltaOverlay:
         )
         return self
 
-    def patch_node(self, node: NodeRef, attrs: Mapping[str, Any]) -> "DeltaOverlay":
+    def patch_node(self: _DeltaT, node: NodeRef, attrs: Mapping[str, AttrScalar]) -> _DeltaT:
         self._patch_nodes.append({"node": _delta_ref(node), "attrs": dict(attrs)})
         return self
 
@@ -202,8 +338,8 @@ class DeltaOverlay:
     def is_empty(self) -> bool:
         return not (self._add_edges or self._delete_edges or self._patch_nodes)
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {}
+    def to_dict(self) -> DeltaMutationDict:
+        out: DeltaMutationDict = {}
         if self._add_edges:
             out["addEdges"] = list(self._add_edges)
         if self._delete_edges:
@@ -228,7 +364,7 @@ def _delta_ref(ref: NodeRef) -> str:
     raise TypeError(f"Node reference must be an int node id or str ref, got {type(ref).__name__}")
 
 
-def _encode_delta(delta: DeltaOverlay | Mapping[str, Any] | None) -> str | None:
+def _encode_delta(delta: DeltaOverlay | DeltaMutationDict | None) -> str | None:
     if delta is None:
         return None
     if isinstance(delta, DeltaOverlay):
@@ -240,18 +376,18 @@ def _encode_delta(delta: DeltaOverlay | Mapping[str, Any] | None) -> str | None:
 
 def _encode_query_opts(
     *,
-    direction: str | None = None,
+    direction: DirectionName | None = None,
     hub_threshold: int | None = None,
     edge_types: Sequence[str] | None = None,
     allowed_labels: Sequence[str] | None = None,
     exclude_labels: Sequence[str] | None = None,
-    predicate: EdgePredicate | Mapping[str, Any] | None = None,
-    temporal: TemporalBounds | Mapping[str, Any] | None = None,
-    hop_template: HopTemplate | Sequence[HopStage] | str | None = None,
+    predicate: EdgePredicate | EdgePredicateDict | None = None,
+    temporal: TemporalBounds | TemporalBoundsDict | None = None,
+    hop_template: HopTemplate | Sequence[HopStage | HopStageDict] | str | None = None,
 ) -> str | None:
-    opts: dict[str, Any] = {}
+    opts: _QueryOptionsDict = {}
     if direction is not None:
-        opts["direction"] = str(direction)
+        opts["direction"] = direction
     if hub_threshold is not None:
         opts["hubThreshold"] = int(hub_threshold)
     if edge_types is not None:
@@ -261,11 +397,15 @@ def _encode_query_opts(
     if exclude_labels is not None:
         opts["excludeLabels"] = [str(lbl) for lbl in exclude_labels]
     if predicate is not None:
-        pred_dict = predicate.to_dict() if isinstance(predicate, EdgePredicate) else dict(predicate)
+        pred_dict: EdgePredicateDict = (
+            predicate.to_dict() if isinstance(predicate, EdgePredicate) else cast(EdgePredicateDict, dict(predicate))
+        )
         if pred_dict:
             opts["predicate"] = pred_dict
     if temporal is not None:
-        temp_dict = temporal.to_dict() if isinstance(temporal, TemporalBounds) else dict(temporal)
+        temp_dict: TemporalBoundsDict = (
+            temporal.to_dict() if isinstance(temporal, TemporalBounds) else cast(TemporalBoundsDict, dict(temporal))
+        )
         if temp_dict:
             opts["temporal"] = temp_dict
     if hop_template is not None:
@@ -275,35 +415,44 @@ def _encode_query_opts(
             opts["hopTemplate"] = hop_template
         else:
             opts["hopTemplate"] = [
-                st.to_dict() if isinstance(st, HopStage) else dict(st) for st in hop_template
+                st.to_dict() if isinstance(st, HopStage) else cast(HopStageDict, dict(st))
+                for st in hop_template
             ]
     return json.dumps(opts) if opts else None
 
 
-def _table_to_pydict(table: Any) -> dict[str, list[Any]]:
+def _table_to_pydict(table: TabularInput) -> dict[str, list[object]]:
     """Extract columnar Python lists from PyArrow, Polars, Pandas, Arrow PyCapsule, or plain dict inputs."""
     if isinstance(table, Mapping):
         return {str(k): list(v) for k, v in table.items()}
     if hasattr(table, "to_pydict"):
-        return {str(k): list(v) for k, v in table.to_pydict().items()}
+        pydict_table = cast(_HasToPydict, table)
+        return {str(k): list(v) for k, v in pydict_table.to_pydict().items()}
     if hasattr(table, "__arrow_c_stream__"):
-        import pyarrow as pa  # type: ignore[import-not-found]
+        import pyarrow as pa
 
-        reader = pa.RecordBatchReader.from_stream(table)
-        return {str(k): list(v) for k, v in reader.read_all().to_pydict().items()}
+        stream_table = cast(_HasArrowCStream, table)
+        reader = pa.RecordBatchReader.from_stream(stream_table)
+        raw_arrow = cast(Mapping[object, Iterable[object]], reader.read_all().to_pydict())
+        return {str(k): list(v) for k, v in raw_arrow.items()}
     if hasattr(table, "to_dict"):
-        raw: Mapping[Any, Any]
+        raw: Mapping[str, object]
         try:
-            raw = table.to_dict(as_series=False)
+            raw = cast(_HasToDictAsSeries, table).to_dict(as_series=False)
         except TypeError:
             try:
-                raw = table.to_dict(orient="list")
+                raw = cast(_HasToDictOrient, table).to_dict(orient="list")
             except TypeError:
                 raw = table.to_dict()
-        return {
-            str(k): (list(v.values()) if isinstance(v, Mapping) else list(v))
-            for k, v in raw.items()
-        }
+        out: dict[str, list[object]] = {}
+        for k, v in raw.items():
+            if isinstance(v, Mapping):
+                out[str(k)] = list(v.values())
+            elif isinstance(v, Iterable):
+                out[str(k)] = list(v)
+            else:
+                raise TypeError(f"Column {k!r} is not iterable: {type(v).__name__}")
+        return out
     raise TypeError(
         "Expected a PyArrow Table/RecordBatch, Polars/Pandas DataFrame, Arrow C Stream object, or mapping of column lists"
     )
@@ -340,26 +489,26 @@ class Snapshot:
 
     @classmethod
     def open(
-        cls,
-        path: str,
+        cls: type[_SnapT],
+        path: _PathInput,
         *,
         verify: bool = False,
-        verify_mode: str = "structural",
+        verify_mode: VerifyMode = "structural",
         max_dense_bytes: int | None = None,
-    ) -> "Snapshot":
+    ) -> _SnapT:
         """Map an RGRAPH01 snapshot file zero-copy from disk."""
         cap = _validate_max_dense_bytes(max_dense_bytes)
-        return cls(_rgraph._NativeSnapshot.open(str(path), verify, verify_mode, cap))
+        return cls(_rgraph._NativeSnapshot.open(os.fspath(path), verify, verify_mode, cap))
 
     @classmethod
     def from_bytes(
-        cls,
+        cls: type[_SnapT],
         data: bytes | bytearray | memoryview,
         *,
         verify: bool = False,
-        verify_mode: str = "structural",
+        verify_mode: VerifyMode = "structural",
         max_dense_bytes: int | None = None,
-    ) -> "Snapshot":
+    ) -> _SnapT:
         """Load an RGRAPH01 snapshot from an in-memory bytes buffer."""
         cap = _validate_max_dense_bytes(max_dense_bytes)
         raw = data if isinstance(data, bytes) else bytes(data)
@@ -367,9 +516,9 @@ class Snapshot:
 
     @classmethod
     def from_arrow(
-        cls,
-        nodes: Any,
-        edges: Any,
+        cls: type[_SnapT],
+        nodes: TabularInput,
+        edges: TabularInput,
         *,
         key_col: str = "key",
         label_col: str = "label",
@@ -384,9 +533,9 @@ class Snapshot:
         score_col: str = "score",
         dataset: str = "arrow",
         degree_penalty_alpha: float = 0.0,
-    ) -> "Snapshot":
+    ) -> _SnapT:
         """Build an RGRAPH01 Snapshot from PyArrow / Polars / Arrow C Stream / dict tables."""
-        return from_arrow(
+        snap = from_arrow(
             nodes,
             edges,
             key_col=key_col,
@@ -403,6 +552,7 @@ class Snapshot:
             dataset=dataset,
             degree_penalty_alpha=degree_penalty_alpha,
         )
+        return cls(snap._native)
 
     def warm(self) -> None:
         """Prefault hot CSR arrays into OS page cache."""
@@ -416,9 +566,9 @@ class Snapshot:
         """Drop all idle pooled Searcher arenas to reclaim memory immediately."""
         self._native.clear_searchers()
 
-    def save(self, path: str) -> int:
+    def save(self, path: _PathInput) -> int:
         """Atomically serialize this snapshot to an RGRAPH01 binary file."""
-        return int(self._native.save(str(path)))
+        return int(self._native.save(os.fspath(path)))
 
     def to_bytes(self) -> bytes:
         """Serialize this snapshot into an in-memory RGRAPH01 bytes object."""
@@ -435,24 +585,24 @@ class Snapshot:
     def schema_json(self) -> str:
         return self._native.schema_json()
 
-    def schema(self) -> dict[str, Any]:
-        """Return the embedded graph schema parsed as a Python dict."""
-        return json.loads(self._native.schema_json())
+    def schema(self) -> SchemaDict:
+        """Return the embedded graph schema parsed as a typed Python dict."""
+        return cast(SchemaDict, json.loads(self._native.schema_json()))
 
-    def info(self) -> dict[str, Any]:
-        return json.loads(self._native.info_json())
+    def info(self) -> SnapshotInfoDict:
+        return cast(SnapshotInfoDict, json.loads(self._native.info_json()))
 
     def resolve_ref(self, spec: str) -> int | None:
         return self._native.resolve_ref(spec)
 
-    def apply_delta(self, mutation: DeltaOverlay | Mapping[str, Any]) -> dict[str, Any]:
+    def apply_delta(self, mutation: DeltaOverlay | DeltaMutationDict) -> DeltaStatsDict:
         """Transactionally apply a :class:`DeltaOverlay` (or dict) to this snapshot's live overlay."""
         raw = mutation.to_json() if isinstance(mutation, DeltaOverlay) else json.dumps(dict(mutation))
-        return json.loads(self._native.apply_delta_json(raw))
+        return cast(DeltaStatsDict, json.loads(self._native.apply_delta_json(raw)))
 
-    def delta_stats(self) -> dict[str, Any]:
+    def delta_stats(self) -> DeltaStatsDict:
         """Return current statistics and capacity limits for this snapshot's live overlay."""
-        return json.loads(self._native.delta_stats_json())
+        return cast(DeltaStatsDict, json.loads(self._native.delta_stats_json()))
 
     def clear_delta(self) -> None:
         """Remove all live delta mutations attached to this snapshot."""
@@ -477,10 +627,10 @@ class Snapshot:
         node: NodeRef,
         *,
         include_attrs: bool = False,
-        delta: DeltaOverlay | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        delta: DeltaOverlay | DeltaMutationDict | None = None,
+    ) -> NodeDict:
         nid = self._resolve_node(node)
-        return json.loads(self._native.node_json(nid, include_attrs, _encode_delta(delta)))
+        return cast(NodeDict, json.loads(self._native.node_json(nid, include_attrs, _encode_delta(delta))))
 
     def search_nodes(
         self,
@@ -490,12 +640,15 @@ class Snapshot:
         limit: int = 20,
         sort_by_degree: bool = False,
         include_attrs: bool = False,
-        delta: DeltaOverlay | Mapping[str, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        return json.loads(
-            self._native.search_nodes_json(
-                query, label, limit, sort_by_degree, include_attrs, _encode_delta(delta)
-            )
+        delta: DeltaOverlay | DeltaMutationDict | None = None,
+    ) -> list[NodeDict]:
+        return cast(
+            list[NodeDict],
+            json.loads(
+                self._native.search_nodes_json(
+                    query, label, limit, sort_by_degree, include_attrs, _encode_delta(delta)
+                )
+            ),
         )
 
     def pair(
@@ -507,16 +660,16 @@ class Snapshot:
         max_hops: int | None = None,
         cost_cap: float | None = None,
         include_attrs: bool = False,
-        direction: str | None = None,
+        direction: DirectionName | None = None,
         hub_threshold: int | None = None,
         edge_types: Sequence[str] | None = None,
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
-        predicate: EdgePredicate | Mapping[str, Any] | None = None,
-        temporal: TemporalBounds | Mapping[str, Any] | None = None,
-        hop_template: HopTemplate | Sequence[HopStage] | str | None = None,
-        delta: DeltaOverlay | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        predicate: EdgePredicate | EdgePredicateDict | None = None,
+        temporal: TemporalBounds | TemporalBoundsDict | None = None,
+        hop_template: HopTemplate | Sequence[HopStage | HopStageDict] | str | None = None,
+        delta: DeltaOverlay | DeltaMutationDict | None = None,
+    ) -> PairResultDict:
         opts_json = _encode_query_opts(
             direction=direction,
             hub_threshold=hub_threshold,
@@ -527,17 +680,20 @@ class Snapshot:
             temporal=temporal,
             hop_template=hop_template,
         )
-        return json.loads(
-            self._native.pair_json(
-                self._resolve_node(source),
-                self._resolve_node(target),
-                profile,
-                max_hops,
-                cost_cap,
-                include_attrs,
-                opts_json,
-                _encode_delta(delta),
-            )
+        return cast(
+            PairResultDict,
+            json.loads(
+                self._native.pair_json(
+                    self._resolve_node(source),
+                    self._resolve_node(target),
+                    profile,
+                    max_hops,
+                    cost_cap,
+                    include_attrs,
+                    opts_json,
+                    _encode_delta(delta),
+                )
+            ),
         )
 
     def yens(
@@ -550,16 +706,16 @@ class Snapshot:
         max_hops: int | None = None,
         cost_cap: float | None = None,
         include_attrs: bool = False,
-        direction: str | None = None,
+        direction: DirectionName | None = None,
         hub_threshold: int | None = None,
         edge_types: Sequence[str] | None = None,
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
-        predicate: EdgePredicate | Mapping[str, Any] | None = None,
-        temporal: TemporalBounds | Mapping[str, Any] | None = None,
-        hop_template: HopTemplate | Sequence[HopStage] | str | None = None,
-        delta: DeltaOverlay | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        predicate: EdgePredicate | EdgePredicateDict | None = None,
+        temporal: TemporalBounds | TemporalBoundsDict | None = None,
+        hop_template: HopTemplate | Sequence[HopStage | HopStageDict] | str | None = None,
+        delta: DeltaOverlay | DeltaMutationDict | None = None,
+    ) -> YenResultDict:
         opts_json = _encode_query_opts(
             direction=direction,
             hub_threshold=hub_threshold,
@@ -570,18 +726,21 @@ class Snapshot:
             temporal=temporal,
             hop_template=hop_template,
         )
-        return json.loads(
-            self._native.yens_json(
-                self._resolve_node(source),
-                self._resolve_node(target),
-                k,
-                profile,
-                max_hops,
-                cost_cap,
-                include_attrs,
-                opts_json,
-                _encode_delta(delta),
-            )
+        return cast(
+            YenResultDict,
+            json.loads(
+                self._native.yens_json(
+                    self._resolve_node(source),
+                    self._resolve_node(target),
+                    k,
+                    profile,
+                    max_hops,
+                    cost_cap,
+                    include_attrs,
+                    opts_json,
+                    _encode_delta(delta),
+                )
+            ),
         )
 
     def shortest(
@@ -594,16 +753,16 @@ class Snapshot:
         max_hops: int | None = None,
         limit: int = 50,
         include_attrs: bool = False,
-        direction: str | None = None,
+        direction: DirectionName | None = None,
         hub_threshold: int | None = None,
         edge_types: Sequence[str] | None = None,
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
-        predicate: EdgePredicate | Mapping[str, Any] | None = None,
-        temporal: TemporalBounds | Mapping[str, Any] | None = None,
-        hop_template: HopTemplate | Sequence[HopStage] | str | None = None,
-        delta: DeltaOverlay | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        predicate: EdgePredicate | EdgePredicateDict | None = None,
+        temporal: TemporalBounds | TemporalBoundsDict | None = None,
+        hop_template: HopTemplate | Sequence[HopStage | HopStageDict] | str | None = None,
+        delta: DeltaOverlay | DeltaMutationDict | None = None,
+    ) -> EnumerateResultDict:
         opts_json = _encode_query_opts(
             direction=direction,
             hub_threshold=hub_threshold,
@@ -614,18 +773,21 @@ class Snapshot:
             temporal=temporal,
             hop_template=hop_template,
         )
-        return json.loads(
-            self._native.shortest_json(
-                self._resolve_node(source),
-                self._resolve_node(target),
-                profile,
-                min_hops,
-                max_hops,
-                limit,
-                include_attrs,
-                opts_json,
-                _encode_delta(delta),
-            )
+        return cast(
+            EnumerateResultDict,
+            json.loads(
+                self._native.shortest_json(
+                    self._resolve_node(source),
+                    self._resolve_node(target),
+                    profile,
+                    min_hops,
+                    max_hops,
+                    limit,
+                    include_attrs,
+                    opts_json,
+                    _encode_delta(delta),
+                )
+            ),
         )
 
     def pattern(
@@ -638,16 +800,16 @@ class Snapshot:
         max_hops: int | None = None,
         limit: int = 50,
         include_attrs: bool = False,
-        direction: str | None = None,
+        direction: DirectionName | None = None,
         hub_threshold: int | None = None,
         edge_types: Sequence[str] | None = None,
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
-        predicate: EdgePredicate | Mapping[str, Any] | None = None,
-        temporal: TemporalBounds | Mapping[str, Any] | None = None,
-        hop_template: HopTemplate | Sequence[HopStage] | str | None = None,
-        delta: DeltaOverlay | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        predicate: EdgePredicate | EdgePredicateDict | None = None,
+        temporal: TemporalBounds | TemporalBoundsDict | None = None,
+        hop_template: HopTemplate | Sequence[HopStage | HopStageDict] | str | None = None,
+        delta: DeltaOverlay | DeltaMutationDict | None = None,
+    ) -> EnumerateResultDict:
         opts_json = _encode_query_opts(
             direction=direction,
             hub_threshold=hub_threshold,
@@ -658,18 +820,21 @@ class Snapshot:
             temporal=temporal,
             hop_template=hop_template,
         )
-        return json.loads(
-            self._native.pattern_json(
-                self._resolve_node(source),
-                self._resolve_node(target),
-                profile,
-                min_hops,
-                max_hops,
-                limit,
-                include_attrs,
-                opts_json,
-                _encode_delta(delta),
-            )
+        return cast(
+            EnumerateResultDict,
+            json.loads(
+                self._native.pattern_json(
+                    self._resolve_node(source),
+                    self._resolve_node(target),
+                    profile,
+                    min_hops,
+                    max_hops,
+                    limit,
+                    include_attrs,
+                    opts_json,
+                    _encode_delta(delta),
+                )
+            ),
         )
 
     def expand(
@@ -680,15 +845,15 @@ class Snapshot:
         limit: int = 200,
         profile: str | None = None,
         include_attrs: bool = False,
-        direction: str | None = None,
+        direction: DirectionName | None = None,
         hub_threshold: int | None = None,
         edge_types: Sequence[str] | None = None,
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
-        predicate: EdgePredicate | Mapping[str, Any] | None = None,
-        temporal: TemporalBounds | Mapping[str, Any] | None = None,
-        delta: DeltaOverlay | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        predicate: EdgePredicate | EdgePredicateDict | None = None,
+        temporal: TemporalBounds | TemporalBoundsDict | None = None,
+        delta: DeltaOverlay | DeltaMutationDict | None = None,
+    ) -> ExpandResultDict:
         opts_json = _encode_query_opts(
             direction=direction,
             hub_threshold=hub_threshold,
@@ -698,16 +863,19 @@ class Snapshot:
             predicate=predicate,
             temporal=temporal,
         )
-        return json.loads(
-            self._native.expand_json(
-                self._resolve_node(source),
-                depth,
-                limit,
-                profile,
-                include_attrs,
-                opts_json,
-                _encode_delta(delta),
-            )
+        return cast(
+            ExpandResultDict,
+            json.loads(
+                self._native.expand_json(
+                    self._resolve_node(source),
+                    depth,
+                    limit,
+                    profile,
+                    include_attrs,
+                    opts_json,
+                    _encode_delta(delta),
+                )
+            ),
         )
 
     def reach(
@@ -719,16 +887,16 @@ class Snapshot:
         cost_cap: float | None = None,
         limit: int = 200,
         include_attrs: bool = False,
-        direction: str | None = None,
+        direction: DirectionName | None = None,
         hub_threshold: int | None = None,
         edge_types: Sequence[str] | None = None,
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
-        predicate: EdgePredicate | Mapping[str, Any] | None = None,
-        temporal: TemporalBounds | Mapping[str, Any] | None = None,
-        hop_template: HopTemplate | Sequence[HopStage] | str | None = None,
-        delta: DeltaOverlay | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        predicate: EdgePredicate | EdgePredicateDict | None = None,
+        temporal: TemporalBounds | TemporalBoundsDict | None = None,
+        hop_template: HopTemplate | Sequence[HopStage | HopStageDict] | str | None = None,
+        delta: DeltaOverlay | DeltaMutationDict | None = None,
+    ) -> ReachResultDict:
         opts_json = _encode_query_opts(
             direction=direction,
             hub_threshold=hub_threshold,
@@ -739,17 +907,20 @@ class Snapshot:
             temporal=temporal,
             hop_template=hop_template,
         )
-        return json.loads(
-            self._native.reach_json(
-                self._resolve_node(source),
-                profile,
-                max_hops,
-                cost_cap,
-                limit,
-                include_attrs,
-                opts_json,
-                _encode_delta(delta),
-            )
+        return cast(
+            ReachResultDict,
+            json.loads(
+                self._native.reach_json(
+                    self._resolve_node(source),
+                    profile,
+                    max_hops,
+                    cost_cap,
+                    limit,
+                    include_attrs,
+                    opts_json,
+                    _encode_delta(delta),
+                )
+            ),
         )
 
     def meet(
@@ -762,15 +933,15 @@ class Snapshot:
         min_seeds: int = 2,
         limit: int = 100,
         include_attrs: bool = False,
-        direction: str | None = None,
+        direction: DirectionName | None = None,
         hub_threshold: int | None = None,
         edge_types: Sequence[str] | None = None,
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
-        predicate: EdgePredicate | Mapping[str, Any] | None = None,
-        temporal: TemporalBounds | Mapping[str, Any] | None = None,
-        delta: DeltaOverlay | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        predicate: EdgePredicate | EdgePredicateDict | None = None,
+        temporal: TemporalBounds | TemporalBoundsDict | None = None,
+        delta: DeltaOverlay | DeltaMutationDict | None = None,
+    ) -> MeetResultDict:
         seed_ids = [self._resolve_node(s) for s in seeds]
         opts_json = _encode_query_opts(
             direction=direction,
@@ -781,18 +952,21 @@ class Snapshot:
             predicate=predicate,
             temporal=temporal,
         )
-        return json.loads(
-            self._native.meet_json(
-                seed_ids,
-                profile,
-                max_hops,
-                cost_cap,
-                min_seeds,
-                limit,
-                include_attrs,
-                opts_json,
-                _encode_delta(delta),
-            )
+        return cast(
+            MeetResultDict,
+            json.loads(
+                self._native.meet_json(
+                    seed_ids,
+                    profile,
+                    max_hops,
+                    cost_cap,
+                    min_seeds,
+                    limit,
+                    include_attrs,
+                    opts_json,
+                    _encode_delta(delta),
+                )
+            ),
         )
 
     def cycles(
@@ -805,15 +979,15 @@ class Snapshot:
         cost_cap: float | None = None,
         limit: int = 50,
         include_attrs: bool = False,
-        direction: str | None = None,
+        direction: DirectionName | None = None,
         hub_threshold: int | None = None,
         edge_types: Sequence[str] | None = None,
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
-        predicate: EdgePredicate | Mapping[str, Any] | None = None,
-        temporal: TemporalBounds | Mapping[str, Any] | None = None,
-        delta: DeltaOverlay | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        predicate: EdgePredicate | EdgePredicateDict | None = None,
+        temporal: TemporalBounds | TemporalBoundsDict | None = None,
+        delta: DeltaOverlay | DeltaMutationDict | None = None,
+    ) -> CyclesResultDict:
         opts_json = _encode_query_opts(
             direction=direction,
             hub_threshold=hub_threshold,
@@ -823,18 +997,21 @@ class Snapshot:
             predicate=predicate,
             temporal=temporal,
         )
-        return json.loads(
-            self._native.cycles_json(
-                self._resolve_node(seed),
-                profile,
-                min_hops,
-                max_hops,
-                cost_cap,
-                limit,
-                include_attrs,
-                opts_json,
-                _encode_delta(delta),
-            )
+        return cast(
+            CyclesResultDict,
+            json.loads(
+                self._native.cycles_json(
+                    self._resolve_node(seed),
+                    profile,
+                    min_hops,
+                    max_hops,
+                    cost_cap,
+                    limit,
+                    include_attrs,
+                    opts_json,
+                    _encode_delta(delta),
+                )
+            ),
         )
 
     def ppr(
@@ -846,15 +1023,15 @@ class Snapshot:
         eps: float = 1e-4,
         limit: int = 50,
         include_attrs: bool = False,
-        direction: str | None = None,
+        direction: DirectionName | None = None,
         hub_threshold: int | None = None,
         edge_types: Sequence[str] | None = None,
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
-        predicate: EdgePredicate | Mapping[str, Any] | None = None,
-        temporal: TemporalBounds | Mapping[str, Any] | None = None,
-        delta: DeltaOverlay | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        predicate: EdgePredicate | EdgePredicateDict | None = None,
+        temporal: TemporalBounds | TemporalBoundsDict | None = None,
+        delta: DeltaOverlay | DeltaMutationDict | None = None,
+    ) -> PprResultDict:
         seed_ids = [self._resolve_node(s) for s in seeds]
         opts_json = _encode_query_opts(
             direction=direction,
@@ -865,17 +1042,20 @@ class Snapshot:
             predicate=predicate,
             temporal=temporal,
         )
-        return json.loads(
-            self._native.ppr_json(
-                seed_ids,
-                profile,
-                alpha,
-                eps,
-                limit,
-                include_attrs,
-                opts_json,
-                _encode_delta(delta),
-            )
+        return cast(
+            PprResultDict,
+            json.loads(
+                self._native.ppr_json(
+                    seed_ids,
+                    profile,
+                    alpha,
+                    eps,
+                    limit,
+                    include_attrs,
+                    opts_json,
+                    _encode_delta(delta),
+                )
+            ),
         )
 
     def components(
@@ -883,15 +1063,15 @@ class Snapshot:
         *,
         top: int = 10,
         profile: str | None = None,
-        direction: str | None = None,
+        direction: DirectionName | None = None,
         hub_threshold: int | None = None,
         edge_types: Sequence[str] | None = None,
         allowed_labels: Sequence[str] | None = None,
         exclude_labels: Sequence[str] | None = None,
-        predicate: EdgePredicate | Mapping[str, Any] | None = None,
-        temporal: TemporalBounds | Mapping[str, Any] | None = None,
-        delta: DeltaOverlay | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        predicate: EdgePredicate | EdgePredicateDict | None = None,
+        temporal: TemporalBounds | TemporalBoundsDict | None = None,
+        delta: DeltaOverlay | DeltaMutationDict | None = None,
+    ) -> ComponentsResultDict:
         opts_json = _encode_query_opts(
             direction=direction,
             hub_threshold=hub_threshold,
@@ -901,16 +1081,29 @@ class Snapshot:
             predicate=predicate,
             temporal=temporal,
         )
-        return json.loads(
-            self._native.components_json(top, profile, opts_json, _encode_delta(delta))
+        return cast(
+            ComponentsResultDict,
+            json.loads(self._native.components_json(top, profile, opts_json, _encode_delta(delta))),
         )
 
 
-def _is_missing_scalar(v: Any) -> bool:
+def _is_missing_scalar(v: object) -> bool:
     return v is None or (isinstance(v, float) and math.isnan(v))
 
 
-def _coerce_ts_cell(v: Any) -> int:
+def _coerce_int_cell(v: object) -> int:
+    if isinstance(v, (int, float, str)):
+        return int(v)
+    raise TypeError(f"Expected int-compatible value, got {type(v).__name__}")
+
+
+def _coerce_float_cell(v: object) -> float:
+    if isinstance(v, (int, float, str)):
+        return float(v)
+    raise TypeError(f"Expected float-compatible value, got {type(v).__name__}")
+
+
+def _coerce_ts_cell(v: object) -> int:
     if _is_missing_scalar(v):
         return -(1 << 63)
     if isinstance(v, datetime.datetime):
@@ -920,12 +1113,12 @@ def _coerce_ts_cell(v: Any) -> int:
     if isinstance(v, datetime.date):
         dt = datetime.datetime(v.year, v.month, v.day, tzinfo=datetime.timezone.utc)
         return int(dt.timestamp())
-    return int(v)
+    return _coerce_int_cell(v)
 
 
 def from_arrow(
-    nodes: Any,
-    edges: Any,
+    nodes: TabularInput,
+    edges: TabularInput,
     *,
     key_col: str = "key",
     label_col: str = "label",
@@ -960,12 +1153,12 @@ def from_arrow(
         else []
     )
     node_codes = (
-        [0 if _is_missing_scalar(v) else int(v) for v in nd[code_col]]
+        [0 if _is_missing_scalar(v) else _coerce_int_cell(v) for v in nd[code_col]]
         if code_col in nd
         else None
     )
     node_scores = (
-        [float("nan") if _is_missing_scalar(v) else float(v) for v in nd[score_col]]
+        [float("nan") if _is_missing_scalar(v) else _coerce_float_cell(v) for v in nd[score_col]]
         if score_col in nd
         else None
     )
@@ -981,7 +1174,7 @@ def from_arrow(
         else ["LINK"] * m
     )
     edge_weights = (
-        [None if _is_missing_scalar(v) else float(v) for v in ed[weight_col]]
+        [None if _is_missing_scalar(v) else _coerce_float_cell(v) for v in ed[weight_col]]
         if weight_col in ed
         else None
     )
@@ -991,7 +1184,7 @@ def from_arrow(
         else None
     )
     edge_amounts = (
-        [float("nan") if _is_missing_scalar(v) else float(v) for v in ed[amount_col]]
+        [float("nan") if _is_missing_scalar(v) else _coerce_float_cell(v) for v in ed[amount_col]]
         if amount_col in ed
         else None
     )
@@ -1014,19 +1207,33 @@ def from_arrow(
     return Snapshot(native)
 
 
-def to_numpy(result: Mapping[str, Any]) -> dict[str, Any]:
-    """Convert a `reach`, `ppr`, or `components` query result dict into NumPy arrays."""
-    import numpy as np  # type: ignore[import-not-found]
+@overload
+def to_numpy(result: ReachResultDict) -> ReachNumpyDict: ...
+
+
+@overload
+def to_numpy(result: PprResultDict) -> PprNumpyDict: ...
+
+
+@overload
+def to_numpy(result: ComponentsResultDict) -> ComponentsNumpyDict: ...
+
+
+def to_numpy(result: NumpyResultInput) -> NumpyResultDict:
+    """Convert a ``reach``, ``ppr``, or ``components`` query result dict into NumPy arrays."""
+    import numpy as np
 
     if "entries" in result:
-        entries = result["entries"]
+        reach_res = cast(ReachResultDict, result)
+        entries = reach_res["entries"]
         return {
             "nodes": np.array([e["node"]["id"] for e in entries], dtype=np.uint32),
             "costs": np.array([e["cost"] for e in entries], dtype=np.float64),
             "hops": np.array([e["hops"] for e in entries], dtype=np.uint8),
         }
     if "scores" in result:
-        scores = result["scores"]
+        ppr_res = cast(PprResultDict, result)
+        scores = ppr_res["scores"]
         return {
             "nodes": np.array([e["node"]["id"] for e in scores], dtype=np.uint32),
             "scores": np.array([e["score"] for e in scores], dtype=np.float64),
@@ -1040,24 +1247,29 @@ def to_numpy(result: Mapping[str, Any]) -> dict[str, Any]:
     raise ValueError("Unsupported result dict for to_numpy (expected reach, ppr, or components result)")
 
 
-def _iter_nodes_and_edges(result: Mapping[str, Any]) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
-    nodes: dict[int, dict[str, Any]] = {}
-    edges: list[dict[str, Any]] = []
+def _iter_nodes_and_edges(
+    result: GraphResultDict,
+) -> tuple[dict[int, dict[str, object]], list[dict[str, object]]]:
+    nodes: dict[int, dict[str, object]] = {}
+    edges: list[dict[str, object]] = []
 
-    def add_path(path: Mapping[str, Any]) -> None:
-        for n in path.get("nodes", []):
+    def add_path(path: PathDict) -> None:
+        for n in path["nodes"]:
             nodes[int(n["id"])] = dict(n)
-        for e in path.get("edges", []):
+        for e in path["edges"]:
             edges.append(dict(e))
 
     if "path" in result:
-        if result["path"]:
-            add_path(result["path"])
+        pair_res = cast(PairResultDict, result)
+        if pair_res["path"] is not None:
+            add_path(pair_res["path"])
     elif "paths" in result:
-        for p in result["paths"]:
+        paths_res = cast("YenResultDict | EnumerateResultDict", result)
+        for p in paths_res["paths"]:
             add_path(p)
     elif "cycles" in result:
-        for c in result["cycles"]:
+        cycles_res = cast(CyclesResultDict, result)
+        for c in cycles_res["cycles"]:
             add_path(c)
     elif "nodes" in result and "edges" in result:
         for n in result["nodes"]:
@@ -1069,45 +1281,70 @@ def _iter_nodes_and_edges(result: Mapping[str, Any]) -> tuple[dict[int, dict[str
     return nodes, edges
 
 
-def to_networkx(result: Mapping[str, Any], *, multi: bool = False) -> Any:
+@overload
+def to_networkx(result: GraphResultDict, *, multi: Literal[False] = False) -> NxDiGraph: ...
+
+
+@overload
+def to_networkx(result: GraphResultDict, *, multi: Literal[True]) -> NxMultiDiGraph: ...
+
+
+@overload
+def to_networkx(result: GraphResultDict, *, multi: bool) -> NxDiGraph | NxMultiDiGraph: ...
+
+
+def to_networkx(result: GraphResultDict, *, multi: bool = False) -> NxDiGraph | NxMultiDiGraph:
     """Convert a path, paths, cycles, or expand result dict into a NetworkX graph.
 
-    Returns a `networkx.DiGraph` by default, or a `networkx.MultiDiGraph` when
+    Returns a ``networkx.DiGraph`` by default, or a ``networkx.MultiDiGraph`` when
     ``multi=True`` to preserve parallel multi-type edges between the same node pair.
     """
-    import networkx as nx  # type: ignore[import-not-found]
+    import networkx as nx
 
     nodes, edges = _iter_nodes_and_edges(result)
-    graph = nx.MultiDiGraph() if multi else nx.DiGraph()
+    if multi:
+        multi_graph: NxMultiDiGraph = nx.MultiDiGraph()
+        for nid, n in nodes.items():
+            attrs = {k: v for k, v in n.items() if k != "id"}
+            multi_graph.add_node(nid, **attrs)
+        for e in edges:
+            u = _coerce_int_cell(e["from"])
+            v = _coerce_int_cell(e["to"])
+            if e.get("forward") is False:
+                u, v = v, u
+            attrs = {k: val for k, val in e.items() if k not in ("from", "to")}
+            multi_graph.add_edge(u, v, key=e.get("type"), **attrs)
+        return multi_graph
+
+    graph: NxDiGraph = nx.DiGraph()
     for nid, n in nodes.items():
         attrs = {k: v for k, v in n.items() if k != "id"}
         graph.add_node(nid, **attrs)
     for e in edges:
-        u, v = int(e["from"]), int(e["to"])
+        u = _coerce_int_cell(e["from"])
+        v = _coerce_int_cell(e["to"])
         if e.get("forward") is False:
             u, v = v, u
         attrs = {k: val for k, val in e.items() if k not in ("from", "to")}
-        if multi:
-            graph.add_edge(u, v, key=e.get("type"), **attrs)
-        else:
-            graph.add_edge(u, v, **attrs)
+        graph.add_edge(u, v, **attrs)
     return graph
 
 
-def to_mermaid(result: Mapping[str, Any]) -> str:
-    """Render a path, paths, cycles, or expand result dict as a Mermaid `graph LR` flowchart."""
+def to_mermaid(result: GraphResultDict) -> str:
+    """Render a path, paths, cycles, or expand result dict as a Mermaid ``graph LR`` flowchart."""
     nodes, edges = _iter_nodes_and_edges(result)
     lines = ["graph LR"]
     for nid in sorted(nodes):
         n = nodes[nid]
-        label = n.get("label", "Node")
-        key = n.get("key", f"#{nid}")
-        name = n.get("name", "")
+        label = str(n.get("label", "Node"))
+        key = str(n.get("key", f"#{nid}"))
+        name = str(n.get("name", ""))
         text = f"{label}:{key} ({name})" if name else f"{label}:{key}"
         lines.append(f'  n{nid}["{_mermaid_escape(text)}"]')
     seen: set[tuple[int, int, str]] = set()
     for e in edges:
-        u, v = int(e["from"]), int(e["to"])
+        u = _coerce_int_cell(e["from"])
+        v = _coerce_int_cell(e["to"])
         if e.get("forward") is False:
             u, v = v, u
         et = _mermaid_escape(str(e.get("type", "LINK")))

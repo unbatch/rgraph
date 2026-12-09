@@ -116,7 +116,7 @@ fn schemas() -> Value {
                     "key": { "type": "string" },
                     "name": { "type": "string" },
                     "degree": { "type": "integer" },
-                    "attrs": { "type": "object" }
+                    "attrs": { "$ref": "#/components/schemas/AttrMap" }
                 }
             }),
         ),
@@ -130,7 +130,7 @@ fn schemas() -> Value {
                     "to": { "type": "integer" },
                     "type": { "type": "string" },
                     "forward": { "type": "boolean" },
-                    "attrs": { "type": "object" }
+                    "attrs": { "$ref": "#/components/schemas/AttrMap" }
                 }
             }),
         ),
@@ -419,6 +419,84 @@ fn schemas() -> Value {
         map.insert(k.to_string(), v);
     }
     map.insert(
+        "AttrValue".to_string(),
+        json!({
+            "type": ["string", "number", "boolean", "null"],
+            "description": "Hydrated node or edge attribute value (non-finite floats serialize as null)."
+        }),
+    );
+    map.insert(
+        "AttrMap".to_string(),
+        json!({
+            "type": "object",
+            "additionalProperties": { "$ref": "#/components/schemas/AttrValue" }
+        }),
+    );
+    map.insert(
+        "ScalarAttrValue".to_string(),
+        json!({
+            "type": ["string", "number", "boolean"],
+            "description": "Scalar node attribute value accepted in CDC delta patches."
+        }),
+    );
+    map.insert(
+        "ScalarAttrMap".to_string(),
+        json!({
+            "type": "object",
+            "additionalProperties": { "$ref": "#/components/schemas/ScalarAttrValue" }
+        }),
+    );
+    map.insert(
+        "JsonRpcError".to_string(),
+        json!({
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+                "code": { "type": "integer" },
+                "message": { "type": "string" },
+                "data": {}
+            }
+        }),
+    );
+    map.insert(
+        "JsonRpcRequest".to_string(),
+        json!({
+            "type": "object",
+            "required": ["jsonrpc", "method"],
+            "properties": {
+                "jsonrpc": { "type": "string", "const": "2.0" },
+                "id": {
+                    "type": ["string", "number", "null"],
+                    "description": "Request identifier; omit for JSON-RPC notifications (string ids must be <= 256 bytes)."
+                },
+                "method": {
+                    "type": "string",
+                    "description": "JSON-RPC method name (e.g. initialize, ping, tools/list, tools/call, notifications/*)."
+                },
+                "params": {
+                    "type": ["object", "array", "null"],
+                    "description": "Optional method parameters."
+                }
+            }
+        }),
+    );
+    map.insert(
+        "JsonRpcResponse".to_string(),
+        json!({
+            "type": "object",
+            "required": ["jsonrpc", "id"],
+            "properties": {
+                "jsonrpc": { "type": "string", "const": "2.0" },
+                "id": { "type": ["string", "number", "null"] },
+                "result": { "description": "Present on successful RPC execution (mutually exclusive with error)." },
+                "error": {
+                    "$ref": "#/components/schemas/JsonRpcError",
+                    "description": "Present on RPC error (mutually exclusive with result)."
+                }
+            }
+        }),
+    );
+    map.insert(
         "NodeSearchResponse".to_string(),
         json!({
             "type": "object",
@@ -439,7 +517,7 @@ fn schemas() -> Value {
                 "from": { "type": "integer" },
                 "to": { "type": "integer" },
                 "type": { "type": "string" },
-                "attrs": { "type": "object" }
+                "attrs": { "$ref": "#/components/schemas/AttrMap" }
             }
         }),
     );
@@ -765,13 +843,18 @@ fn schemas() -> Value {
             "type": "object",
             "additionalProperties": false,
             "required": ["name", "scope"],
+            "description": "Predicate targeting an extensible RGRAPH01 named hot column. Use min/max for range bounds, or 'in' (u32 columns only; mutually exclusive with min/max) for set membership.",
             "properties": {
                 "name": { "type": "string" },
                 "scope": { "type": "string", "enum": ["node", "arc", "edge"] },
                 "type": { "type": "string", "enum": ["i64", "u32", "f32", "f64"] },
                 "min": { "type": "number" },
                 "max": { "type": "number" },
-                "in": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+                "in": {
+                    "type": "array",
+                    "items": { "type": "integer", "minimum": 0 },
+                    "description": "Allowed u32 values (applies only to 'u32' columns and is mutually exclusive with 'min' and 'max')."
+                }
             }
         }),
     );
@@ -837,7 +920,7 @@ fn schemas() -> Value {
             "required": ["node", "attrs"],
             "properties": {
                 "node": { "type": "string" },
-                "attrs": { "type": "object", "additionalProperties": true }
+                "attrs": { "$ref": "#/components/schemas/ScalarAttrMap" }
             }
         }),
     );
@@ -1005,7 +1088,12 @@ fn paths() -> Value {
         json!({
             "get": {
                 "summary": "OpenAPI 3.1 specification",
-                "responses": { "200": { "description": "OpenAPI JSON" } }
+                "responses": {
+                    "200": {
+                        "description": "OpenAPI JSON",
+                        "content": { "application/json": { "schema": { "type": "object" } } }
+                    }
+                }
             }
         }),
     );
@@ -1099,7 +1187,13 @@ fn paths() -> Value {
                 "parameters": [
                     { "name": "profile", "in": "query", "required": false, "schema": { "type": "string" } },
                     { "name": "top", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100 } },
-                    { "name": "edgeTypes", "in": "query", "required": false, "schema": { "type": "string" } }
+                    {
+                        "name": "edgeTypes",
+                        "in": "query",
+                        "required": false,
+                        "description": "Comma-separated edge type names restricting traversal (e.g. OWNS,TRANSFERS_TO).",
+                        "schema": { "type": "string" }
+                    }
                 ],
                 "responses": {
                     "200": { "description": "Component summary", "content": json_content("#/components/schemas/ComponentsResponse") },
@@ -1451,10 +1545,13 @@ fn paths() -> Value {
                 "security": bearer_sec,
                 "requestBody": {
                     "required": true,
-                    "content": { "application/json": { "schema": { "type": "object" } } }
+                    "content": json_content("#/components/schemas/JsonRpcRequest")
                 },
                 "responses": {
-                    "200": { "description": "JSON-RPC 2.0 response", "content": { "application/json": { "schema": { "type": "object" } } } },
+                    "200": {
+                        "description": "JSON-RPC 2.0 response",
+                        "content": json_content("#/components/schemas/JsonRpcResponse")
+                    },
                     "202": { "description": "JSON-RPC 2.0 notification accepted" },
                     "400": { "description": "Malformed HTTP request body", "content": err_content },
                     "401": { "description": "Unauthorized", "content": err_content },
@@ -1527,4 +1624,89 @@ fn paths() -> Value {
         }
     }
     Value::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_refs(val: &Value, out: &mut Vec<String>) {
+        match val {
+            Value::Object(map) => {
+                if let Some(Value::String(r)) = map.get("$ref") {
+                    out.push(r.clone());
+                }
+                for v in map.values() {
+                    collect_refs(v, out);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    collect_refs(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn openapi_spec_all_refs_resolve_and_typed_schemas_present() {
+        let doc = spec();
+        let schemas = doc["components"]["schemas"].as_object().expect("components.schemas object");
+
+        // 1. Every $ref across the entire document must resolve to a defined component schema,
+        //    and every defined component schema must be referenced (no orphaned schemas).
+        let mut refs = Vec::new();
+        collect_refs(&doc, &mut refs);
+        assert!(!refs.is_empty(), "expected $ref entries in OpenAPI document");
+        let mut referenced = std::collections::BTreeSet::new();
+        for r in &refs {
+            let name = r.strip_prefix("#/components/schemas/").unwrap_or_else(|| panic!("unexpected $ref '{r}'"));
+            assert!(schemas.contains_key(name), "unresolved OpenAPI $ref '{r}'");
+            referenced.insert(name);
+        }
+        for name in schemas.keys() {
+            assert!(referenced.contains(name.as_str()), "unreferenced OpenAPI component schema '{name}'");
+        }
+
+        // 2. Reusable attr and JSON-RPC schemas are present and correctly referenced.
+        assert_eq!(schemas["AttrValue"]["type"], json!(["string", "number", "boolean", "null"]));
+        assert_eq!(schemas["AttrMap"]["additionalProperties"]["$ref"], "#/components/schemas/AttrValue");
+        assert_eq!(schemas["ScalarAttrValue"]["type"], json!(["string", "number", "boolean"]));
+        assert_eq!(schemas["ScalarAttrMap"]["additionalProperties"]["$ref"], "#/components/schemas/ScalarAttrValue");
+        assert_eq!(schemas["NodeOut"]["properties"]["attrs"]["$ref"], "#/components/schemas/AttrMap");
+        assert_eq!(schemas["HopOut"]["properties"]["attrs"]["$ref"], "#/components/schemas/AttrMap");
+        assert_eq!(schemas["ExpandEdgeOut"]["properties"]["attrs"]["$ref"], "#/components/schemas/AttrMap");
+        assert_eq!(schemas["DeltaNodePatchIn"]["properties"]["attrs"]["$ref"], "#/components/schemas/ScalarAttrMap");
+
+        assert_eq!(
+            doc["paths"]["/mcp"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/JsonRpcRequest"
+        );
+        assert_eq!(
+            doc["paths"]["/mcp"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/JsonRpcResponse"
+        );
+        assert_eq!(
+            doc["paths"]["/openapi.json"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["type"],
+            "object"
+        );
+
+        // 3. Clarifying descriptions on GET /components (and graph-scoped mirror) edgeTypes and NamedPredicateRequest.in.
+        for path in ["/components", "/v1/graphs/{dataset}/components"] {
+            let comp_params = doc["paths"][path]["get"]["parameters"].as_array().expect("components parameters");
+            let edge_types_param =
+                comp_params.iter().find(|p| p["name"] == "edgeTypes").expect("edgeTypes query parameter");
+            assert!(
+                edge_types_param["description"]
+                    .as_str()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains("comma-separated")),
+                "{path} edgeTypes missing comma-separated description: {edge_types_param}"
+            );
+        }
+        let in_desc = schemas["NamedPredicateRequest"]["properties"]["in"]["description"]
+            .as_str()
+            .expect("NamedPredicateRequest.in description");
+        assert!(in_desc.contains("u32") && in_desc.contains("mutually exclusive"), "{in_desc}");
+    }
 }

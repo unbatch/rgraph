@@ -2,23 +2,25 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Final, Sequence
 
-__version__: str
+from ._types import VerifyMode
+
+__version__: Final[str]
 
 class _NativeSnapshot:
     @staticmethod
     def open(
         path: str,
         verify: bool = False,
-        verify_mode: str = "structural",
+        verify_mode: VerifyMode = "structural",
         max_dense_bytes: int | None = None,
     ) -> _NativeSnapshot: ...
     @staticmethod
     def from_bytes(
         data: bytes,
         verify: bool = False,
-        verify_mode: str = "structural",
+        verify_mode: VerifyMode = "structural",
         max_dense_bytes: int | None = None,
     ) -> _NativeSnapshot: ...
     @staticmethod

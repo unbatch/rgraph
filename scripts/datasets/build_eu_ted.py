@@ -27,12 +27,14 @@ import time
 import urllib.request
 import zipfile
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Final, TypedDict, cast
 
-EU_TED_DOWNLOAD_URL = "https://data.europa.eu/api/hub/store/data/ted-contract-award-notices-2023.zip"
-USER_AGENT = "rgraph-dataset-etl/0.1 (+https://github.com/unbatch/rgraph)"
+EU_TED_DOWNLOAD_URL: Final[str] = "https://data.europa.eu/api/hub/store/data/ted-contract-award-notices-2023.zip"
+USER_AGENT: Final[str] = "rgraph-dataset-etl/0.1 (+https://github.com/unbatch/rgraph)"
 
-NOTICE_TEXT = """\
+NOTICE_TEXT: Final[str] = """\
 EU TED (Tenders Electronic Daily) 2023 Contract Award Notices — Reuse Notice
 ============================================================================
 
@@ -158,7 +160,33 @@ def run_cmd(cmd: list[str], capture: bool = False) -> str:
     return proc.stdout if capture else ""
 
 
-NUTS_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{0,3}$")
+NUTS_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z]{2}[A-Z0-9]{0,3}$")
+
+
+@dataclass
+class _AwardAgg:
+    total_eur: float
+    award_count: int
+    single_bid_count: int
+    eu_funds_count: int
+    last_dt: str
+
+
+class TedExtractStats(TypedDict):
+    rows_read: int
+    rows_skipped: int
+    label_counts: dict[str, int]
+    edge_type_counts: dict[str, int]
+
+
+class FileManifestEntry(TypedDict):
+    sizeBytes: int
+    sha256: str
+
+
+class _InspectSummary(TypedDict, total=False):
+    nodeCount: int
+    edgeCount: int
 
 
 def parse_nuts_codes(raw_nuts: str, fallback_country: str) -> list[str]:
@@ -176,7 +204,12 @@ def parse_nuts_codes(raw_nuts: str, fallback_country: str) -> list[str]:
     return codes
 
 
-def extract_ted_csvs(zf: zipfile.ZipFile, nodes_csv: Path, edges_csv: Path, max_rows: int | None) -> dict:
+def extract_ted_csvs(
+    zf: zipfile.ZipFile,
+    nodes_csv: Path,
+    edges_csv: Path,
+    max_rows: int | None,
+) -> TedExtractStats:
     csv.field_size_limit(min(sys.maxsize, 10 * 1024 * 1024))
     t0 = time.monotonic()
     csv_members = [
@@ -197,8 +230,7 @@ def extract_ted_csvs(zf: zipfile.ZipFile, nodes_csv: Path, edges_csv: Path, max_
     regions: dict[str, str] = {}                               # nuts_code -> label name
 
     # Edge maps:
-    # (buyer_key, supplier_key) -> [total_eur, award_count, single_bid_count, eu_funds_count, last_dt]
-    awards: dict[tuple[str, str], list] = {}
+    awards: dict[tuple[str, str], _AwardAgg] = {}
     # (sup_a, sup_b) with sup_a < sup_b -> co_award_count
     co_awards: Counter[tuple[str, str]] = Counter()
     # (owner_ref, sector_key) -> count
@@ -281,14 +313,14 @@ def extract_ted_csvs(zf: zipfile.ZipFile, nodes_csv: Path, edges_csv: Path, max_
                 pair = (buyer_key, sup_key)
                 agg = awards.get(pair)
                 if agg is None:
-                    awards[pair] = [eur_share, 1, single_bid, eu_funds, dt_award]
+                    awards[pair] = _AwardAgg(eur_share, 1, single_bid, eu_funds, dt_award)
                 else:
-                    agg[0] += eur_share
-                    agg[1] += 1
-                    agg[2] += single_bid
-                    agg[3] += eu_funds
-                    if dt_award and not agg[4]:
-                        agg[4] = dt_award
+                    agg.total_eur += eur_share
+                    agg.award_count += 1
+                    agg.single_bid_count += single_bid
+                    agg.eu_funds_count += eu_funds
+                    if dt_award and not agg.last_dt:
+                        agg.last_dt = dt_award
 
                 if cpv_code:
                     in_sector[(f"Supplier:{sup_key}", cpv_code)] += 1
@@ -318,19 +350,19 @@ def extract_ted_csvs(zf: zipfile.ZipFile, nodes_csv: Path, edges_csv: Path, max_
     with edges_csv.open("w", encoding="utf-8", newline="") as ef:
         w = csv.writer(ef)
         w.writerow(["src", "dst", "type", "weight", "total_eur", "awards", "single_bid_awards", "eu_funds_awards", "award_date"])
-        for (bk, sk), (total_eur, cnt, sb, euf, dt_str) in awards.items():
-            weight = eur_to_weight(total_eur)
+        for (bk, sk), award in awards.items():
+            weight = eur_to_weight(award.total_eur)
             w.writerow(
                 [
                     f"Buyer:{bk}",
                     f"Supplier:{sk}",
                     "AWARDED_TO",
                     f"{weight:.4f}",
-                    f"{total_eur:.2f}" if total_eur > 0 else "",
-                    cnt,
-                    sb,
-                    euf,
-                    dt_str,
+                    f"{award.total_eur:.2f}" if award.total_eur > 0 else "",
+                    award.award_count,
+                    award.single_bid_count,
+                    award.eu_funds_count,
+                    award.last_dt,
                 ]
             )
         for (sa, sb), cnt in co_awards.items():
@@ -428,7 +460,7 @@ def main() -> int:
         )
 
         inspect_json_raw = run_cmd([args.rgraph, "inspect", str(snap_path), "--verify", "--json"], capture=True)
-        inspect_info = json.loads(inspect_json_raw)
+        inspect_info = cast(_InspectSummary, json.loads(inspect_json_raw))
         print(
             f"[verify] RGRAPH01 verified: {inspect_info.get('nodeCount', 0):,} nodes, "
             f"{inspect_info.get('edgeCount', 0):,} edges",
@@ -440,7 +472,7 @@ def main() -> int:
 
         snap_sha = sha256_file(snap_path)
         write_sha256(snap_path, snap_sha)
-        files_manifest: dict[str, dict] = {
+        files_manifest: dict[str, FileManifestEntry] = {
             snap_path.name: {
                 "sizeBytes": snap_path.stat().st_size,
                 "sha256": snap_sha,

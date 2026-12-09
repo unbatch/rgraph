@@ -25,15 +25,17 @@ import time
 import urllib.request
 import zipfile
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Final, TypedDict, cast
 
-ICIJ_DOWNLOAD_URL = "https://offshoreleaks-data.icij.org/offshoreleaks/csv/full-oldb.LATEST.zip"
-USER_AGENT = "rgraph-dataset-etl/0.1 (+https://github.com/unbatch/rgraph)"
+ICIJ_DOWNLOAD_URL: Final[str] = "https://offshoreleaks-data.icij.org/offshoreleaks/csv/full-oldb.LATEST.zip"
+USER_AGENT: Final[str] = "rgraph-dataset-etl/0.1 (+https://github.com/unbatch/rgraph)"
 
 # Curated flagship corporate entities placed at dense node IDs #0..#5 so default
 # demo queries (#0 -> #5) immediately showcase real corporate-to-corporate paths
 # without exposing personal names in default queries.
-FLAGSHIP_ENTITIES: list[tuple[str, str]] = [
+FLAGSHIP_ENTITIES: Final[list[tuple[str, str]]] = [
     ("82007599", "Sturgeon Central Asia Balanced Fund Ltd."),     # #0
     ("82006901", "Katanga Mining Limited"),                       # #1
     ("82008986", "American Overseas Group Limited"),              # #2
@@ -43,7 +45,7 @@ FLAGSHIP_ENTITIES: list[tuple[str, str]] = [
 ]
 
 # Edge-type ordering and base weights matching scripts/datasets/icij_schema.toml.
-EDGE_TYPE_WEIGHTS: dict[str, float] = {
+EDGE_TYPE_WEIGHTS: Final[dict[str, float]] = {
     "SAME_ID_AS": 0.5,
     "SAME_AS": 0.8,
     "SAME_COMPANY_AS": 1.0,
@@ -60,7 +62,7 @@ EDGE_TYPE_WEIGHTS: dict[str, float] = {
 }
 
 # Exact mapping for non-officer_of ICIJ rel_type values (all 14 raw types covered).
-DIRECT_REL_MAP: dict[str, tuple[str, bool]] = {
+DIRECT_REL_MAP: Final[dict[str, tuple[str, bool]]] = {
     # raw rel_type -> (schema_edge_type, flip_orientation)
     "intermediary_of": ("HAS_INTERMEDIARY", True),  # Flip Intermediary->Entity to Entity->Intermediary
     "registered_address": ("REGISTERED_ADDRESS", False),
@@ -77,7 +79,7 @@ DIRECT_REL_MAP: dict[str, tuple[str, bool]] = {
     "probably_same_officer_as": ("SIMILAR", False),
 }
 
-NOTICE_TEXT = """\
+NOTICE_TEXT: Final[str] = """\
 ICIJ Offshore Leaks Database — Attribution, License & Disclaimer
 ================================================================
 
@@ -233,7 +235,61 @@ def extract_generated_on(zf: zipfile.ZipFile) -> str | None:
     return None
 
 
-def build_curated_queries(found_flagships: dict[str, tuple[int, str]]) -> dict:
+class FlagshipNodeEntry(TypedDict):
+    denseId: str
+    ref: str
+    name: str
+
+
+class CuratedQueryEntry(TypedDict):
+    id: str
+    title: str
+    endpoint: str
+    cli: str
+    payload: dict[str, object]
+
+
+class CuratedQueriesDict(TypedDict):
+    dataset: str
+    policy: str
+    flagshipNodes: list[FlagshipNodeEntry]
+    queries: list[CuratedQueryEntry]
+
+
+@dataclass
+class _CollapsedEdge:
+    edge_type: str
+    roles: str | set[str]
+    start_date: str
+    end_date: str
+    source_id: str
+
+
+class IcijExtractStats(TypedDict):
+    nodes: int
+    label_counts: dict[str, int]
+    dual_role_deduped: int
+    duplicate_node_rows: int
+    raw_edges: int
+    unique_edges: int
+    parallel_collapsed: int
+    dangling_edges: int
+    self_loops: int
+    edge_type_counts: dict[str, int]
+    found_flagships: dict[str, tuple[int, str]]
+
+
+class FileManifestEntry(TypedDict):
+    sizeBytes: int
+    sha256: str
+
+
+class _InspectSummary(TypedDict, total=False):
+    nodeCount: int
+    edgeCount: int
+
+
+def build_curated_queries(found_flagships: dict[str, tuple[int, str]]) -> CuratedQueriesDict:
     """Emit 100% corporate-to-corporate curated queries for docs, demos, and smoke tests."""
     e0 = "Entity:82007599"
     e1 = "Entity:82006901"
@@ -363,7 +419,7 @@ def build_curated_queries(found_flagships: dict[str, tuple[int, str]]) -> dict:
     }
 
 
-def extract_csvs(zf: zipfile.ZipFile, nodes_csv: Path, edges_csv: Path) -> dict:
+def extract_csvs(zf: zipfile.ZipFile, nodes_csv: Path, edges_csv: Path) -> IcijExtractStats:
     csv.field_size_limit(min(sys.maxsize, 10 * 1024 * 1024))
     t0 = time.monotonic()
     entities_member = find_zip_member(zf, "nodes-entities.csv")
@@ -387,6 +443,12 @@ def extract_csvs(zf: zipfile.ZipFile, nodes_csv: Path, edges_csv: Path) -> dict:
     ]
     if missing:
         raise RuntimeError(f"ICIJ archive missing required files: {', '.join(missing)}")
+    assert entities_member is not None
+    assert intermediaries_member is not None
+    assert officers_member is not None
+    assert addresses_member is not None
+    assert others_member is not None
+    assert rels_member is not None
 
     # 1. Collect flagship Entity rows so they occupy dense IDs #0..#5.
     flagship_set = {nid for nid, _ in FLAGSHIP_ENTITIES}
@@ -460,23 +522,23 @@ def extract_csvs(zf: zipfile.ZipFile, nodes_csv: Path, edges_csv: Path) -> dict:
 
         # Emit flagship corporate entities first in exact order (#0..#5).
         for nid, expected_name in FLAGSHIP_ENTITIES:
-            row = flagship_rows.get(nid)
-            if row is None:
+            flagship_row = flagship_rows.get(nid)
+            if flagship_row is None:
                 print(f"[warn] flagship entity {nid} ({expected_name}) not found in archive", file=sys.stderr)
                 continue
             assigned = dense_idx
-            actual_name = clean_field(row.get("name")) or expected_name
+            actual_name = clean_field(flagship_row.get("name")) or expected_name
             if emit_node(
                 nid=nid,
                 label="Entity",
                 name=actual_name,
-                jurisdiction=row.get("jurisdiction_description") or row.get("jurisdiction") or "",
-                countries=row.get("countries") or "",
-                country_codes=row.get("country_codes") or "",
-                status=row.get("status") or "",
-                incorporation_date=row.get("incorporation_date") or "",
-                service_provider=row.get("service_provider") or "",
-                source_id=row.get("sourceID") or "",
+                jurisdiction=flagship_row.get("jurisdiction_description") or flagship_row.get("jurisdiction") or "",
+                countries=flagship_row.get("countries") or "",
+                country_codes=flagship_row.get("country_codes") or "",
+                status=flagship_row.get("status") or "",
+                incorporation_date=flagship_row.get("incorporation_date") or "",
+                service_provider=flagship_row.get("service_provider") or "",
+                source_id=flagship_row.get("sourceID") or "",
             ):
                 found_flagships[nid] = (assigned, actual_name)
 
@@ -587,8 +649,7 @@ def extract_csvs(zf: zipfile.ZipFile, nodes_csv: Path, edges_csv: Path) -> dict:
     parallel_collapsed = 0
     unknown_rel_types: Counter[str] = Counter()
 
-    # Map (u_id, v_id) -> [best_edge_type, roles_value (str or set[str]), start_date, end_date, source_id]
-    collapsed: dict[tuple[str, str], list] = {}
+    collapsed: dict[tuple[str, str], _CollapsedEdge] = {}
 
     with zf.open(rels_member) as raw:
         reader = csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8-sig", newline=""))
@@ -617,26 +678,26 @@ def extract_csvs(zf: zipfile.ZipFile, nodes_csv: Path, edges_csv: Path) -> dict:
             key = (u, v)
             existing = collapsed.get(key)
             if existing is None:
-                collapsed[key] = [et, link, start_date, end_date, source_id]
+                collapsed[key] = _CollapsedEdge(et, link, start_date, end_date, source_id)
             else:
                 parallel_collapsed += 1
-                if EDGE_TYPE_WEIGHTS[et] < EDGE_TYPE_WEIGHTS[existing[0]]:
-                    existing[0] = et
+                if EDGE_TYPE_WEIGHTS[et] < EDGE_TYPE_WEIGHTS[existing.edge_type]:
+                    existing.edge_type = et
                 if link:
-                    prev_roles = existing[1]
+                    prev_roles = existing.roles
                     if not prev_roles:
-                        existing[1] = link
+                        existing.roles = link
                     elif isinstance(prev_roles, str):
                         if link != prev_roles:
-                            existing[1] = {prev_roles, link}
+                            existing.roles = {prev_roles, link}
                     else:
                         prev_roles.add(link)
-                if start_date and (not existing[2] or start_date < existing[2]):
-                    existing[2] = start_date
-                if end_date and (not existing[3] or end_date > existing[3]):
-                    existing[3] = end_date
-                if source_id and not existing[4]:
-                    existing[4] = source_id
+                if start_date and (not existing.start_date or start_date < existing.start_date):
+                    existing.start_date = start_date
+                if end_date and (not existing.end_date or end_date > existing.end_date):
+                    existing.end_date = end_date
+                if source_id and not existing.source_id:
+                    existing.source_id = source_id
 
     if unknown_rel_types:
         print(f"[warn] unmapped raw rel_type values mapped to CONNECTED_TO: {dict(unknown_rel_types)}", file=sys.stderr)
@@ -646,21 +707,20 @@ def extract_csvs(zf: zipfile.ZipFile, nodes_csv: Path, edges_csv: Path) -> dict:
         writer = csv.writer(ef)
         writer.writerow(["src", "dst", "type", "roles", "start_date", "end_date", "source_id"])
         for (u, v), rec in collapsed.items():
-            et, roles_val, start_date, end_date, source_id = rec
-            if isinstance(roles_val, set):
-                roles_str = "; ".join(sorted(roles_val))
+            if isinstance(rec.roles, set):
+                roles_str = "; ".join(sorted(rec.roles))
             else:
-                roles_str = roles_val
-            edge_type_counts[et] += 1
+                roles_str = rec.roles
+            edge_type_counts[rec.edge_type] += 1
             writer.writerow(
                 [
                     f"{node_label[u]}:{u}",
                     f"{node_label[v]}:{v}",
-                    et,
+                    rec.edge_type,
                     roles_str,
-                    start_date,
-                    end_date,
-                    source_id,
+                    rec.start_date,
+                    rec.end_date,
+                    rec.source_id,
                 ]
             )
 
@@ -758,7 +818,7 @@ def main() -> int:
         print(f"[import] completed in {time.monotonic() - t_imp:.1f}s", flush=True)
 
         inspect_json_raw = run_cmd([args.rgraph, "inspect", str(snap_path), "--verify", "--json"], capture=True)
-        inspect_info = json.loads(inspect_json_raw)
+        inspect_info = cast(_InspectSummary, json.loads(inspect_json_raw))
         print(
             f"[verify] RGRAPH01 verified: {inspect_info.get('nodeCount', 0):,} nodes, "
             f"{inspect_info.get('edgeCount', 0):,} edges",
@@ -776,7 +836,7 @@ def main() -> int:
         # Checksums and optional gzip.
         snap_sha = sha256_file(snap_path)
         write_sha256(snap_path, snap_sha)
-        files_manifest: dict[str, dict] = {
+        files_manifest: dict[str, FileManifestEntry] = {
             snap_path.name: {
                 "sizeBytes": snap_path.stat().st_size,
                 "sha256": snap_sha,

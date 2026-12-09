@@ -37,7 +37,21 @@ arrow = ["pyarrow>=14.0"]
 numpy = ["numpy>=1.24"]
 networkx = ["networkx>=3.0"]
 all = ["pyarrow>=14.0", "numpy>=1.24", "networkx>=3.0"]
-dev = ["pytest>=8.0", "pyarrow>=14.0", "numpy>=1.24", "networkx>=3.0"]
+dev = ["pytest>=8.0", "mypy>=1.10", "pyarrow>=14.0", "numpy>=1.24", "networkx>=3.0"]
+
+[tool.mypy]
+strict = true
+warn_unreachable = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["pyarrow", "pyarrow.*", "numpy", "numpy.*", "networkx", "networkx.*"]
+ignore_missing_imports = true
+
+[tool.pyright]
+pythonVersion = "3.9"
+typeCheckingMode = "strict"
+include = ["python"]
 
 [tool.maturin]
 python-source = "python"

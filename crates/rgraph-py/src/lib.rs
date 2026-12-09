@@ -1,4 +1,4 @@
-//! PyO3 native extension module (`rgraph._rgraph`) over [`rgraph_core`].
+//! `PyO3` native extension module (`rgraph._rgraph`) over [`rgraph_core`].
 //!
 //! Releases the Python GIL (`py.detach`) during snapshot loading, warmup, serialization, and
 //! every graph traversal / analytics query so multi-threaded Python workloads run concurrently.
@@ -175,7 +175,7 @@ impl NativeSnapshot {
         node_codes = None,
         node_scores = None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn build_from_columns(
         py: Python<'_>,
         node_keys: Vec<String>,
@@ -868,6 +868,7 @@ impl NativeSnapshot {
 }
 
 #[pymodule]
+#[allow(clippy::used_underscore_items)]
 fn _rgraph(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", rgraph_core::VERSION)?;
     m.add_class::<NativeSnapshot>()?;

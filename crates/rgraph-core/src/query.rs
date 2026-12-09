@@ -19,6 +19,7 @@ use crate::yen::{self, Ranked, YenStats};
 /// admissible reverse A* [`Potential`] when `max_hops > 1` (configurable via [`Self::use_potential`]).
 /// When [`TemporalBounds`] or a [`HopTemplate`] is attached, dispatches to [`temporal::shortest_path`].
 #[derive(Debug, Clone, Copy)]
+#[must_use = "queries are lazy and do nothing unless .run() is called"]
 pub struct PairQuery<'a> {
     source: NodeId,
     target: NodeId,
@@ -31,7 +32,6 @@ pub struct PairQuery<'a> {
 }
 
 impl<'a> PairQuery<'a> {
-    #[must_use]
     pub const fn new(source: NodeId, target: NodeId) -> Self {
         Self {
             source,
@@ -45,37 +45,31 @@ impl<'a> PairQuery<'a> {
         }
     }
 
-    #[must_use]
     pub const fn max_hops(mut self, hops: u8) -> Self {
         self.max_hops = hops;
         self
     }
 
-    #[must_use]
     pub const fn cost_cap(mut self, cap: f64) -> Self {
         self.cost_cap = cap;
         self
     }
 
-    #[must_use]
     pub const fn use_potential(mut self, enabled: bool) -> Self {
         self.use_potential = enabled;
         self
     }
 
-    #[must_use]
     pub const fn temporal(mut self, bounds: TemporalBounds) -> Self {
         self.temporal = bounds;
         self
     }
 
-    #[must_use]
     pub const fn hop_template(mut self, template: &'a HopTemplate) -> Self {
         self.hop_template = Some(template);
         self
     }
 
-    #[must_use]
     pub const fn cancel(mut self, token: CancelToken<'a>) -> Self {
         self.cancel = token;
         self
@@ -138,6 +132,7 @@ impl<'a> PairQuery<'a> {
 
 /// Builder for Yen's *k*-shortest simple paths query.
 #[derive(Debug, Clone, Copy)]
+#[must_use = "queries are lazy and do nothing unless .run() is called"]
 pub struct YenQuery<'a, P: PathFilter + ?Sized = NoopPathFilter> {
     source: NodeId,
     target: NodeId,
@@ -152,7 +147,6 @@ pub struct YenQuery<'a, P: PathFilter + ?Sized = NoopPathFilter> {
 }
 
 impl YenQuery<'_, NoopPathFilter> {
-    #[must_use]
     pub const fn new(source: NodeId, target: NodeId, k: usize) -> Self {
         Self {
             source,
@@ -170,43 +164,36 @@ impl YenQuery<'_, NoopPathFilter> {
 }
 
 impl<'a, P: PathFilter + ?Sized> YenQuery<'a, P> {
-    #[must_use]
     pub const fn max_hops(mut self, hops: u8) -> Self {
         self.max_hops = hops;
         self
     }
 
-    #[must_use]
     pub const fn cost_cap(mut self, cap: f64) -> Self {
         self.cost_cap = cap;
         self
     }
 
-    #[must_use]
     pub const fn max_candidates(mut self, limit: usize) -> Self {
         self.max_candidates = limit;
         self
     }
 
-    #[must_use]
     pub const fn temporal(mut self, bounds: TemporalBounds) -> Self {
         self.temporal = bounds;
         self
     }
 
-    #[must_use]
     pub const fn hop_template(mut self, template: &'a HopTemplate) -> Self {
         self.hop_template = Some(template);
         self
     }
 
-    #[must_use]
     pub const fn cancel(mut self, token: CancelToken<'a>) -> Self {
         self.cancel = token;
         self
     }
 
-    #[must_use]
     pub const fn path_filter<Q: PathFilter + ?Sized>(self, filter: &'a Q) -> YenQuery<'a, Q> {
         YenQuery {
             source: self.source,
@@ -256,6 +243,7 @@ impl<'a, P: PathFilter + ?Sized> YenQuery<'a, P> {
 
 /// Builder for hop-bounded path enumeration (`shortest_only` or `[min_hops..=max_hops]` pattern).
 #[derive(Debug, Clone, Copy)]
+#[must_use = "queries are lazy and do nothing unless .run() is called"]
 pub struct EnumerateQuery<'a, P: PathFilter + ?Sized = NoopPathFilter> {
     source: NodeId,
     target: NodeId,
@@ -265,7 +253,6 @@ pub struct EnumerateQuery<'a, P: PathFilter + ?Sized = NoopPathFilter> {
 }
 
 impl EnumerateQuery<'_, NoopPathFilter> {
-    #[must_use]
     pub const fn new(source: NodeId, target: NodeId) -> Self {
         Self {
             source,
@@ -278,43 +265,36 @@ impl EnumerateQuery<'_, NoopPathFilter> {
 }
 
 impl<'a, P: PathFilter + ?Sized> EnumerateQuery<'a, P> {
-    #[must_use]
     pub const fn min_hops(mut self, hops: u8) -> Self {
         self.bounds.min_hops = hops;
         self
     }
 
-    #[must_use]
     pub const fn max_hops(mut self, hops: u8) -> Self {
         self.bounds.max_hops = hops;
         self
     }
 
-    #[must_use]
     pub const fn limit(mut self, limit: usize) -> Self {
         self.bounds.limit = limit;
         self
     }
 
-    #[must_use]
     pub const fn shortest_only(mut self, shortest: bool) -> Self {
         self.bounds.shortest_only = shortest;
         self
     }
 
-    #[must_use]
     pub const fn budget(mut self, budget: u64) -> Self {
         self.bounds.budget = budget;
         self
     }
 
-    #[must_use]
     pub const fn cancel(mut self, token: CancelToken<'a>) -> Self {
         self.cancel = token;
         self
     }
 
-    #[must_use]
     pub const fn path_filter<Q: PathFilter + ?Sized>(self, filter: &'a Q) -> EnumerateQuery<'a, Q> {
         EnumerateQuery { source: self.source, target: self.target, bounds: self.bounds, filter, cancel: self.cancel }
     }
@@ -328,6 +308,7 @@ impl<'a, P: PathFilter + ?Sized> EnumerateQuery<'a, P> {
 
 /// Builder for deterministic *k*-hop induced neighbourhood expansion.
 #[derive(Debug, Clone, Copy)]
+#[must_use = "queries are lazy and do nothing unless .run() is called"]
 pub struct ExpandQuery<'a> {
     source: NodeId,
     depth: u8,
@@ -336,24 +317,20 @@ pub struct ExpandQuery<'a> {
 }
 
 impl<'a> ExpandQuery<'a> {
-    #[must_use]
     pub const fn new(source: NodeId) -> Self {
         Self { source, depth: 2, limit: 200, cancel: CancelToken::none() }
     }
 
-    #[must_use]
     pub const fn depth(mut self, depth: u8) -> Self {
         self.depth = depth;
         self
     }
 
-    #[must_use]
     pub const fn limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
     }
 
-    #[must_use]
     pub const fn cancel(mut self, token: CancelToken<'a>) -> Self {
         self.cancel = token;
         self
@@ -368,6 +345,7 @@ impl<'a> ExpandQuery<'a> {
 
 /// Builder for bounded single-source shortest-path reachability (`analytics::reach`).
 #[derive(Debug, Clone, Copy)]
+#[must_use = "queries are lazy and do nothing unless .run() is called"]
 pub struct ReachQuery<'a> {
     source: NodeId,
     max_hops: u8,
@@ -377,30 +355,25 @@ pub struct ReachQuery<'a> {
 }
 
 impl<'a> ReachQuery<'a> {
-    #[must_use]
     pub const fn new(source: NodeId) -> Self {
         Self { source, max_hops: 7, cost_cap: 18.0, limit: 200, cancel: CancelToken::none() }
     }
 
-    #[must_use]
     pub const fn max_hops(mut self, hops: u8) -> Self {
         self.max_hops = hops;
         self
     }
 
-    #[must_use]
     pub const fn cost_cap(mut self, cap: f64) -> Self {
         self.cost_cap = cap;
         self
     }
 
-    #[must_use]
     pub const fn limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
     }
 
-    #[must_use]
     pub const fn cancel(mut self, token: CancelToken<'a>) -> Self {
         self.cancel = token;
         self
@@ -414,6 +387,7 @@ impl<'a> ReachQuery<'a> {
 
 /// Builder for multi-source bridge / meeting-point discovery (`analytics::meet`).
 #[derive(Debug, Clone, Copy)]
+#[must_use = "queries are lazy and do nothing unless .run() is called"]
 pub struct MeetQuery<'a> {
     seeds: &'a [NodeId],
     max_hops: u8,
@@ -424,36 +398,30 @@ pub struct MeetQuery<'a> {
 }
 
 impl<'a> MeetQuery<'a> {
-    #[must_use]
     pub const fn new(seeds: &'a [NodeId]) -> Self {
         Self { seeds, max_hops: 7, cost_cap: 18.0, min_seeds: 2, limit: 100, cancel: CancelToken::none() }
     }
 
-    #[must_use]
     pub const fn max_hops(mut self, hops: u8) -> Self {
         self.max_hops = hops;
         self
     }
 
-    #[must_use]
     pub const fn cost_cap(mut self, cap: f64) -> Self {
         self.cost_cap = cap;
         self
     }
 
-    #[must_use]
     pub const fn min_seeds(mut self, min_seeds: usize) -> Self {
         self.min_seeds = min_seeds;
         self
     }
 
-    #[must_use]
     pub const fn limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
     }
 
-    #[must_use]
     pub const fn cancel(mut self, token: CancelToken<'a>) -> Self {
         self.cancel = token;
         self
@@ -476,6 +444,7 @@ impl<'a> MeetQuery<'a> {
 
 /// Builder for bounded simple cycle detection (`analytics::cycles`).
 #[derive(Debug, Clone, Copy)]
+#[must_use = "queries are lazy and do nothing unless .run() is called"]
 pub struct CyclesQuery<'a> {
     seed: NodeId,
     min_hops: u8,
@@ -487,42 +456,35 @@ pub struct CyclesQuery<'a> {
 }
 
 impl<'a> CyclesQuery<'a> {
-    #[must_use]
     pub const fn new(seed: NodeId) -> Self {
         Self { seed, min_hops: 2, max_hops: 6, cost_cap: 18.0, limit: 50, budget: 0, cancel: CancelToken::none() }
     }
 
-    #[must_use]
     pub const fn min_hops(mut self, hops: u8) -> Self {
         self.min_hops = hops;
         self
     }
 
-    #[must_use]
     pub const fn max_hops(mut self, hops: u8) -> Self {
         self.max_hops = hops;
         self
     }
 
-    #[must_use]
     pub const fn cost_cap(mut self, cap: f64) -> Self {
         self.cost_cap = cap;
         self
     }
 
-    #[must_use]
     pub const fn limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
     }
 
-    #[must_use]
     pub const fn budget(mut self, budget: u64) -> Self {
         self.budget = budget;
         self
     }
 
-    #[must_use]
     pub const fn cancel(mut self, token: CancelToken<'a>) -> Self {
         self.cancel = token;
         self
@@ -546,6 +508,7 @@ impl<'a> CyclesQuery<'a> {
 
 /// Builder for Local Push Personalized `PageRank` (`analytics::ppr`).
 #[derive(Debug, Clone, Copy)]
+#[must_use = "queries are lazy and do nothing unless .run() is called"]
 pub struct PprQuery<'a> {
     seeds: &'a [NodeId],
     alpha: f64,
@@ -556,36 +519,30 @@ pub struct PprQuery<'a> {
 }
 
 impl<'a> PprQuery<'a> {
-    #[must_use]
     pub const fn new(seeds: &'a [NodeId]) -> Self {
         Self { seeds, alpha: 0.15, eps: 1e-4, max_pushes: 200_000, limit: 50, cancel: CancelToken::none() }
     }
 
-    #[must_use]
     pub const fn alpha(mut self, alpha: f64) -> Self {
         self.alpha = alpha;
         self
     }
 
-    #[must_use]
     pub const fn eps(mut self, eps: f64) -> Self {
         self.eps = eps;
         self
     }
 
-    #[must_use]
     pub const fn max_pushes(mut self, max_pushes: usize) -> Self {
         self.max_pushes = max_pushes;
         self
     }
 
-    #[must_use]
     pub const fn limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
     }
 
-    #[must_use]
     pub const fn cancel(mut self, token: CancelToken<'a>) -> Self {
         self.cancel = token;
         self

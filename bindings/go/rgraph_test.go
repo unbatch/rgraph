@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -55,10 +56,10 @@ func buildTestSnapshot(t *testing.T) string {
 	return outPath
 }
 
-func u8ptr(v uint8) *uint8       { return &v }
-func i64ptr(v int64) *int64      { return &v }
-func f64ptr(v float64) *float64  { return &v }
-func intptr(v int) *int          { return &v }
+func u8ptr(v uint8) *uint8      { return &v }
+func i64ptr(v int64) *int64     { return &v }
+func f64ptr(v float64) *float64 { return &v }
+func intptr(v int) *int         { return &v }
 
 func TestSnapshotEndToEnd(t *testing.T) {
 	snapPath := buildTestSnapshot(t)
@@ -708,5 +709,271 @@ func TestOpenOptionsHybridAndBoundedSearcherPool(t *testing.T) {
 	}); err == nil {
 		_ = bad.Close()
 		t.Fatalf("expected error for invalid VerifyMode")
+	}
+}
+
+func u32ptr(v uint32) *uint32   { return &v }
+func f32ptr(v float32) *float32 { return &v }
+
+func TestVerifyModeStringAndTypeAliasConstants(t *testing.T) {
+	cases := []struct {
+		mode rgraph.VerifyMode
+		want string
+	}{
+		{rgraph.VerifyStructural, "structural"},
+		{rgraph.VerifyFull, "full"},
+		{rgraph.VerifyHeaderOnly, "header_only"},
+		{rgraph.VerifyMode(42), "VerifyMode(42)"},
+	}
+	for _, tc := range cases {
+		if got := tc.mode.String(); got != tc.want {
+			t.Errorf("VerifyMode(%d).String() = %q, want %q", uint8(tc.mode), got, tc.want)
+		}
+	}
+
+	// Verify 100% type-alias compatibility with plain string / map[string]any.
+	var d string = rgraph.DirectionSchemaReverse
+	var sc string = rgraph.HotColScopeArc
+	var ty string = rgraph.HotColTypeF64
+	var attrs map[string]any = rgraph.Attrs{"k": "v"}
+	if d != "schema_reverse" || sc != "arc" || ty != "f64" || attrs["k"] != "v" {
+		t.Fatalf("unexpected constant values: d=%q sc=%q ty=%q attrs=%v", d, sc, ty, attrs)
+	}
+}
+
+func TestNamedHotPredicateConstructorsAndJSON(t *testing.T) {
+	// 1. i64 range including explicit zero bound and nil max.
+	pI64 := rgraph.NamedI64Range("ts", rgraph.HotColScopeArc, i64ptr(0), nil)
+	raw, err := json.Marshal(pI64)
+	if err != nil {
+		t.Fatalf("Marshal NamedI64Range: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("Unmarshal NamedI64Range: %v", err)
+	}
+	if m["name"] != "ts" || m["scope"] != "arc" || m["type"] != "i64" {
+		t.Fatalf("unexpected NamedI64Range header: %s", raw)
+	}
+	if v, ok := m["min"]; !ok || v != float64(0) {
+		t.Fatalf("expected explicit min=0 to be preserved, got %s", raw)
+	}
+	if _, ok := m["max"]; ok {
+		t.Fatalf("expected nil max to be omitted, got %s", raw)
+	}
+	if _, ok := m["in"]; ok {
+		t.Fatalf("expected nil in to be omitted, got %s", raw)
+	}
+
+	// 2. u32 range with min & max.
+	pU32 := rgraph.NamedU32Range("tier", rgraph.HotColScopeNode, u32ptr(1), u32ptr(5))
+	raw, err = json.Marshal(pU32)
+	if err != nil {
+		t.Fatalf("Marshal NamedU32Range: %v", err)
+	}
+	if string(raw) != `{"name":"tier","scope":"node","type":"u32","min":1,"max":5}` {
+		t.Fatalf("unexpected NamedU32Range JSON: %s", raw)
+	}
+
+	// 3. u32 in: non-empty values, defensive copy, and empty fail-closed slice.
+	src := []uint32{10, 20}
+	pIn := rgraph.NamedU32In("code", rgraph.HotColScopeNode, src...)
+	src[0] = 999
+	raw, err = json.Marshal(pIn)
+	if err != nil {
+		t.Fatalf("Marshal NamedU32In: %v", err)
+	}
+	if string(raw) != `{"name":"code","scope":"node","type":"u32","in":[10,20]}` {
+		t.Fatalf("unexpected NamedU32In JSON: %s", raw)
+	}
+
+	pInEmpty := rgraph.NamedU32In("code", rgraph.HotColScopeNode)
+	raw, err = json.Marshal(pInEmpty)
+	if err != nil {
+		t.Fatalf("Marshal empty NamedU32In: %v", err)
+	}
+	if string(raw) != `{"name":"code","scope":"node","type":"u32","in":[]}` {
+		t.Fatalf("expected empty NamedU32In to serialize as in:[], got %s", raw)
+	}
+
+	// 4. f32 range with negative min and zero max.
+	pF32 := rgraph.NamedF32Range("risk", rgraph.HotColScopeNode, f32ptr(-1.5), f32ptr(0.0))
+	raw, err = json.Marshal(pF32)
+	if err != nil {
+		t.Fatalf("Marshal NamedF32Range: %v", err)
+	}
+	if string(raw) != `{"name":"risk","scope":"node","type":"f32","min":-1.5,"max":0}` {
+		t.Fatalf("unexpected NamedF32Range JSON: %s", raw)
+	}
+
+	// 5. f64 range with nil min and positive max.
+	pF64 := rgraph.NamedF64Range("fee", rgraph.HotColScopeEdge, nil, f64ptr(12.25))
+	raw, err = json.Marshal(pF64)
+	if err != nil {
+		t.Fatalf("Marshal NamedF64Range: %v", err)
+	}
+	if string(raw) != `{"name":"fee","scope":"edge","type":"f64","max":12.25}` {
+		t.Fatalf("unexpected NamedF64Range JSON: %s", raw)
+	}
+
+	// 6. End-to-end FFI dispatch with all 5 typed constructors + Direction constant + Attr* helpers on FFI results.
+	snapPath := buildTestSnapshot(t)
+	snap, err := rgraph.OpenSnapshot(snapPath, true)
+	if err != nil {
+		t.Fatalf("OpenSnapshot: %v", err)
+	}
+	defer func() { _ = snap.Close() }()
+
+	alice, _, _ := snap.ResolveRef("p_alice")
+	carol, _, _ := snap.ResolveRef("p_carol")
+	ctx := context.Background()
+
+	// All 5 typed constructors serialize cleanly through encodeOpts -> rgraph-ffi (fail-closed on missing hot cols).
+	for _, pred := range []rgraph.NamedHotPredicate{
+		rgraph.NamedI64Range("missing_i64", rgraph.HotColScopeArc, i64ptr(0), i64ptr(100)),
+		rgraph.NamedU32Range("missing_u32", rgraph.HotColScopeNode, u32ptr(1), u32ptr(5)),
+		rgraph.NamedU32In("missing_in_empty", rgraph.HotColScopeNode),
+		rgraph.NamedF32Range("missing_f32", rgraph.HotColScopeNode, f32ptr(0.0), f32ptr(1.0)),
+		rgraph.NamedF64Range("missing_f64", rgraph.HotColScopeEdge, nil, f64ptr(99.5)),
+	} {
+		res, err := snap.Pair(ctx, alice, carol, &rgraph.QueryOptions{
+			Direction:       rgraph.DirectionUndirected,
+			NamedPredicates: []rgraph.NamedHotPredicate{pred},
+		})
+		if err != nil {
+			t.Fatalf("Pair with typed constructor %+v failed: %v", pred, err)
+		}
+		if res.Found {
+			t.Fatalf("expected fail-closed Found=false for %+v", pred)
+		}
+	}
+
+	// Verify typed Attr* helpers directly on FFI-hydrated Node and Edge structs.
+	pairRes, err := snap.Pair(ctx, alice, carol, &rgraph.QueryOptions{
+		Direction:    rgraph.DirectionUndirected,
+		IncludeAttrs: true,
+	})
+	if err != nil || !pairRes.Found || pairRes.Path == nil || len(pairRes.Path.Nodes) == 0 || len(pairRes.Path.Edges) == 0 {
+		t.Fatalf("unexpected Pair result: res=%+v err=%v", pairRes, err)
+	}
+	if country, ok := pairRes.Path.Nodes[0].AttrString("country"); !ok || country != "US" {
+		t.Fatalf("FFI Node.AttrString(country) = (%q, %v), want (\"US\", true)", country, ok)
+	}
+}
+
+func TestNodeAndEdgeTypedAttrHelpers(t *testing.T) {
+	// 1. JSON-unmarshaled Node (all JSON numbers arrive as float64).
+	var node rgraph.Node
+	nodeJSON := `{"id":1,"label":"Person","key":"p1","name":"Alice","degree":3,"attrs":{"country":"US","age":42,"neg":-7,"score":98.5,"active":true,"nilVal":null}}`
+	if err := json.Unmarshal([]byte(nodeJSON), &node); err != nil {
+		t.Fatalf("Unmarshal Node: %v", err)
+	}
+
+	if s, ok := node.AttrString("country"); !ok || s != "US" {
+		t.Fatalf("Node.AttrString(country) = (%q, %v), want (\"US\", true)", s, ok)
+	}
+	if _, ok := node.AttrString("age"); ok {
+		t.Fatalf("expected Node.AttrString(age) to return false")
+	}
+	if _, ok := node.AttrString("missing"); ok {
+		t.Fatalf("expected Node.AttrString(missing) to return false")
+	}
+
+	if v, ok := node.AttrInt("age"); !ok || v != 42 {
+		t.Fatalf("Node.AttrInt(age) = (%d, %v), want (42, true)", v, ok)
+	}
+	if v, ok := node.AttrInt("neg"); !ok || v != -7 {
+		t.Fatalf("Node.AttrInt(neg) = (%d, %v), want (-7, true)", v, ok)
+	}
+	if _, ok := node.AttrInt("score"); ok {
+		t.Fatalf("expected fractional float score=98.5 to fail AttrInt")
+	}
+	if _, ok := node.AttrInt("nilVal"); ok {
+		t.Fatalf("expected null value to fail AttrInt")
+	}
+
+	if v, ok := node.AttrFloat("score"); !ok || v != 98.5 {
+		t.Fatalf("Node.AttrFloat(score) = (%v, %v), want (98.5, true)", v, ok)
+	}
+	if v, ok := node.AttrFloat("age"); !ok || v != 42.0 {
+		t.Fatalf("Node.AttrFloat(age) = (%v, %v), want (42, true)", v, ok)
+	}
+	if _, ok := node.AttrFloat("country"); ok {
+		t.Fatalf("expected string to fail AttrFloat")
+	}
+
+	if b, ok := node.AttrBool("active"); !ok || !b {
+		t.Fatalf("Node.AttrBool(active) = (%v, %v), want (true, true)", b, ok)
+	}
+	if _, ok := node.AttrBool("age"); ok {
+		t.Fatalf("expected number to fail AttrBool")
+	}
+
+	// 2. Edge helpers + native Go numeric edge cases (overflow, NaN, Inf, json.Number, nil map).
+	edge := rgraph.Edge{
+		From: 1,
+		To:   2,
+		Type: "PAYS",
+		Attrs: rgraph.Attrs{
+			"currency":  "USD",
+			"count":     int64(100),
+			"u32":       uint32(7),
+			"f32":       float32(2.5),
+			"jsonNum":   json.Number("12345"),
+			"jsonFloat": json.Number("12.75"),
+			"nan":       math.NaN(),
+			"posInf":    math.Inf(1),
+			"negInf":    math.Inf(-1),
+			"overflowF": float64(1 << 63),
+			"minInt64F": -float64(1 << 63),
+			"overflowU": uint64(math.MaxUint64),
+			"verified":  false,
+		},
+	}
+
+	if s, ok := edge.AttrString("currency"); !ok || s != "USD" {
+		t.Fatalf("Edge.AttrString(currency) = (%q, %v)", s, ok)
+	}
+	if v, ok := edge.AttrInt("count"); !ok || v != 100 {
+		t.Fatalf("Edge.AttrInt(count) = (%d, %v)", v, ok)
+	}
+	if v, ok := edge.AttrInt("u32"); !ok || v != 7 {
+		t.Fatalf("Edge.AttrInt(u32) = (%d, %v)", v, ok)
+	}
+	if v, ok := edge.AttrInt("jsonNum"); !ok || v != 12345 {
+		t.Fatalf("Edge.AttrInt(jsonNum) = (%d, %v)", v, ok)
+	}
+	if v, ok := edge.AttrInt("minInt64F"); !ok || v != math.MinInt64 {
+		t.Fatalf("Edge.AttrInt(minInt64F) = (%d, %v), want (%d, true)", v, ok, int64(math.MinInt64))
+	}
+	for _, badKey := range []string{"f32", "jsonFloat", "nan", "posInf", "negInf", "overflowF", "overflowU", "currency"} {
+		if v, ok := edge.AttrInt(badKey); ok {
+			t.Errorf("Edge.AttrInt(%q) unexpectedly succeeded with %d", badKey, v)
+		}
+	}
+	if v, ok := edge.AttrFloat("f32"); !ok || v != 2.5 {
+		t.Fatalf("Edge.AttrFloat(f32) = (%v, %v)", v, ok)
+	}
+	if v, ok := edge.AttrFloat("jsonFloat"); !ok || v != 12.75 {
+		t.Fatalf("Edge.AttrFloat(jsonFloat) = (%v, %v)", v, ok)
+	}
+	if b, ok := edge.AttrBool("verified"); !ok || b {
+		t.Fatalf("Edge.AttrBool(verified) = (%v, %v), want (false, true)", b, ok)
+	}
+
+	// Nil Attrs maps must safely return zero, false without panicking.
+	var emptyNode rgraph.Node
+	var emptyEdge rgraph.Edge
+	if _, ok := emptyNode.AttrString("x"); ok {
+		t.Fatalf("nil Node.Attrs AttrString should be false")
+	}
+	if _, ok := emptyNode.AttrInt("x"); ok {
+		t.Fatalf("nil Node.Attrs AttrInt should be false")
+	}
+	if _, ok := emptyEdge.AttrFloat("x"); ok {
+		t.Fatalf("nil Edge.Attrs AttrFloat should be false")
+	}
+	if _, ok := emptyEdge.AttrBool("x"); ok {
+		t.Fatalf("nil Edge.Attrs AttrBool should be false")
 	}
 }

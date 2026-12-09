@@ -15,11 +15,12 @@ import argparse
 import re
 import sys
 from pathlib import Path
+from typing import Final
 
-WORKSPACE_CARGO_TOML = Path("Cargo.toml")
-PY_CARGO_TOML = Path("crates/rgraph-py/Cargo.toml")
-PY_PYPROJECT_TOML = Path("crates/rgraph-py/pyproject.toml")
-CHANGELOG_MD = Path("CHANGELOG.md")
+WORKSPACE_CARGO_TOML: Final[Path] = Path("Cargo.toml")
+PY_CARGO_TOML: Final[Path] = Path("crates/rgraph-py/Cargo.toml")
+PY_PYPROJECT_TOML: Final[Path] = Path("crates/rgraph-py/pyproject.toml")
+CHANGELOG_MD: Final[Path] = Path("CHANGELOG.md")
 
 
 def read_toml_section_value(path: Path, section: str, key: str) -> str | None:
@@ -115,18 +116,22 @@ def main() -> int:
     parser.add_argument("--sums", type=Path, default=None, help="Path to combined SHA256SUMS file")
     parser.add_argument("--out", type=Path, default=None, help="Write generated Markdown release notes to this path")
     args = parser.parse_args()
+    tag: str = str(args.tag)
+    verify: bool = bool(args.verify)
+    sums_path: Path | None = args.sums
+    out_path: Path | None = args.out
 
-    version = verify_tag_versions(args.tag)
+    version = verify_tag_versions(tag)
     changelog_body = extract_changelog_section(CHANGELOG_MD, version)
-    if args.verify and not changelog_body:
+    if verify and not changelog_body:
         raise RuntimeError(f"no section for [{version}] found in {CHANGELOG_MD}")
 
-    notes = build_release_notes(args.tag, version, args.sums)
-    if args.out is not None:
-        args.out.write_text(notes, encoding="utf-8")
-        print(f"Wrote release notes for {args.tag} -> {args.out}", flush=True)
+    notes = build_release_notes(tag, version, sums_path)
+    if out_path is not None:
+        out_path.write_text(notes, encoding="utf-8")
+        print(f"Wrote release notes for {tag} -> {out_path}", flush=True)
     else:
-        print(f"OK: tag={args.tag} matches all manifests (CHANGELOG section: {len(changelog_body)} chars)", flush=True)
+        print(f"OK: tag={tag} matches all manifests (CHANGELOG section: {len(changelog_body)} chars)", flush=True)
     return 0
 
 

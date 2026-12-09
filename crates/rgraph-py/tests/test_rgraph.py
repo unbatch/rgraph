@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Mapping
 
 import networkx as nx
 import numpy as np
@@ -63,6 +64,7 @@ def test_arrow_roundtrip_queries_and_helpers(tmp_path: Path) -> None:
 
     pair = from_mem.pair("p_alice", "p_carol", max_hops=4, cost_cap=10.0)
     assert pair["found"] is True
+    assert pair["path"] is not None
     assert pair["path"]["hops"] == 2
 
     yens = from_mem.yens("p_alice", "p_carol", k=2, max_hops=4, cost_cap=10.0)
@@ -138,7 +140,7 @@ def test_edge_cases_empty_pair_pandas_arrow_stream_and_invalid_refs() -> None:
 
     # Reject bool and negative node IDs cleanly.
     with pytest.raises(TypeError):
-        snap.node(True)  # type: ignore[arg-type]
+        snap.node(True)
     with pytest.raises(ValueError):
         snap.node(-1)
 
@@ -147,7 +149,7 @@ def test_edge_cases_empty_pair_pandas_arrow_stream_and_invalid_refs() -> None:
         def __init__(self, cols: dict[str, list[object]]) -> None:
             self._cols = cols
 
-        def to_dict(self, orient: str = "dict") -> dict[str, object]:
+        def to_dict(self, orient: str = "dict") -> Mapping[str, object]:
             if orient == "list":
                 return dict(self._cols)
             return {k: dict(enumerate(v)) for k, v in self._cols.items()}
@@ -206,6 +208,7 @@ def test_v04_parity_predicate_temporal_hop_template_and_delta() -> None:
         ),
     )
     assert pred_ok["found"] is True
+    assert pred_ok["path"] is not None
     assert pred_ok["path"]["hops"] == 3
 
     pred_blocked = snap.pair("p0", "p3", predicate=rgraph.EdgePredicate(min_amount=1000.0))
@@ -219,6 +222,7 @@ def test_v04_parity_predicate_temporal_hop_template_and_delta() -> None:
         temporal=rgraph.TemporalBounds(monotonic=True, max_gap=150),
     )
     assert temp_ok["found"] is True
+    assert temp_ok["path"] is not None
     assert temp_ok["path"]["hops"] == 3
 
     temp_blocked = snap.pair(
@@ -242,6 +246,7 @@ def test_v04_parity_predicate_temporal_hop_template_and_delta() -> None:
         ),
     )
     assert tpl_stages["found"] is True
+    assert tpl_stages["path"] is not None
     assert tpl_stages["path"]["hops"] == 3
 
     tpl_str = snap.pair("p0", "p3", hop_template="OWNS:Org,PAYS:Org,OWNS:Person")
@@ -258,6 +263,7 @@ def test_v04_parity_predicate_temporal_hop_template_and_delta() -> None:
     )
     res_eph = snap.pair("p0", "p3", include_attrs=True, delta=ephemeral)
     assert res_eph["found"] is True
+    assert res_eph["path"] is not None
     assert res_eph["path"]["hops"] == 1
     assert res_eph["path"]["nodes"][0]["attrs"]["tier"] == "ephemeral"
     # Base snapshot overlay remains empty after per-query delta.
@@ -276,6 +282,7 @@ def test_v04_parity_predicate_temporal_hop_template_and_delta() -> None:
 
     res_live = snap.pair("p0", "p3", include_attrs=True)
     assert res_live["found"] is True
+    assert res_live["path"] is not None
     assert res_live["path"]["hops"] == 1
     assert res_live["path"]["nodes"][0]["attrs"]["tier"] == "vip"
 
@@ -335,7 +342,7 @@ def test_v04_parity_predicate_temporal_hop_template_and_delta() -> None:
             "p0",
             "p3",
             predicate=rgraph.EdgePredicate(
-                named=[rgraph.NamedHotPredicate(name="fee", scope="graph", col_type="f64", min_val=1.0)]
+                named=[rgraph.NamedHotPredicate(name="fee", scope="graph", col_type="f64", min_val=1.0)]  # type: ignore[arg-type]
             ),
         )
     with pytest.raises(ValueError):
@@ -352,17 +359,18 @@ def test_v04_parity_predicate_temporal_hop_template_and_delta() -> None:
         )
 
 
-def test_milestone_1c_verify_mode_warm_hybrid_and_searcher_controls(tmp_path):
+def test_milestone_1c_verify_mode_warm_hybrid_and_searcher_controls(tmp_path: Path) -> None:
     snap = rgraph.from_arrow(
         {"key": ["a", "b", "c"], "label": ["Person", "Person", "Person"]},
         {"src": ["a", "b"], "dst": ["b", "c"], "type": ["KNOWS", "KNOWS"]},
     )
     path = tmp_path / "m1c.rgraph"
-    snap.save(str(path))
+    snap.save(path)
     raw = snap.to_bytes()
 
-    for mode in ("structural", "full", "header_only"):
-        s_disk = rgraph.Snapshot.open(str(path), verify_mode=mode, max_dense_bytes=1024 * 1024)
+    modes: tuple[rgraph.VerifyMode, ...] = ("structural", "full", "header_only")
+    for mode in modes:
+        s_disk = rgraph.Snapshot.open(path, verify_mode=mode, max_dense_bytes=1024 * 1024)
         s_disk.warm_hybrid()
         assert s_disk.pair("a", "c")["found"] is True
         s_disk.clear_searchers()
@@ -373,22 +381,46 @@ def test_milestone_1c_verify_mode_warm_hybrid_and_searcher_controls(tmp_path):
         s_mem.clear_searchers()
 
     with pytest.raises(ValueError):
-        rgraph.Snapshot.open(str(path), verify_mode="invalid")
+        rgraph.Snapshot.open(str(path), verify_mode="invalid")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         rgraph.Snapshot.open(str(path), verify=True, verify_mode="header_only")
     with pytest.raises(ValueError):
-        rgraph.Snapshot.from_bytes(raw, verify_mode="invalid")
+        rgraph.Snapshot.from_bytes(raw, verify_mode="invalid")  # type: ignore[arg-type]
     with pytest.raises(TypeError):
-        rgraph.Snapshot.open(str(path), max_dense_bytes=True)  # type: ignore[arg-type]
+        rgraph.Snapshot.open(str(path), max_dense_bytes=True)
     with pytest.raises(ValueError):
         rgraph.Snapshot.open(str(path), max_dense_bytes=-1)
     with pytest.raises(TypeError):
-        rgraph.Snapshot.from_bytes(raw, max_dense_bytes=False)  # type: ignore[arg-type]
+        rgraph.Snapshot.from_bytes(raw, max_dense_bytes=False)
     with pytest.raises(ValueError):
         rgraph.Snapshot.from_bytes(raw, max_dense_bytes=-16)
     s_zero = rgraph.Snapshot.open(str(path), max_dense_bytes=0)
     assert s_zero.pair("a", "c")["found"] is True
     s_zero.clear_searchers()
+
+
+def test_public_type_exports() -> None:
+    expected = (
+        "NodeRef",
+        "VerifyMode",
+        "DirectionName",
+        "HotColScope",
+        "HotColType",
+        "PairResultDict",
+        "YenResultDict",
+        "ExpandResultDict",
+        "ReachResultDict",
+        "MeetResultDict",
+        "CyclesResultDict",
+        "PprResultDict",
+        "ComponentsResultDict",
+        "SchemaDict",
+        "SnapshotInfoDict",
+        "DeltaStatsDict",
+    )
+    for name in expected:
+        assert hasattr(rgraph, name), f"missing public type export {name}"
+        assert name in rgraph.__all__, f"{name} missing from rgraph.__all__"
 
 
 
