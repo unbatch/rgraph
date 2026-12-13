@@ -182,7 +182,7 @@ fn cli_full_workflow_generate_import_query_cross_refresh_and_validation() {
 
     let missing_args = Command::new(rgraph_bin()).args(["path"]).output().expect("run missing args");
     assert_eq!(missing_args.status.code(), Some(2));
-    assert!(!missing_args.stderr.is_empty());
+    assert_ne!(missing_args.stderr, b"");
 
     // 8. Edge-list-only import, `node`, DOT/Mermaid export, inline cross, and reach/meet/cycles/ppr
     let edges_only_csv = dir.join("edges_only.csv");

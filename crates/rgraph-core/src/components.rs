@@ -61,6 +61,7 @@ impl Components {
 
     /// Total number of connected components (including isolated nodes).
     #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "root slice length is node_count <= u32::MAX")]
     pub fn count(&self) -> usize {
         self.root.iter().enumerate().filter(|&(i, &r)| i as NodeId == r).count()
     }
@@ -68,6 +69,7 @@ impl Components {
     /// Top `top` largest components as `(representative_node, size)`, sorted descending by size.
     /// Uses a bounded min-heap of size `top` (`O(N log top)`) instead of sorting all roots.
     #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "root slice length is node_count <= u32::MAX")]
     pub fn largest(&self, top: usize) -> Vec<(NodeId, u32)> {
         if top == 0 {
             return Vec::new();
@@ -95,6 +97,7 @@ impl Components {
 
     /// Number of isolated nodes (component size == 1).
     #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "root slice length is node_count <= u32::MAX")]
     pub fn isolated(&self) -> u64 {
         self.root.iter().enumerate().filter(|&(i, &r)| i as NodeId == r && self.size[i] == 1).count() as u64
     }
@@ -153,6 +156,7 @@ pub fn compute_summary_view<F: HopFilter>(
     Some(summarize_compressed_parents(parent, top_k))
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "parent vector length is node_count <= u32::MAX")]
 fn summarize_compressed_parents(mut parent: Vec<NodeId>, top_k: usize) -> ComponentSummary {
     let n = parent.len();
     if n == 0 {
@@ -260,6 +264,10 @@ pub fn compute_with_cancel<F: HopFilter>(gv: View<'_, F>, cancel: CancelToken<'_
 
 #[cfg(not(target_family = "wasm"))]
 #[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "node IDs are validated <= u32::MAX and CSR arc offsets fit in usize"
+)]
 fn compute_parent_parallel<F: HopFilter>(
     gv: View<'_, F>,
     allowed_mask: u64,
@@ -717,6 +725,10 @@ fn sample_frequent_component(parent: &[AtomicU32], n: usize) -> Option<NodeId> {
 }
 
 #[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "node IDs are validated <= u32::MAX and CSR arc offsets fit in usize"
+)]
 fn compute_parent_serial<F: HopFilter>(
     gv: View<'_, F>,
     allowed_mask: u64,
@@ -924,6 +936,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::many_single_char_names, reason = "concise graph test bindings (s, l, e, n, i, g)")]
     fn parallel_afforest_matches_serial_on_large_graph() {
         // Exercise the parallel Afforest path (n >= 65_536) with multiple components + giant cluster.
         let mut s = Schema::new(0.0);
@@ -951,6 +964,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::many_single_char_names, reason = "concise graph test bindings (s, l, e, n, i, g)")]
     fn parallel_afforest_with_delta_tombstones_and_bridges_matches_serial() {
         use crate::delta::{DeltaEdge, DeltaOverlay};
 
@@ -1058,6 +1072,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::many_single_char_names, reason = "concise graph test bindings (s, l, n, u, v, m)")]
     fn compute_summary_matches_compute_bit_for_bit_on_random_disconnected_and_large_graphs() {
         let mut s = Schema::new(0.0);
         let l = s.add_label("N", false).unwrap();
@@ -1078,7 +1093,7 @@ mod tests {
         assert_eq!(sum_iso.largest, vec![(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]);
 
         // 3. Deterministic pseudo-random multi-type graph with ties and disconnected clusters.
-        let n = 5_000usize;
+        let n = 5_000u32;
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next_u32 = || -> u32 {
             state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -1086,12 +1101,12 @@ mod tests {
         };
         let mut edges = Vec::new();
         for _ in 0..4_000 {
-            let u = next_u32() % (n as u32);
-            let v = next_u32() % (n as u32);
+            let u = next_u32() % n;
+            let v = next_u32() % n;
             let et = if (next_u32() & 1) == 0 { e0 } else { e1 };
             edges.push((u, v, et, None));
         }
-        let g_rand = build_csr(&s, n, vec![l; n], &edges, None);
+        let g_rand = build_csr(&s, n as usize, vec![l; n as usize], &edges, None);
         for mask in [None, Some(1u64 << e0), Some(1u64 << e1)] {
             let m = mask.unwrap_or_else(|| s.all_edge_types_mask());
             let full = compute(g_rand.view(m, u32::MAX, Direction::Undirected));

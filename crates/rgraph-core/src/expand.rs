@@ -210,10 +210,9 @@ fn induced_edges<F: HopFilter>(
     let mut allowed_codes_len = 0usize;
     if sorted_csr {
         let mask = gv.allowed_types();
-        let et_count = g.edge_type_count();
-        for t in 0..et_count {
-            if (mask & (1u64 << t)) != 0 {
-                let tid = t as EdgeTypeId;
+        let et_count = u8::try_from(g.edge_type_count()).unwrap_or(64);
+        for tid in 0..et_count {
+            if (mask & (1u64 << tid)) != 0 {
                 allowed_codes[allowed_codes_len] = arc_code(tid, false);
                 allowed_codes_len += 1;
                 allowed_codes[allowed_codes_len] = arc_code(tid, true);
@@ -383,6 +382,7 @@ mod tests {
     use crate::schema::{Direction, Schema};
 
     #[test]
+    #[expect(clippy::many_single_char_names, reason = "concise graph test bindings (s, l, e, g, n, t)")]
     fn induced_edges_and_hub_holding() {
         let mut s = Schema::new(0.0);
         let l = s.add_label("Node", false).unwrap();
@@ -417,6 +417,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::many_single_char_names, reason = "concise graph test bindings (s, l, e, g, n)")]
     fn directed_expand_respects_direction() {
         let mut s = Schema::new(0.0);
         let l = s.add_label("Node", false).unwrap();
@@ -429,6 +430,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::many_single_char_names, reason = "concise graph test bindings (s, l, n, a, b, u, v, w)")]
     fn sorted_binary_probe_matches_linear_scan_on_multi_hub_and_random_graphs() {
         #[derive(Clone, Copy)]
         struct MinWeightFilter(f32);
@@ -503,17 +505,22 @@ mod tests {
         };
 
         for _ in 0..40 {
-            let nodes_n = 60usize;
+            let nodes_n = 60u32;
+            let nodes_n_u64 = u64::from(nodes_n);
             let mut rand_edges = Vec::new();
             for _ in 0..450 {
-                let u = (next_u64() % nodes_n as u64) as u32;
-                let v = (next_u64() % nodes_n as u64) as u32;
-                let et = (next_u64() % 3) as u8;
-                let w = if next_u64() & 1 == 0 { Some(((next_u64() % 20) + 1) as f32 * 0.25) } else { None };
+                let u = u32::try_from(next_u64() % nodes_n_u64).unwrap();
+                let v = u32::try_from(next_u64() % nodes_n_u64).unwrap();
+                let et = u8::try_from(next_u64() % 3).unwrap();
+                let w = if next_u64() & 1 == 0 {
+                    Some(f32::from(u8::try_from((next_u64() % 20) + 1).unwrap()) * 0.25)
+                } else {
+                    None
+                };
                 rand_edges.push((u, v, et, w));
             }
-            let gs = build_csr(&s, nodes_n, vec![l; nodes_n], &rand_edges, None);
-            let mut gl = build_csr(&s, nodes_n, vec![l; nodes_n], &rand_edges, None);
+            let gs = build_csr(&s, nodes_n as usize, vec![l; nodes_n as usize], &rand_edges, None);
+            let mut gl = build_csr(&s, nodes_n as usize, vec![l; nodes_n as usize], &rand_edges, None);
             gl.set_sorted_csr_for_test(false);
 
             let filter = MinWeightFilter(1.5);
@@ -524,7 +531,7 @@ mod tests {
                 _ => Direction::Schema,
             };
             let mask = (next_u64() & 0b111).max(1);
-            let src = (next_u64() % nodes_n as u64) as u32;
+            let src = u32::try_from(next_u64() % nodes_n_u64).unwrap();
             let a = neighbourhood(gs.view(mask, 1000, dir).with_filter(filter), src, 2, 12);
             let b = neighbourhood(gl.view(mask, 1000, dir).with_filter(filter), src, 2, 12);
             assert_eq!(a.nodes, b.nodes);

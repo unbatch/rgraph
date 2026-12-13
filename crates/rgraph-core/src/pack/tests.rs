@@ -83,7 +83,7 @@ fn corrupted_byte_detected_by_checksum() {
 
 fn header_dir_start(bytes: &[u8]) -> usize {
     let dataset_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
-    align_up((HEADER_FIXED_BYTES + dataset_len) as u64, 8) as usize
+    usize::try_from(align_up((HEADER_FIXED_BYTES + dataset_len) as u64, 8)).unwrap()
 }
 
 fn recompute_header_checksum(bytes: &mut [u8]) {
@@ -149,17 +149,17 @@ fn unknown_optional_section_skipped_and_unknown_required_rejected() {
     let old_count = u32::from_le_bytes(orig[36..40].try_into().unwrap()) as usize;
     let old_dir_end = dir_start + old_count * DIR_ENTRY_BYTES;
     let old_meta_end = old_dir_end + 8;
-    let old_data_start = align_up(old_meta_end as u64, SECTION_ALIGN) as usize;
+    let old_data_start = usize::try_from(align_up(old_meta_end as u64, SECTION_ALIGN)).unwrap();
     let new_count = old_count + 1;
     let new_dir_end = dir_start + new_count * DIR_ENTRY_BYTES;
     let new_meta_end = new_dir_end + 8;
-    let new_data_start = align_up(new_meta_end as u64, SECTION_ALIGN) as usize;
+    let new_data_start = usize::try_from(align_up(new_meta_end as u64, SECTION_ALIGN)).unwrap();
     let delta = (new_data_start - old_data_start) as u64;
 
     let build_with_unknown = |flags: u64| -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&orig[..dir_start]);
-        out[36..40].copy_from_slice(&(new_count as u32).to_le_bytes());
+        out[36..40].copy_from_slice(&u32::try_from(new_count).unwrap().to_le_bytes());
         // Shift existing directory offsets by `delta`.
         for i in 0..old_count {
             let base = dir_start + i * DIR_ENTRY_BYTES;
@@ -241,8 +241,9 @@ fn inspect_verify_detects_structural_corruption_even_with_valid_checksum() {
         let base = dir_start + i * DIR_ENTRY_BYTES;
         let raw_kind = u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap());
         if raw_kind == SectionKind::CsrAdj as u32 {
-            let offset = u64::from_le_bytes(bytes[base + 8..base + 16].try_into().unwrap()) as usize;
-            let elem_len = u64::from_le_bytes(bytes[base + 16..base + 24].try_into().unwrap()) as usize;
+            let offset = usize::try_from(u64::from_le_bytes(bytes[base + 8..base + 16].try_into().unwrap())).unwrap();
+            let elem_len =
+                usize::try_from(u64::from_le_bytes(bytes[base + 16..base + 24].try_into().unwrap())).unwrap();
             let byte_len = elem_len * 4;
             // Corrupt first neighbor node id to out-of-bounds 999, then fix its checksum!
             bytes[offset..offset + 4].copy_from_slice(&999u32.to_le_bytes());
@@ -315,8 +316,9 @@ fn patch_section_and_rechecksum(bytes: &mut [u8], target_kind: SectionKind, patc
         let raw_kind = u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap());
         if raw_kind == target_kind as u32 {
             let elem_size = u32::from_le_bytes(bytes[base + 4..base + 8].try_into().unwrap()) as usize;
-            let offset = u64::from_le_bytes(bytes[base + 8..base + 16].try_into().unwrap()) as usize;
-            let elem_len = u64::from_le_bytes(bytes[base + 16..base + 24].try_into().unwrap()) as usize;
+            let offset = usize::try_from(u64::from_le_bytes(bytes[base + 8..base + 16].try_into().unwrap())).unwrap();
+            let elem_len =
+                usize::try_from(u64::from_le_bytes(bytes[base + 16..base + 24].try_into().unwrap())).unwrap();
             let byte_len = elem_size * elem_len;
             patch(&mut bytes[offset..offset + byte_len]);
             let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
@@ -379,7 +381,12 @@ fn parallel_checksum_path_verifies_and_detects_corruption_for_large_sections() {
     let e = schema.add_edge_type("E", 1.0, false).unwrap();
     let n = 140_000usize;
     let graph = build_csr(&schema, n, vec![l; n], &[(0, 1, e, None), (1, 2, e, None)], None);
-    let prov = Provenance { node_count: n as u32, edge_count: 2, created_at: 1_700_000_000, dataset: "big".into() };
+    let prov = Provenance {
+        node_count: u32::try_from(n).unwrap(),
+        edge_count: 2,
+        created_at: 1_700_000_000,
+        dataset: "big".into(),
+    };
     let snap = Snapshot::from_regions(
         schema,
         prov,
@@ -399,14 +406,14 @@ fn parallel_checksum_path_verifies_and_detects_corruption_for_large_sections() {
     write_snapshot(&snap, &path).expect("write large snapshot");
 
     let info = inspect_snapshot(&path, true).expect("parallel verify must succeed");
-    let large_count = info.sections.iter().filter(|s| s.byte_len() as usize >= PARALLEL_CHECKSUM_MIN_BYTES).count();
+    let large_count = info.sections.iter().filter(|s| s.byte_len() >= PARALLEL_CHECKSUM_MIN_BYTES as u64).count();
     assert!(large_count >= 2, "expected >= 2 sections >= 1 MiB, got {large_count}");
 
     // Corrupt one byte inside a >= 1 MiB section without updating its checksum.
     let mut bytes = fs::read(&path).expect("read large snapshot");
     let big_sec =
-        info.sections.iter().find(|s| s.byte_len() as usize >= PARALLEL_CHECKSUM_MIN_BYTES).expect("large section");
-    bytes[big_sec.offset as usize] ^= 0x55;
+        info.sections.iter().find(|s| s.byte_len() >= PARALLEL_CHECKSUM_MIN_BYTES as u64).expect("large section");
+    bytes[usize::try_from(big_sec.offset).unwrap()] ^= 0x55;
     fs::write(&path, &bytes).expect("rewrite corrupt large");
 
     let err = inspect_snapshot(&path, true).unwrap_err();
@@ -1030,7 +1037,7 @@ fn key_radix_index_exact_resolution_across_page_boundaries_and_duplicates() {
     let g = build_csr(&schema, n, labels, &[(0, 1, e, None)], None);
     let snap = Snapshot::from_parts(
         schema,
-        Provenance { node_count: n as u32, edge_count: 1, created_at: 0, dataset: "radix".into() },
+        Provenance { node_count: u32::try_from(n).unwrap(), edge_count: 1, created_at: 0, dataset: "radix".into() },
         g,
         NodeAttrs::default(),
         EdgeAttrs::default(),
@@ -1064,7 +1071,7 @@ fn key_radix_index_exact_resolution_across_page_boundaries_and_duplicates() {
     assert_eq!(loaded.resolve_all("shared-dup-key").len(), 2);
     for missing in ["", "000000", "zzzzzz", "node-key-000511x", "not-in-graph"] {
         assert_eq!(loaded.resolve(None, missing), None);
-        assert!(loaded.resolve_all(missing).is_empty());
+        assert_eq!(loaded.resolve_all(missing), Vec::new());
     }
 
     // Corrupt a fence value -> Full verify must catch it.
@@ -1193,7 +1200,7 @@ fn compress_decompress_edge_cases_inplace_and_corrupt_rejection() {
         let keys: Vec<String> = (0..n).map(|i| format!("k{i}")).collect();
         let snap = Snapshot::from_parts(
             s,
-            Provenance { node_count: n as u32, edge_count: 0, created_at: 0, dataset: tag.into() },
+            Provenance { node_count: u32::try_from(n).unwrap(), edge_count: 0, created_at: 0, dataset: tag.into() },
             g,
             NodeAttrs::default(),
             EdgeAttrs::default(),
@@ -1222,14 +1229,20 @@ fn compress_decompress_edge_cases_inplace_and_corrupt_rejection() {
     }
 
     // 2. Corrupt flat CSR marked COMPAT_FLAG_SORTED_CSR with unsorted row or bit-6 etype must return Err (no panic!).
-    let mut s = Schema::new(0.0);
-    let l = s.add_label("N", false).unwrap();
-    let e = s.add_edge_type("E", 1.0, false).unwrap();
-    let g = build_csr(&s, 4, vec![l; 4], &[(0, 1, e, None), (0, 2, e, None), (0, 3, e, None)], None);
+    let mut schema_bad = Schema::new(0.0);
+    let lbl_bad = schema_bad.add_label("N", false).unwrap();
+    let et_bad = schema_bad.add_edge_type("E", 1.0, false).unwrap();
+    let g_bad = build_csr(
+        &schema_bad,
+        4,
+        vec![lbl_bad; 4],
+        &[(0, 1, et_bad, None), (0, 2, et_bad, None), (0, 3, et_bad, None)],
+        None,
+    );
     let snap = Snapshot::from_parts(
-        s,
+        schema_bad,
         Provenance { node_count: 4, edge_count: 3, created_at: 0, dataset: "corrupt".into() },
-        g,
+        g_bad,
         NodeAttrs::default(),
         EdgeAttrs::default(),
         &["0".into(), "1".into(), "2".into(), "3".into()],
@@ -1264,18 +1277,13 @@ fn compress_decompress_edge_cases_inplace_and_corrupt_rejection() {
     let mut s_hub = Schema::new(0.0);
     let lh = s_hub.add_label("N", false).unwrap();
     let eh = s_hub.add_edge_type("E", 1.0, true).unwrap();
-    let n_hub = 1050usize;
-    let hub_edges: Vec<_> = (1..n_hub as u32).map(|v| (0, v, eh, None)).collect();
-    let g_hub = build_csr(&s_hub, n_hub, vec![lh; n_hub], &hub_edges, None);
+    let n_hub = 1050u32;
+    let hub_edges: Vec<_> = (1..n_hub).map(|v| (0, v, eh, None)).collect();
+    let g_hub = build_csr(&s_hub, n_hub as usize, vec![lh; n_hub as usize], &hub_edges, None);
     let hub_keys: Vec<String> = (0..n_hub).map(|i| format!("h{i}")).collect();
     let snap_hub = Snapshot::from_parts(
         s_hub,
-        Provenance {
-            node_count: n_hub as u32,
-            edge_count: hub_edges.len() as u64,
-            created_at: 0,
-            dataset: "hub".into(),
-        },
+        Provenance { node_count: n_hub, edge_count: hub_edges.len() as u64, created_at: 0, dataset: "hub".into() },
         g_hub,
         NodeAttrs::default(),
         EdgeAttrs::default(),

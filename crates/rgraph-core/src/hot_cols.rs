@@ -331,6 +331,11 @@ pub struct NamedHotPredicate<'a> {
 }
 
 impl NamedHotPredicate<'_> {
+    /// Validate the predicate name and numeric bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if the name is empty or bounds are non-finite or inverted (`min > max`).
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() {
             return Err("named hot column predicate name must not be empty".to_string());
@@ -541,6 +546,10 @@ impl<'a> EdgePredicate<'a> {
     }
 
     /// Validate that numeric bounds are finite and well-ordered (`min <= max`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if any numeric bound is non-finite or inverted (`min > max`).
     pub fn validate(&self) -> Result<(), String> {
         if let (Some(lo), Some(hi)) = (self.min_ts, self.max_ts)
             && lo > hi
@@ -764,7 +773,11 @@ pub fn attr_to_timestamp(av: &AttrValue) -> Option<i64> {
 pub fn attr_to_amount(av: &AttrValue) -> Option<f64> {
     match av {
         AttrValue::Float(f) if f.is_finite() => Some(*f),
-        AttrValue::Int(i) => Some(*i as f64),
+        AttrValue::Int(i) => {
+            #[expect(clippy::cast_precision_loss, reason = "hot amount column stores values as f64")]
+            let v = *i as f64;
+            Some(v)
+        }
         AttrValue::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
         _ => None,
     }
@@ -785,10 +798,15 @@ pub fn attr_to_node_code(av: &AttrValue) -> Option<u32> {
 pub fn attr_to_node_score(av: &AttrValue) -> Option<f32> {
     match av {
         AttrValue::Float(f) if f.is_finite() => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "hot node score column stores f32 and rejects non-finite narrowed values"
+            )]
             let v = *f as f32;
             v.is_finite().then_some(v)
         }
         AttrValue::Int(i) => {
+            #[expect(clippy::cast_precision_loss, reason = "hot node score column stores f32")]
             let v = *i as f32;
             v.is_finite().then_some(v)
         }

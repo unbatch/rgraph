@@ -25,7 +25,12 @@ impl Searcher {
                 for off in 0..count {
                     let d = page.dist[off];
                     if d.is_finite() {
-                        out.push(((base + off) as NodeId, d, page.level[off]));
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "node count <= u32::MAX so dense page node index fits in NodeId"
+                        )]
+                        let node_id = (base + off) as NodeId;
+                        out.push((node_id, d, page.level[off]));
                     }
                 }
             }
@@ -86,6 +91,10 @@ impl Searcher {
         self.walk_history(view, target, mask)
     }
 
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "path reconstruction uses standard graph notation (u, v, g, t, w)"
+    )]
     fn walk_final<F: HopFilter>(&self, view: View<'_, F>, target: NodeId, mask: Mask<'_>) -> Option<Path> {
         let (target_cost, target_level) = self.best_terminal_label(target);
         let mut hops_rev: Vec<Hop> = Vec::new();
@@ -172,6 +181,10 @@ impl Searcher {
         Some(assemble(nodes_rev, hops_rev, target_cost))
     }
 
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "path reconstruction uses standard graph notation (u, v, g, t, w)"
+    )]
     fn walk_history<F: HopFilter>(&mut self, view: View<'_, F>, target: NodeId, mask: Mask<'_>) -> Option<Path> {
         if !self.superseded_sorted {
             self.superseded.sort_unstable_by_key(|e| (e.0, e.1));

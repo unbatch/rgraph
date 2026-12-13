@@ -163,6 +163,7 @@ impl StringDictBuilder {
         if let Some(&id) = self.index.get(s) {
             return id;
         }
+        #[expect(clippy::cast_possible_truncation, reason = "string dictionary IDs are bounded by u32 in RGRAPH01")]
         let id = self.index.len() as u32;
         self.blob.extend_from_slice(s.as_bytes());
         self.off.push(self.blob.len() as u64);
@@ -502,6 +503,10 @@ impl EdgeAttrs {
             {
                 let pair = self.pairs[i];
                 let u = (pair >> 32) as NodeId;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "low 32 bits of packed (u, v) edge_pair_key store target NodeId"
+                )]
                 let w = pair as NodeId;
                 b.push(u, w, et, k, &v);
             }
@@ -549,6 +554,10 @@ impl EdgeAttrsBuilder {
         for (pair, et, name_id, tag, raw) in self.rows {
             if let (Some(k), Some(v)) = (src_dict.get(name_id), decode_value(&src_dict, tag, raw)) {
                 let u = (pair >> 32) as NodeId;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "low 32 bits of packed (u, v) edge_pair_key store target NodeId"
+                )]
                 let w = pair as NodeId;
                 dst.push(u, w, et, k, &v);
             }

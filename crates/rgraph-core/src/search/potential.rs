@@ -3,7 +3,7 @@ use std::collections::BinaryHeap;
 use super::{EMPTY_SLOT, cost_eps, sparse_hash};
 use crate::csr_codec::{self, RowRuns};
 use crate::graph::{CancelToken, CsrStorage, Graph, HopFilter, NodeId, TYPE_MASK, View, arc_code};
-use crate::schema::{Direction, EdgeTypeId, MAX_EDGE_TYPES};
+use crate::schema::{Direction, MAX_EDGE_TYPES};
 
 /// Cumulative edge-type bitmasks sorted by base weight for one traversal orientation.
 #[derive(Clone, Copy)]
@@ -19,12 +19,12 @@ pub(super) struct OrientedThresholds {
 
 impl OrientedThresholds {
     fn build(g: &Graph, allowed_types: u64, forward: bool, delta_min_explicit: f64) -> Self {
-        let count = g.edge_type_count();
+        let count = u8::try_from(g.edge_type_count()).unwrap_or(64);
         let mut pairs = [(0.0f64, 0u8); MAX_EDGE_TYPES];
         let mut n = 0usize;
         for t in 0..count {
             if (allowed_types & (1u64 << t)) != 0 {
-                pairs[n] = (g.base_weight(t as u8, forward), t as u8);
+                pairs[n] = (g.base_weight(t, forward), t);
                 n += 1;
             }
         }
@@ -185,6 +185,10 @@ fn f64_to_f32_floor(v: f64) -> f32 {
     if v <= 0.0 {
         return 0.0;
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "A* heuristic potential intentionally stores a floor-rounded f32 lower bound"
+    )]
     let f = v as f32;
     if f64::from(f) > v { f.next_down() } else { f }
 }
@@ -448,9 +452,10 @@ impl Potential {
                             for (is_fwd, &dir_mask) in masks.iter().enumerate() {
                                 let mut m = dir_mask;
                                 while m != 0 {
-                                    let t = m.trailing_zeros() as usize;
+                                    let t_u8 = u8::try_from(m.trailing_zeros()).unwrap_or(0);
+                                    let t = usize::from(t_u8);
                                     m &= m - 1;
-                                    let code = arc_code(t as EdgeTypeId, is_fwd != 0);
+                                    let code = arc_code(t_u8, is_fwd != 0);
                                     let sub = g.arcs_of_code(u, code);
                                     if sub.is_empty() {
                                         continue;
@@ -596,7 +601,7 @@ impl Potential {
                             continue;
                         }
                         if let Some(delta) = gv.delta()
-                            && delta.is_base_arc_deleted(w, u, t as EdgeTypeId, is_fwd == 0)
+                            && delta.is_base_arc_deleted(w, u, code & TYPE_MASK, is_fwd == 0)
                         {
                             continue;
                         }
@@ -639,6 +644,10 @@ impl Potential {
                 }
                 CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
                     let row_range = byte_off.arcs(u);
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "CSR arc offsets are validated <= usize::MAX at snapshot load"
+                    )]
                     let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
                     for run in RowRuns::new(&data[row_range]) {
                         let code = run.code;
@@ -674,7 +683,7 @@ impl Potential {
                                 }
                                 if !pot_fast
                                     && let Some(delta) = gv.delta()
-                                    && delta.is_base_arc_deleted(w, u, t as EdgeTypeId, is_fwd == 0)
+                                    && delta.is_base_arc_deleted(w, u, code & TYPE_MASK, is_fwd == 0)
                                 {
                                     continue;
                                 }

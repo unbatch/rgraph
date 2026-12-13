@@ -228,10 +228,15 @@ pub(super) fn parallel_sort_slice<T: Copy + Send>(
             buf.sort_unstable_by_key(&key_of);
             return;
         }
-        let num_buckets = (threads * 4).clamp(4, 256).min(span as usize);
+        let num_buckets = (threads * 4).clamp(4, 256).min(usize::try_from(span).unwrap_or(usize::MAX));
         let bucket_of = |s: NodeId| -> usize {
             let rel = u64::from(s - min_src);
-            ((rel * (num_buckets as u64)) / span) as usize
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "(rel * num_buckets) / span is strictly < num_buckets <= 256"
+            )]
+            let bucket = ((rel * (num_buckets as u64)) / span) as usize;
+            bucket
         };
 
         let mut counts = [0usize; 256];
@@ -502,6 +507,10 @@ pub(super) fn merge_partition_stream(
             let mut scratch = RowEncodeScratch::default();
 
             for u in u_start..u_end {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "partition node bounds are <= node_count <= u32::MAX"
+                )]
                 let u_id = u as NodeId;
                 row_etype.clear();
                 row_adj.clear();
@@ -541,7 +550,9 @@ pub(super) fn merge_partition_stream(
                 csr_codec::encode_row(&row_etype, &row_adj, &mut scratch, &mut comp_data);
                 let row_len = (comp_data.len() - before) as u64;
                 row_byte_lens.push(row_len);
-                row_degrees.push(row_adj.len() as u32);
+                let row_deg = u32::try_from(row_adj.len())
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "row degree exceeds u32::MAX"))?;
+                row_degrees.push(row_deg);
 
                 let buffered =
                     comp_data.len() + weights_bytes.len() + ts_bytes.len() + amt_bytes.len() + row_byte_lens.len() * 12;
@@ -579,6 +590,10 @@ pub(super) fn merge_partition_stream(
             let mut min_weight = f64::INFINITY;
 
             for u in u_start..u_end {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "partition node bounds are <= node_count <= u32::MAX"
+                )]
                 let u_id = u as NodeId;
                 let mut deg = 0u32;
                 while let Some(&Reverse((src, _, _, _))) = heap.peek() {

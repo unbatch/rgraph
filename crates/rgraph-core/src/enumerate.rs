@@ -125,7 +125,7 @@ fn path_key(nodes: &[NodeId], hops: &[Hop]) -> PathKey {
         for (i, &n) in nodes.iter().enumerate() {
             pairs[i] = (n, hops.get(i).map_or(u8::MAX, |h| arc_code(h.edge_type, h.forward)));
         }
-        PathKey::Inline { len: nodes.len() as u8, pairs }
+        PathKey::Inline { len: u8::try_from(nodes.len()).unwrap_or(8), pairs }
     } else {
         PathKey::Heap(
             nodes
@@ -495,8 +495,10 @@ fn enumerate_exact_length<F: HopFilter, P: PathFilter + ?Sized>(
     active_nodes[0].insert(source);
 
     // Forward pass constructing candidate transitions respecting both `fwd` and `rev` bounds.
-    for step in 0..l {
-        let remaining_after = len - (step as u8) - 1;
+    for step_u8 in 0..len {
+        let step = usize::from(step_u8);
+        let remaining_after = len - step_u8 - 1;
+        let next_step_u8 = step_u8 + 1;
         let cur_nodes: Vec<NodeId> = active_nodes[step].iter().copied().collect();
         for u in cur_nodes {
             if step > 0 && (u == target || gv.relay_blocked(u)) {
@@ -532,8 +534,7 @@ fn enumerate_exact_length<F: HopFilter, P: PathFilter + ?Sized>(
                         return true;
                     }
                     // Prune using forward ball if within its complete radius.
-                    if fwd.complete && (step as u8 + 1) <= fwd.depth && fwd.get(v).is_none_or(|fd| fd > step as u8 + 1)
-                    {
+                    if fwd.complete && next_step_u8 <= fwd.depth && fwd.get(v).is_none_or(|fd| fd > next_step_u8) {
                         return true;
                     }
                 }
@@ -576,10 +577,7 @@ fn enumerate_exact_length<F: HopFilter, P: PathFilter + ?Sized>(
                         {
                             continue;
                         }
-                        if fwd.complete
-                            && (step as u8 + 1) <= fwd.depth
-                            && fwd.get(v).is_none_or(|fd| fd > step as u8 + 1)
-                        {
+                        if fwd.complete && next_step_u8 <= fwd.depth && fwd.get(v).is_none_or(|fd| fd > next_step_u8) {
                             continue;
                         }
                     }
@@ -845,7 +843,7 @@ fn dfs_pattern<F: HopFilter, P: PathFilter + ?Sized>(
     budget: &mut Budget<'_>,
     out: &mut Enumerated,
 ) {
-    let depth = hops.len() as u8;
+    let depth = u8::try_from(hops.len()).unwrap_or(u8::MAX);
     let Some(&u) = nodes.last() else {
         return;
     };

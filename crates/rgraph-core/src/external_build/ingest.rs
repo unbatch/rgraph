@@ -46,6 +46,11 @@ struct PartitionKeyTable {
     slots: Vec<u32>,
 }
 
+#[inline]
+fn hash_slot(hash: u64, mask: usize) -> usize {
+    usize::try_from(hash & (mask as u64)).unwrap_or(0)
+}
+
 impl PartitionKeyTable {
     fn new() -> Self {
         Self { key_blob: Vec::new(), entries: Vec::new(), slots: vec![HP_EMPTY_SLOT; 256] }
@@ -62,11 +67,13 @@ impl PartitionKeyTable {
         let mask = new_cap - 1;
         let mut next = vec![HP_EMPTY_SLOT; new_cap];
         for (idx, e) in self.entries.iter().enumerate() {
-            let mut pos = (e.hash as usize) & mask;
+            let mut pos = hash_slot(e.hash, mask);
             while next[pos] != HP_EMPTY_SLOT {
                 pos = (pos + 1) & mask;
             }
-            next[pos] = idx as u32;
+            #[expect(clippy::cast_possible_truncation, reason = "hash-partition table entry count fits in u32")]
+            let slot_idx = idx as u32;
+            next[pos] = slot_idx;
         }
         self.slots = next;
     }
@@ -77,14 +84,18 @@ impl PartitionKeyTable {
             self.grow();
         }
         let mask = self.slots.len() - 1;
-        let mut pos = (hash as usize) & mask;
+        let mut pos = hash_slot(hash, mask);
         loop {
             let slot = self.slots[pos];
             if slot == HP_EMPTY_SLOT {
-                let key_start = self.key_blob.len() as u32;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "single hash partition stays bounded below 4 GiB so blob offsets and indices fit in u32"
+                )]
+                let (key_start, idx, key_len) =
+                    (self.key_blob.len() as u32, self.entries.len() as u32, key.len() as u32);
                 self.key_blob.extend_from_slice(key);
-                let idx = self.entries.len() as u32;
-                self.entries.push(HpEntry { hash, node_id, label, key_start, key_len: key.len() as u32 });
+                self.entries.push(HpEntry { hash, node_id, label, key_start, key_len });
                 self.slots[pos] = idx;
                 return true;
             }
@@ -101,12 +112,15 @@ impl PartitionKeyTable {
         if (self.entries.len() + 1) * 2 >= self.slots.len() {
             self.grow();
         }
-        let key_start = self.key_blob.len() as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "single hash partition stays bounded below 4 GiB so blob offsets and indices fit in u32"
+        )]
+        let (key_start, idx, key_len) = (self.key_blob.len() as u32, self.entries.len() as u32, key.len() as u32);
         self.key_blob.extend_from_slice(key);
-        let idx = self.entries.len() as u32;
-        self.entries.push(HpEntry { hash, node_id, label, key_start, key_len: key.len() as u32 });
+        self.entries.push(HpEntry { hash, node_id, label, key_start, key_len });
         let mask = self.slots.len() - 1;
-        let mut pos = (hash as usize) & mask;
+        let mut pos = hash_slot(hash, mask);
         while self.slots[pos] != HP_EMPTY_SLOT {
             pos = (pos + 1) & mask;
         }
@@ -119,7 +133,7 @@ impl PartitionKeyTable {
             return None;
         }
         let mask = self.slots.len() - 1;
-        let mut pos = (hash as usize) & mask;
+        let mut pos = hash_slot(hash, mask);
         loop {
             let slot = self.slots[pos];
             if slot == HP_EMPTY_SLOT {
@@ -163,6 +177,7 @@ fn append_bytes_to_file(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 #[inline]
+#[expect(clippy::cast_possible_truncation, reason = "staged node key length fits in u32 wire prefix")]
 fn encode_hp_record(buf: &mut Vec<u8>, hash: u64, seq_id: u32, label: LabelId, flags: u8, key: &[u8]) {
     buf.extend_from_slice(&hash.to_le_bytes());
     buf.extend_from_slice(&seq_id.to_le_bytes());
@@ -291,6 +306,10 @@ impl std::fmt::Debug for FinalizedExternalNodes {
 impl ExternalNodeBuilder {
     /// Create a new out-of-core streaming node builder. When `dense_mode` is `true`, skips
     /// writing hash-partition join files (`node_hp_*.bin`) because edges reference dense `u32` IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if creating the spill directory or staging files fails.
     pub fn new(cfg: &ExternalBuildConfig, dense_mode: bool) -> io::Result<Self> {
         let guard = SpillDirGuard::create(&cfg.spill_dir)?;
         let work_dir = guard.path().to_path_buf();
@@ -353,6 +372,10 @@ impl ExternalNodeBuilder {
     }
 
     /// Stream one node row to Stage 1 files, returning its pre-dedup sequential ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the node count exceeds `u32::MAX - 1` or writing spill files fails.
     pub fn push_node(
         &mut self,
         label: LabelId,
@@ -457,7 +480,7 @@ impl ExternalNodeBuilder {
 
         let h = fnv1a_64(kb);
         if !self.dense_mode {
-            let p = (h as usize) & (self.num_hp - 1);
+            let p = hash_slot(h, self.num_hp - 1);
             encode_hp_record(&mut self.hp_bufs[p], h, seq_id, label, hp_flags, kb);
             if self.hp_bufs[p].len() >= self.hp_flush_threshold {
                 append_bytes_to_file(&self.hp_paths[p], &self.hp_bufs[p])?;
@@ -479,6 +502,10 @@ impl ExternalNodeBuilder {
     }
 
     /// Record a columnar node attribute for `seq_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if spilling attribute runs or string dictionary chunks fails.
     pub fn push_node_attr(&mut self, seq_id: u32, key: &str, value: &AttrValue) -> io::Result<()> {
         self.has_staged_na = true;
         self.staged_na.push(seq_id, key, value)
@@ -486,6 +513,10 @@ impl ExternalNodeBuilder {
 
     /// Deduplicate (unless `dense_mode`), compact if `dup_count > 0`, and radix-sort `keys.hashes` /
     /// `keys.nodes` + `KeyRadixIndex` in bounded RAM (`< 64 MiB` per bucket).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reading/writing spill files, deduplicating, or radix-sorting fails.
     #[expect(
         clippy::too_many_lines,
         clippy::similar_names,
@@ -666,7 +697,8 @@ impl ExternalNodeBuilder {
                         let kept = rank_map.is_kept(raw_id);
                         r_ko.read_exact(&mut u64_b)?;
                         let next_ko = u64::from_le_bytes(u64_b);
-                        let klen = (next_ko - prev_ko) as usize;
+                        let klen = usize::try_from(next_ko - prev_ko)
+                            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "node key length exceeds usize"))?;
                         prev_ko = next_ko;
                         kbuf.resize(klen, 0);
                         if klen > 0 {
@@ -679,7 +711,9 @@ impl ExternalNodeBuilder {
                         let nlen = if let (Some(rno), Some(rnb)) = (&mut r_no, &mut r_nb) {
                             rno.read_exact(&mut u64_b)?;
                             let next_no = u64::from_le_bytes(u64_b);
-                            let nl = (next_no - prev_no) as usize;
+                            let nl = usize::try_from(next_no - prev_no).map_err(|_| {
+                                io::Error::new(ErrorKind::InvalidData, "node name length exceeds usize")
+                            })?;
                             prev_no = next_no;
                             nbuf.resize(nl, 0);
                             if nl > 0 {
@@ -846,7 +880,7 @@ impl ExternalNodeBuilder {
             let _ = fs::remove_file(&self.kr_paths[b]);
             pairs.sort_unstable();
             for &(h, nid) in &pairs {
-                if want_radix && (global_idx as usize).is_multiple_of(KEY_RADIX_STRIDE) {
+                if want_radix && global_idx.is_multiple_of(KEY_RADIX_STRIDE as u64) {
                     key_radix.push(h);
                 }
                 kh_w.write_bytes(&h.to_le_bytes())?;
@@ -951,18 +985,23 @@ fn encode_edge_payload(
         buf.extend_from_slice(&a.to_le_bytes());
     }
     if !attrs.is_empty() {
-        let count = attrs.len().min(u16::MAX as usize) as u16;
+        let count = u16::try_from(attrs.len()).unwrap_or(u16::MAX);
         buf.extend_from_slice(&count.to_le_bytes());
         for (k, v) in attrs.iter().take(usize::from(count)) {
             let kb = k.as_bytes();
-            let klen = kb.len().min(u16::MAX as usize) as u16;
+            let klen = u16::try_from(kb.len()).unwrap_or(u16::MAX);
             buf.extend_from_slice(&klen.to_le_bytes());
             buf.extend_from_slice(&kb[..usize::from(klen)]);
             match v {
                 AttrValue::String(s) => {
                     buf.push(ValueTag::String as u8);
                     let sb = s.as_bytes();
-                    buf.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "staged attribute string fits in u32 length prefix"
+                    )]
+                    let slen = sb.len() as u32;
+                    buf.extend_from_slice(&slen.to_le_bytes());
                     buf.extend_from_slice(sb);
                 }
                 AttrValue::Int(i) => {
@@ -1062,6 +1101,7 @@ fn read_edge_payload<R: Read>(
     Ok((et_id, weight, ts, amt, attrs))
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "staged endpoint key lengths fit in u32 wire prefixes")]
 fn encode_src_edge(buf: &mut Vec<u8>, rec: &StagedEdgeRec) {
     buf.extend_from_slice(&rec.line_no.to_le_bytes());
     let sb = rec.src_raw.as_bytes();
@@ -1115,6 +1155,7 @@ struct ResolvedSrcEdgeRec {
     attrs: Vec<(String, AttrValue)>,
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "staged target key length fits in u32 wire prefix")]
 fn encode_dst_edge(buf: &mut Vec<u8>, rec: &ResolvedSrcEdgeRec) {
     buf.extend_from_slice(&rec.line_no.to_le_bytes());
     buf.extend_from_slice(&rec.src_id.to_le_bytes());
@@ -1233,7 +1274,7 @@ impl FinalizedExternalNodes {
                     let h = fnv1a_64(lookup_key.as_bytes());
                     if let Some(src_id) = table.find(req_lbl, h, lookup_key.as_bytes()) {
                         let (_, dst_key) = split_endpoint_spec(&edge.dst_raw, schema);
-                        let q = (fnv1a_64(dst_key.as_bytes()) as usize) & mask;
+                        let q = hash_slot(fnv1a_64(dst_key.as_bytes()), mask);
                         let rec = ResolvedSrcEdgeRec {
                             line_no: edge.line_no,
                             src_id,
@@ -1248,7 +1289,7 @@ impl FinalizedExternalNodes {
                         dst_sinks.maybe_flush(q)?;
                     } else if req_lbl.is_some() {
                         // Labeled lookup missed; fall back to bare key lookup on full `src_raw`.
-                        let fb_p = (fnv1a_64(edge.src_raw.as_bytes()) as usize) & mask;
+                        let fb_p = hash_slot(fnv1a_64(edge.src_raw.as_bytes()), mask);
                         encode_src_edge(&mut src_fb_sinks.bufs[fb_p], &edge);
                         src_fb_sinks.maybe_flush(fb_p)?;
                     } else if !skip_dangling {
@@ -1279,7 +1320,7 @@ impl FinalizedExternalNodes {
                     let h = fnv1a_64(edge.src_raw.as_bytes());
                     if let Some(src_id) = table.find(None, h, edge.src_raw.as_bytes()) {
                         let (_, dst_key) = split_endpoint_spec(&edge.dst_raw, schema);
-                        let q = (fnv1a_64(dst_key.as_bytes()) as usize) & mask;
+                        let q = hash_slot(fnv1a_64(dst_key.as_bytes()), mask);
                         let rec = ResolvedSrcEdgeRec {
                             line_no: edge.line_no,
                             src_id,
@@ -1331,7 +1372,7 @@ impl FinalizedExternalNodes {
                         }
                         builder.push_edge(edge.src_id, dst_id, edge.et_id, edge.weight, edge.ts, edge.amt)?;
                     } else if req_lbl.is_some() {
-                        let fb_q = (fnv1a_64(edge.dst_raw.as_bytes()) as usize) & mask;
+                        let fb_q = hash_slot(fnv1a_64(edge.dst_raw.as_bytes()), mask);
                         encode_dst_edge(&mut dst_fb_sinks.bufs[fb_q], &edge);
                         dst_fb_sinks.maybe_flush(fb_q)?;
                     } else if !skip_dangling {
@@ -1393,6 +1434,10 @@ impl FinalizedExternalNodes {
 
 /// Disk-spilling CSV importer writing directly to `out_path` using [`ExternalNodeBuilder`] +
 /// 2-pass partitioned hash-join (or `IdMode::DenseU32` zero-join fast path) and [`ExternalCsrBuilder`].
+///
+/// # Errors
+///
+/// Returns an I/O error if input files cannot be read, CSV records are malformed, or writing `out_path` fails.
 pub fn external_import_csv(
     nodes_path: &Path,
     edges_path: &Path,
@@ -1407,6 +1452,10 @@ pub fn external_import_csv(
 }
 
 /// Disk-spilling CSV importer accepting any [`BufRead`] edge stream (e.g. `stdin`).
+///
+/// # Errors
+///
+/// Returns an I/O error if reading inputs, parsing CSV rows, resolving nodes, or writing `out_path` fails.
 pub fn external_import_csv_with_edges_reader<R: BufRead>(
     nodes_path: &Path,
     edges_reader: R,
@@ -1422,6 +1471,10 @@ pub fn external_import_csv_with_edges_reader<R: BufRead>(
 
 /// Disk-spilling CSV importer accepting arbitrary [`BufRead`] streams for both nodes and edges
 /// (supporting sharded `.gz` directories, repeatable inputs, `--no-header`, and `--id-mode dense-u32`).
+///
+/// # Errors
+///
+/// Returns an I/O error if reading streams, parsing CSV rows, resolving nodes, or writing `out_path` fails.
 #[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn external_import_csv_with_readers<RN: BufRead, RE: BufRead>(
     mut nodes_reader: RN,
@@ -1713,7 +1766,7 @@ pub fn external_import_csv_with_readers<RN: BufRead, RE: BufRead>(
                 }
             }
             let (_, src_key) = split_endpoint_spec(src_raw, &schema);
-            let p = (fnv1a_64(src_key.as_bytes()) as usize) & mask;
+            let p = hash_slot(fnv1a_64(src_key.as_bytes()), mask);
             let rec = StagedEdgeRec {
                 line_no: line_no as u64,
                 src_raw: src_raw.to_string(),
@@ -1736,6 +1789,10 @@ pub fn external_import_csv_with_readers<RN: BufRead, RE: BufRead>(
 }
 
 /// Disk-spilling edges-only CSV importer deriving unique nodes out-of-core via partitioned hash dedup.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading `edges_path`, parsing CSV rows, or writing `out_path` fails.
 pub fn external_import_edges_only_csv(
     edges_path: &Path,
     out_path: &Path,
@@ -1749,6 +1806,10 @@ pub fn external_import_edges_only_csv(
 }
 
 /// Disk-spilling edges-only CSV importer accepting any [`BufRead`] edge stream (e.g. `stdin` or `.gz` shards).
+///
+/// # Errors
+///
+/// Returns an I/O error if reading the stream, parsing CSV rows, or writing `out_path` fails.
 #[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn external_import_edges_only_csv_reader<R: BufRead>(
     mut edges_reader: R,
@@ -1877,7 +1938,9 @@ pub fn external_import_edges_only_csv_reader<R: BufRead>(
         let mut node_builder = ExternalNodeBuilder::new(ext_cfg, true)?;
         if node_count > 0 {
             let def_lid = resolve_or_add_label(&mut schema, &cfg.default_label, infer)?;
-            for id in 0..node_count as u32 {
+            let node_count_u32 = u32::try_from(node_count)
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "dense node_count exceeds u32::MAX"))?;
+            for id in 0..node_count_u32 {
                 node_builder.push_node(def_lid, &id.to_string(), "", None, None)?;
             }
         }
@@ -1996,7 +2059,7 @@ pub fn external_import_edges_only_csv_reader<R: BufRead>(
             }
         }
         let (_, src_key) = split_endpoint_spec(src_raw, &schema);
-        let p = (fnv1a_64(src_key.as_bytes()) as usize) & mask;
+        let p = hash_slot(fnv1a_64(src_key.as_bytes()), mask);
         let rec = StagedEdgeRec {
             line_no: line_no as u64,
             src_raw: src_raw.to_string(),
@@ -2038,6 +2101,10 @@ fn parse_csv_edge_weight(col_weight: Option<usize>, row: &[String], line_no: usi
 
 /// Disk-spilling JSONL importer writing directly to `out_path` using [`ExternalNodeBuilder`] +
 /// 2-pass partitioned hash-join and [`ExternalCsrBuilder`].
+///
+/// # Errors
+///
+/// Returns an I/O error if input files cannot be read, JSONL lines are invalid, or writing `out_path` fails.
 pub fn external_import_jsonl(
     nodes_path: &Path,
     edges_path: &Path,
@@ -2052,6 +2119,10 @@ pub fn external_import_jsonl(
 }
 
 /// Disk-spilling JSONL importer accepting any [`BufRead`] edge stream (e.g. `stdin`).
+///
+/// # Errors
+///
+/// Returns an I/O error if reading inputs, parsing JSONL objects, or writing `out_path` fails.
 pub fn external_import_jsonl_with_edges_reader<R: BufRead>(
     nodes_path: &Path,
     edges_reader: R,
@@ -2066,6 +2137,10 @@ pub fn external_import_jsonl_with_edges_reader<R: BufRead>(
 }
 
 /// Disk-spilling JSONL importer accepting arbitrary [`BufRead`] streams for both nodes and edges.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading streams, parsing JSONL objects, resolving nodes, or writing `out_path` fails.
 #[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn external_import_jsonl_with_readers<RN: BufRead, RE: BufRead>(
     nodes_reader: RN,
@@ -2246,7 +2321,7 @@ pub fn external_import_jsonl_with_readers<RN: BufRead, RE: BufRead>(
             let (et_id, weight, row_ts, row_amt, attrs) =
                 parse_jsonl_edge_fields(&obj, &mut schema, infer, cfg, line_no)?;
             let (_, src_key) = split_endpoint_spec(&src_raw, &schema);
-            let p = (fnv1a_64(src_key.as_bytes()) as usize) & mask;
+            let p = hash_slot(fnv1a_64(src_key.as_bytes()), mask);
             let rec = StagedEdgeRec {
                 line_no: line_no as u64,
                 src_raw,
@@ -2269,6 +2344,10 @@ pub fn external_import_jsonl_with_readers<RN: BufRead, RE: BufRead>(
 }
 
 /// Disk-spilling edges-only JSONL importer deriving unique nodes out-of-core.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading `edges_path`, parsing JSONL lines, or writing `out_path` fails.
 pub fn external_import_edges_only_jsonl(
     edges_path: &Path,
     out_path: &Path,
@@ -2282,6 +2361,10 @@ pub fn external_import_edges_only_jsonl(
 }
 
 /// Disk-spilling edges-only JSONL importer accepting any [`BufRead`] edge stream.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading the stream, parsing JSONL lines, or writing `out_path` fails.
 #[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn external_import_edges_only_jsonl_reader<R: BufRead>(
     edges_reader: R,
@@ -2358,7 +2441,9 @@ pub fn external_import_edges_only_jsonl_reader<R: BufRead>(
         let mut node_builder = ExternalNodeBuilder::new(ext_cfg, true)?;
         if node_count > 0 {
             let def_lid = resolve_or_add_label(&mut schema, &cfg.default_label, infer)?;
-            for id in 0..node_count as u32 {
+            let node_count_u32 = u32::try_from(node_count)
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "dense node_count exceeds u32::MAX"))?;
+            for id in 0..node_count_u32 {
                 node_builder.push_node(def_lid, &id.to_string(), "", None, None)?;
             }
         }
@@ -2443,7 +2528,7 @@ pub fn external_import_edges_only_jsonl_reader<R: BufRead>(
 
         let (et_id, weight, row_ts, row_amt, attrs) = parse_jsonl_edge_fields(&obj, &mut schema, infer, cfg, line_no)?;
         let (_, src_key) = split_endpoint_spec(&src_raw, &schema);
-        let p = (fnv1a_64(src_key.as_bytes()) as usize) & mask;
+        let p = hash_slot(fnv1a_64(src_key.as_bytes()), mask);
         let rec =
             StagedEdgeRec { line_no: line_no as u64, src_raw, dst_raw, et_id, weight, ts: row_ts, amt: row_amt, attrs };
         encode_src_edge(&mut src_sinks.bufs[p], &rec);
@@ -2474,6 +2559,10 @@ fn parse_jsonl_edge_fields(
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.jsonl:{line_no}: {e}")))?;
     let weight = match obj.get_f64("weight").or_else(|| obj.get_f64("cost")) {
         Some(wf) => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "RGRAPH01 stores edge weights as IEEE-754 f32 with finiteness/positivity check"
+            )]
             let w = wf as f32;
             if !w.is_finite() || w <= 0.0 {
                 return Err(io::Error::new(

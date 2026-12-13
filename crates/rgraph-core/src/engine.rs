@@ -145,6 +145,10 @@ impl QuerySpec {
     ///
     /// Accepts both `camelCase` and `snake_case` keys for all scalar, predicate, temporal,
     /// hop-template, edge-type, and label-filter options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if the JSON syntax, field names, or value types are invalid.
     #[expect(
         clippy::too_many_lines,
         reason = "multi-step routine kept inline for sequential readability and performance"
@@ -234,17 +238,17 @@ impl QuerySpec {
                         spec.allowed_node_codes = Some(p.parse_u32_array().map_err(EngineError::InvalidArgument)?);
                     }
                     "minNodeScore" | "min_node_score" => {
-                        let v = p.parse_f64().map_err(EngineError::InvalidArgument)? as f32;
-                        if !v.is_finite() {
-                            return Err(EngineError::InvalidArgument("minNodeScore must be finite".to_string()));
-                        }
+                        let v = narrow_finite_f32(p.parse_f64().map_err(EngineError::InvalidArgument)?, || {
+                            "minNodeScore must be finite".to_string()
+                        })
+                        .map_err(EngineError::InvalidArgument)?;
                         spec.min_node_score = Some(v);
                     }
                     "maxNodeScore" | "max_node_score" => {
-                        let v = p.parse_f64().map_err(EngineError::InvalidArgument)? as f32;
-                        if !v.is_finite() {
-                            return Err(EngineError::InvalidArgument("maxNodeScore must be finite".to_string()));
-                        }
+                        let v = narrow_finite_f32(p.parse_f64().map_err(EngineError::InvalidArgument)?, || {
+                            "maxNodeScore must be finite".to_string()
+                        })
+                        .map_err(EngineError::InvalidArgument)?;
                         spec.max_node_score = Some(v);
                     }
                     "monotonic" => flat_monotonic = Some(p.parse_bool().map_err(EngineError::InvalidArgument)?),
@@ -360,6 +364,10 @@ impl QuerySpec {
 
 /// Parse a direction name (`undirected`/`both`, `outgoing`/`out`/`forward`,
 /// `incoming`/`in`/`reverse`, `schema`/`mixed`, `schema_reverse`/`schema-reverse`).
+///
+/// # Errors
+///
+/// Returns [`EngineError::InvalidArgument`] if `raw` is not a recognized direction name.
 pub fn parse_direction_str(raw: &str) -> Result<Direction, EngineError> {
     let trimmed = raw.trim();
     if let Some(d) = Direction::from_name(trimmed) {
@@ -374,6 +382,10 @@ pub fn parse_direction_str(raw: &str) -> Result<Direction, EngineError> {
 }
 
 /// Resolve a slice of edge-type names into a 64-bit mask against `schema`.
+///
+/// # Errors
+///
+/// Returns [`EngineError::InvalidArgument`] if `names` is empty or contains an unknown edge type.
 pub fn parse_edge_types_mask(schema: &Schema, names: &[String]) -> Result<u64, EngineError> {
     if names.is_empty() {
         return Err(EngineError::InvalidArgument("edgeTypes must not be empty".to_string()));
@@ -390,6 +402,10 @@ pub fn parse_edge_types_mask(schema: &Schema, names: &[String]) -> Result<u64, E
 }
 
 /// Resolve optional `allowed_labels` / `exclude_labels` slices into a 256-bit label mask.
+///
+/// # Errors
+///
+/// Returns [`EngineError::InvalidArgument`] if a provided list is empty or names an unknown label.
 pub fn parse_label_mask(
     schema: &Schema,
     allowed: Option<&[String]>,
@@ -430,6 +446,11 @@ pub fn parse_label_mask(
 }
 
 /// Compile a slice of [`HopStageSpec`] into a validated [`HopTemplate`].
+///
+/// # Errors
+///
+/// Returns [`EngineError::InvalidArgument`] if `stages` is empty, exceeds `max_stages`,
+/// or references unknown edge types or labels.
 pub fn compile_hop_stages(
     schema: &Schema,
     stages: &[HopStageSpec],
@@ -641,6 +662,10 @@ pub struct DeltaMutation {
 
 impl DeltaMutation {
     /// Parse a JSON delta mutation payload (`{ "addEdges": [...], "deleteEdges": [...], "patchNodes": [...] }`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if the JSON syntax, field names, or entry values are invalid.
     pub fn from_json(raw: &str) -> Result<Self, EngineError> {
         let mut p = JsonParser::new(raw.trim());
         p.expect_byte(b'{').map_err(EngineError::InvalidArgument)?;
@@ -695,6 +720,10 @@ impl DeltaMutation {
 
     /// Transactionally validate and apply this mutation batch to `base`, returning the updated
     /// [`DeltaOverlay`] on success or leaving `base` untouched on any validation/capacity error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if any referenced node/edge type is missing or a delta capacity/validation check fails.
     pub fn apply_to(&self, snap: &Snapshot, base: &DeltaOverlay) -> Result<DeltaOverlay, EngineError> {
         let mut next = base.clone();
         let resolve_node_spec = |spec: &str, role: &str| -> Result<NodeId, EngineError> {
@@ -817,6 +846,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Resolve a node reference (`"Label:key"`, raw key, or `"#id"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::NotFound`] if `spec` does not resolve to a node in the snapshot.
     pub fn resolve_node(&self, spec: &str) -> Result<NodeId, EngineError> {
         self.snap.resolve_ref(spec).ok_or_else(|| EngineError::NotFound(format!("node '{spec}' not found")))
     }
@@ -825,6 +858,10 @@ impl<'a> QueryEngine<'a> {
     /// 1. Explicit non-empty `requested` -> exact match in `schema.profiles`, or `"default"` fallback.
     /// 2. `None` -> configured `default_profile` (if any), else schema's `"default"` profile, else
     ///    `schema.default_profile()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if an explicit profile name is unknown.
     pub fn resolve_profile(&self, requested: Option<&str>) -> Result<Profile, EngineError> {
         let req = requested.map(str::trim).filter(|s| !s.is_empty());
         if let Some(name) = req {
@@ -845,6 +882,11 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Validate and resolve a [`QuerySpec`] into a [`ResolvedQuery`] ready for view construction and dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if the profile, filters, bounds, temporal rules,
+    /// or hop template are invalid.
     pub fn resolve(&self, spec: &QuerySpec) -> Result<ResolvedQuery, EngineError> {
         let profile = self.resolve_profile(spec.profile.as_deref())?;
         let rules = self.snap.profile_rules(&profile);
@@ -919,6 +961,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Search nodes by case-insensitive key/name substring or top degree, respecting optional label filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `label` is unknown in the snapshot schema.
     pub fn search_nodes(
         &self,
         query: &str,
@@ -977,6 +1023,10 @@ impl<'a> QueryEngine<'a> {
     /// Execute a hop-constrained weighted shortest-path query (`source -> target`), dispatching
     /// automatically across Tier 2 [`ProfileAccelerator`] (when provided and eligible),
     /// temporal / hop-template solver, and predicate-pushed Bellman-Ford / A*.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `spec` fails validation.
     #[expect(
         clippy::too_many_arguments,
         reason = "public engine entry point accepts explicit query inputs and optional accelerator"
@@ -1023,6 +1073,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Execute a hop-constrained weighted shortest-path query (`source -> target`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `spec` fails validation.
     pub fn pair(
         &self,
         searcher: &mut Searcher,
@@ -1035,6 +1089,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Execute Yen's `k`-shortest simple paths (`source -> target`), with full temporal/template/predicate/delta dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `spec` fails validation.
     pub fn yens(
         &self,
         searcher: &mut Searcher,
@@ -1061,6 +1119,11 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Execute hop-bounded simple-path enumeration (`shortest_only` or `[min_hops..=max_hops]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `spec` is invalid, uses unsupported temporal/template options,
+    /// or has `minHops > maxHops`.
     pub fn enumerate(
         &self,
         source: NodeId,
@@ -1093,6 +1156,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Expand the deterministic `depth`-hop induced neighbourhood around `source`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `spec` fails validation or specifies unsupported options.
     pub fn expand(
         &self,
         source: NodeId,
@@ -1110,6 +1177,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Execute bounded single-source shortest-path reachability from `source`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `spec` fails validation or specifies unsupported options.
     pub fn reach(
         &self,
         searcher: &mut Searcher,
@@ -1131,6 +1202,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Execute multi-source bridge / meeting-point discovery across `seeds`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `spec` fails validation or specifies unsupported options.
     pub fn meet(
         &self,
         searcher: &mut Searcher,
@@ -1153,6 +1228,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Detect bounded simple cycles returning to `seed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `spec` fails validation or `minHops > maxHops`.
     pub fn cycles(&self, seed: NodeId, spec: &QuerySpec, cancel: CancelToken<'_>) -> Result<CyclesResult, EngineError> {
         let resolved = self.resolve(spec)?;
         let named_borrowed = spec.borrowed_named_predicates();
@@ -1176,6 +1255,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Execute Local Push Personalized `PageRank` around `seeds`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `spec`, `alpha`, or `eps` are invalid.
     pub fn ppr(&self, seeds: &[NodeId], spec: &QuerySpec, cancel: CancelToken<'_>) -> Result<PprResult, EngineError> {
         let resolved = self.resolve(spec)?;
         let named_borrowed = spec.borrowed_named_predicates();
@@ -1200,6 +1283,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Compute weakly connected components under `spec` (respecting predicates, label filters, and delta).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `spec` fails validation or specifies unsupported options.
     pub fn components(&self, spec: &QuerySpec, cancel: CancelToken<'_>) -> Result<Option<Components>, EngineError> {
         let resolved = self.resolve(spec)?;
         let named_borrowed = spec.borrowed_named_predicates();
@@ -1399,6 +1486,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Format one node (with delta-merged attributes if `include_attrs`) as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::NotFound`] if `node_id` is out of range for the snapshot.
     pub fn node_json(&self, node_id: NodeId, include_attrs: bool) -> Result<String, EngineError> {
         if (node_id as usize) >= self.snap.graph.node_count() {
             return Err(EngineError::NotFound(format!(
@@ -1412,6 +1503,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Search nodes and return a JSON array with delta-merged attributes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `label` is unknown in the snapshot schema.
     pub fn search_nodes_json(
         &self,
         query: &str,
@@ -1434,6 +1529,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Run `pair` and serialize the delta-hydrated JSON result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`EngineError`] from [`Self::pair`].
     pub fn pair_json(
         &self,
         searcher: &mut Searcher,
@@ -1460,6 +1559,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Run `yens` and serialize the delta-hydrated JSON result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`EngineError`] from [`Self::yens`].
     pub fn yens_json(
         &self,
         searcher: &mut Searcher,
@@ -1493,6 +1596,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Run `enumerate` (`shortest_only = true` or `false`) and serialize the delta-hydrated JSON result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`EngineError`] from [`Self::enumerate`].
     pub fn enumerate_json(
         &self,
         source: NodeId,
@@ -1518,6 +1625,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Run `expand` and serialize the delta-hydrated JSON result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`EngineError`] from [`Self::expand`].
     pub fn expand_json(
         &self,
         source: NodeId,
@@ -1585,6 +1696,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Run `reach` and serialize the delta-hydrated JSON result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`EngineError`] from [`Self::reach`].
     pub fn reach_json(
         &self,
         searcher: &mut Searcher,
@@ -1617,6 +1732,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Run `meet` and serialize the delta-hydrated JSON result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`EngineError`] from [`Self::meet`].
     pub fn meet_json(
         &self,
         searcher: &mut Searcher,
@@ -1657,6 +1776,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Run `cycles` and serialize the delta-hydrated JSON result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`EngineError`] from [`Self::cycles`].
     pub fn cycles_json(&self, seed: NodeId, spec: &QuerySpec, cancel: CancelToken<'_>) -> Result<String, EngineError> {
         let cycles = self.cycles(seed, spec, cancel)?;
         let mut out = String::from("{\"cycles\":[");
@@ -1675,6 +1798,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Run `ppr` and serialize the delta-hydrated JSON result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`EngineError`] from [`Self::ppr`].
     pub fn ppr_json(&self, seeds: &[NodeId], spec: &QuerySpec, cancel: CancelToken<'_>) -> Result<String, EngineError> {
         let ppr = self.ppr(seeds, spec, cancel)?;
         let mut out = String::from("{\"scores\":[");
@@ -1695,6 +1822,10 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Run `components` and serialize the JSON result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `spec` is invalid or [`EngineError::Cancelled`] if cancelled.
     pub fn components_json(
         &self,
         top: usize,
@@ -2029,6 +2160,18 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+fn narrow_finite_f32(raw: f64, err_msg: impl FnOnce() -> String) -> Result<f32, String> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "JSON numbers parse as f64 and intentionally narrow to f32 with finiteness check"
+    )]
+    let v = raw as f32;
+    if !v.is_finite() {
+        return Err(err_msg());
+    }
+    Ok(v)
+}
+
 fn parse_temporal_object(p: &mut JsonParser<'_>) -> Result<TemporalBounds, String> {
     p.expect_byte(b'{')?;
     let mut tb = TemporalBounds::none();
@@ -2083,18 +2226,12 @@ fn parse_predicate_object(p: &mut JsonParser<'_>, spec: &mut QuerySpec) -> Resul
                 "maxAmount" | "max_amount" => spec.max_amount = Some(p.parse_f64()?),
                 "allowedNodeCodes" | "allowed_node_codes" => spec.allowed_node_codes = Some(p.parse_u32_array()?),
                 "minNodeScore" | "min_node_score" => {
-                    let v = p.parse_f64()? as f32;
-                    if !v.is_finite() {
-                        return Err("minNodeScore must be finite".to_string());
-                    }
-                    spec.min_node_score = Some(v);
+                    spec.min_node_score =
+                        Some(narrow_finite_f32(p.parse_f64()?, || "minNodeScore must be finite".to_string())?);
                 }
                 "maxNodeScore" | "max_node_score" => {
-                    let v = p.parse_f64()? as f32;
-                    if !v.is_finite() {
-                        return Err("maxNodeScore must be finite".to_string());
-                    }
-                    spec.max_node_score = Some(v);
+                    spec.max_node_score =
+                        Some(narrow_finite_f32(p.parse_f64()?, || "maxNodeScore must be finite".to_string())?);
                 }
                 "named" | "namedPredicates" | "named_predicates" => {
                     spec.named_predicates.extend(parse_named_predicates_array(p)?);
@@ -2216,21 +2353,15 @@ fn parse_named_predicates_array(p: &mut JsonParser<'_>) -> Result<Vec<NamedHotPr
                 let min = min_raw
                     .as_deref()
                     .map(|t| {
-                        let v = t.parse::<f64>().map_err(|_| format!("invalid f32 min '{t}'"))? as f32;
-                        if !v.is_finite() {
-                            return Err(format!("non-finite f32 min '{t}'"));
-                        }
-                        Ok(v)
+                        let raw = t.parse::<f64>().map_err(|_| format!("invalid f32 min '{t}'"))?;
+                        narrow_finite_f32(raw, || format!("non-finite f32 min '{t}'"))
                     })
                     .transpose()?;
                 let max = max_raw
                     .as_deref()
                     .map(|t| {
-                        let v = t.parse::<f64>().map_err(|_| format!("invalid f32 max '{t}'"))? as f32;
-                        if !v.is_finite() {
-                            return Err(format!("non-finite f32 max '{t}'"));
-                        }
-                        Ok(v)
+                        let raw = t.parse::<f64>().map_err(|_| format!("invalid f32 max '{t}'"))?;
+                        narrow_finite_f32(raw, || format!("non-finite f32 max '{t}'"))
                     })
                     .transpose()?;
                 NamedHotBoundSpec::F32 { min, max }
@@ -2359,11 +2490,7 @@ fn parse_add_edges_array(p: &mut JsonParser<'_>) -> Result<Vec<DeltaAddEdgeSpec>
                         "to" | "dst" | "target" => to = Some(p.parse_node_ref_or_u32()?),
                         "edgeType" | "edge_type" | "type" => edge_type = Some(p.parse_string_or_u32()?),
                         "weight" => {
-                            let w = p.parse_f64()? as f32;
-                            if !w.is_finite() {
-                                return Err("weight must be finite".to_string());
-                            }
-                            weight = Some(w);
+                            weight = Some(narrow_finite_f32(p.parse_f64()?, || "weight must be finite".to_string())?);
                         }
                         "timestamp" | "ts" => timestamp = Some(p.parse_i64()?),
                         "amount" => amount = Some(p.parse_f64()?),
@@ -2746,7 +2873,7 @@ mod tests {
         let (path, _) = eng.pair(&mut sc, 0, 1, &spec, CancelToken::none()).unwrap();
         assert_eq!(path.expect("0->1 edge").nodes, vec![0, 1]);
         assert!(eng.hydrate_node_attrs(0).iter().any(|(k, v)| k == "ok" && *v == AttrValue::Bool(true)));
-        assert!(eng.hydrate_node_attrs(1).is_empty());
+        assert_eq!(eng.hydrate_node_attrs(1), Vec::new());
     }
 
     #[test]

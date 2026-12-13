@@ -46,6 +46,7 @@ struct GroupLut {
     total: u8,
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "2-bit Group Varint length fields (+1) are always in 1..=4")]
 const fn build_group_lut() -> [GroupLut; 256] {
     let mut lut = [GroupLut { len: [1; 4], off: [0; 4], total: 4 }; 256];
     let mut ctrl = 0usize;
@@ -64,6 +65,7 @@ const GROUP_LUT: [GroupLut; 256] = build_group_lut();
 const LEN_MASK: [u32; 5] = [0, 0x0000_00FF, 0x0000_FFFF, 0x00FF_FFFF, 0xFFFF_FFFF];
 
 #[inline]
+#[expect(clippy::cast_possible_truncation, reason = "LEB128 intentionally encodes the low 7 bits per output byte")]
 fn encode_leb128_u64(mut v: u64, out: &mut Vec<u8>) {
     while v >= 0x80 {
         out.push(((v as u8) & 0x7F) | 0x80);
@@ -73,6 +75,7 @@ fn encode_leb128_u64(mut v: u64, out: &mut Vec<u8>) {
 }
 
 #[inline]
+#[expect(clippy::cast_possible_truncation, reason = "LEB128 intentionally encodes the low 7 bits per output byte")]
 fn encode_leb128_u32(mut v: u32, out: &mut Vec<u8>) {
     while v >= 0x80 {
         out.push(((v as u8) & 0x7F) | 0x80);
@@ -663,7 +666,7 @@ mod tests {
 
         // Empty row.
         encode_row(&[], &[], &mut scratch, &mut encoded);
-        assert!(encoded.is_empty());
+        assert_eq!(encoded, Vec::<u8>::new());
         assert_eq!(RowRuns::new(&encoded).count(), 0);
         assert_eq!(validate_row(&encoded, 10, 4, Some(0)).unwrap(), 0);
 
@@ -726,7 +729,7 @@ mod tests {
             if i == 256 || i == 257 || i == 512 || i == 1024 || i == 2599 {
                 // delta == 0 right across skip boundaries and at the end
             } else {
-                cur += (i as u32 % 7) + 1;
+                cur += u32::try_from(i % 7).unwrap() + 1;
             }
             hub_targets.push(cur);
             et.push(c2);
@@ -742,8 +745,8 @@ mod tests {
         // Verify the mega-hub run emitted a skip table and finds all targets (including duplicates across boundaries).
         let runs: Vec<_> = RowRuns::new(&encoded).collect();
         assert_eq!(runs.len(), 3);
-        assert!(runs[0].skip_table.is_empty());
-        assert!(runs[1].skip_table.is_empty());
+        assert_eq!(runs[0].skip_table, b"");
+        assert_eq!(runs[1].skip_table, b"");
         assert_eq!(runs[2].skip_table.len(), (2600 / SKIP_STRIDE) * SKIP_ENTRY_BYTES);
 
         for probe in [
@@ -796,7 +799,7 @@ mod tests {
 
         // Corrupt skip-table entry must be rejected unconditionally (not only in Full mode).
         let hub_et = vec![arc_code(0, true); SKIP_MIN_RUN_LEN];
-        let hub_adj: Vec<NodeId> = (0..SKIP_MIN_RUN_LEN as NodeId).collect();
+        let hub_adj: Vec<NodeId> = (0..u32::try_from(SKIP_MIN_RUN_LEN).unwrap()).collect();
         encoded.clear();
         encode_row(&hub_et, &hub_adj, &mut scratch, &mut encoded);
         assert_eq!(validate_row(&encoded, SKIP_MIN_RUN_LEN + 1, 2, Some(SKIP_MIN_RUN_LEN)).unwrap(), SKIP_MIN_RUN_LEN);

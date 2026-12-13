@@ -23,13 +23,19 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
-    #[expect(clippy::cast_sign_loss, reason = "percentile p is clamped to [0.0, 1.0]")]
+    #[expect(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "benchmark sample count and clamped percentile index fit cleanly in f64/usize"
+    )]
     let idx = ((sorted.len() as f64 - 1.0) * p.clamp(0.0, 1.0)).round() as usize;
     sorted[idx.min(sorted.len() - 1)]
 }
 
 fn report(name: &str, mut samples_us: Vec<f64>) {
     samples_us.sort_by(f64::total_cmp);
+    #[expect(clippy::cast_precision_loss, reason = "benchmark sample count is small enough for exact f64 conversion")]
     let mean = samples_us.iter().sum::<f64>() / samples_us.len().max(1) as f64;
     let p50 = percentile(&samples_us, 0.50);
     let p95 = percentile(&samples_us, 0.95);
@@ -41,7 +47,8 @@ fn report(name: &str, mut samples_us: Vec<f64>) {
 }
 
 fn main() {
-    let nodes = 50_000usize;
+    const NODES: u32 = 50_000;
+    let nodes = NODES as usize;
     let t_gen = Instant::now();
     let snap = generate_synthetic(&SynthConfig {
         node_count: nodes,
@@ -52,12 +59,13 @@ fn main() {
         dataset: "bench-50k".into(),
         schema: None,
     });
+    #[expect(clippy::cast_precision_loss, reason = "byte count converted to MiB for benchmark summary display")]
+    let hot_mib = snap.hot_bytes() as f64 / (1024.0 * 1024.0);
     println!(
-        "Graph: {} nodes, {} edges (generated in {:.1} ms, hot={:.2} MiB)",
+        "Graph: {} nodes, {} edges (generated in {:.1} ms, hot={hot_mib:.2} MiB)",
         snap.graph.node_count(),
         snap.provenance.edge_count,
         t_gen.elapsed().as_secs_f64() * 1000.0,
-        snap.hot_bytes() as f64 / (1024.0 * 1024.0)
     );
 
     let g = &snap.graph;
@@ -65,8 +73,7 @@ fn main() {
     let view = g.view(mask, 2_000, Direction::Undirected);
     let mut searcher = Searcher::new(g.node_count());
 
-    let n_u32 = nodes as u32;
-    let pairs: Vec<(u32, u32)> = (0..100u32).map(|i| ((i * 397 + 17) % n_u32, (i * 991 + 503) % n_u32)).collect();
+    let pairs: Vec<(u32, u32)> = (0..100u32).map(|i| ((i * 397 + 17) % NODES, (i * 991 + 503) % NODES)).collect();
 
     // 1. Single shortest path (without reverse A* potential).
     let mut s_pair = Vec::with_capacity(pairs.len());
@@ -163,8 +170,8 @@ fn bench_predicate_pushdown(nodes: usize, mask: u64, pairs: &[(u32, u32)]) {
         schema: None,
     });
     let arc_count = hot_snap.graph.arc_count();
-    let arc_ts: Vec<i64> = (0..arc_count).map(|i| 1_700_000_000 + i64::from((i % 10_000) as u32)).collect();
-    let arc_amt: Vec<f64> = (0..arc_count).map(|i| ((i * 37) % 10_000) as f64).collect();
+    let arc_ts: Vec<i64> = (0..arc_count).map(|i| 1_700_000_000 + i64::try_from(i % 10_000).unwrap_or(0)).collect();
+    let arc_amt: Vec<f64> = (0..arc_count).map(|i| f64::from(u32::try_from((i * 37) % 10_000).unwrap_or(0))).collect();
     hot_snap.graph.set_arc_timestamps(arc_ts);
     hot_snap.graph.set_arc_amounts(arc_amt);
     let pred = EdgePredicate { min_ts: Some(1_700_005_000), min_amount: Some(5_000.0), ..Default::default() };
@@ -181,12 +188,14 @@ fn bench_predicate_pushdown(nodes: usize, mask: u64, pairs: &[(u32, u32)]) {
 
 fn bench_checksums() {
     // CRC32C vs FNV-1a-64 checksum throughput (16 MiB deterministic buffer).
-    let buf_mib = 16usize;
-    let buf: Vec<u8> =
-        (0..(buf_mib * 1024 * 1024)).map(|i| ((i.wrapping_mul(131).wrapping_add(7)) & 0xff) as u8).collect();
-    let mut crc_samples = Vec::with_capacity(20);
-    let mut fnv_samples = Vec::with_capacity(20);
-    for _ in 0..20 {
+    const BUF_MIB: u32 = 16;
+    const SAMPLES: u32 = 20;
+    let buf: Vec<u8> = (0..(BUF_MIB as usize * 1024 * 1024))
+        .map(|i| u8::try_from((i.wrapping_mul(131).wrapping_add(7)) & 0xff).unwrap_or(0))
+        .collect();
+    let mut crc_samples = Vec::with_capacity(SAMPLES as usize);
+    let mut fnv_samples = Vec::with_capacity(SAMPLES as usize);
+    for _ in 0..SAMPLES {
         let t0 = Instant::now();
         black_box(crc32c(black_box(&buf)));
         crc_samples.push(t0.elapsed().as_secs_f64() * 1e6);
@@ -195,14 +204,16 @@ fn bench_checksums() {
         black_box(fnv1a_64(black_box(&buf)));
         fnv_samples.push(t1.elapsed().as_secs_f64() * 1e6);
     }
-    let crc_mean_s = (crc_samples.iter().sum::<f64>() / crc_samples.len() as f64) * 1e-6;
-    let fnv_mean_s = (fnv_samples.iter().sum::<f64>() / fnv_samples.len() as f64) * 1e-6;
+    let sample_count = f64::from(SAMPLES);
+    let crc_mean_s = (crc_samples.iter().sum::<f64>() / sample_count) * 1e-6;
+    let fnv_mean_s = (fnv_samples.iter().sum::<f64>() / sample_count) * 1e-6;
+    let payload_gib = f64::from(BUF_MIB) / 1024.0;
     report("checksum crc32c (16 MiB)", crc_samples);
     report("checksum fnv1a_64 (16 MiB)", fnv_samples);
     println!(
         "Checksum throughput: CRC32C={:.2} GiB/s, FNV-1a-64={:.2} GiB/s ({:.1}x)",
-        (buf_mib as f64 / 1024.0) / crc_mean_s,
-        (buf_mib as f64 / 1024.0) / fnv_mean_s,
+        payload_gib / crc_mean_s,
+        payload_gib / fnv_mean_s,
         fnv_mean_s / crc_mean_s
     );
 }

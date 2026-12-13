@@ -276,6 +276,11 @@ impl DeltaOverlay {
     ///
     /// Note: base-CSR tombstones in `deleted_edges` only suppress base CSR arcs, so deleting a
     /// base edge `(u, v, et)` and then adding a replacement `(u, v, et)` cleanly replaces it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError::InvalidEdge`] if the edge is a self-loop or has invalid type/weight/amount,
+    /// or [`DeltaError::CapacityExceeded`] if the added-edge limit would be exceeded.
     pub fn add_edge(&mut self, edge: DeltaEdge) -> Result<(), DeltaError> {
         if edge.from == edge.to {
             return Err(DeltaError::InvalidEdge("self-loops (from == to) are not supported".into()));
@@ -326,6 +331,11 @@ impl DeltaOverlay {
     }
 
     /// Tombstone `(from, to, edge_type)` in the base snapshot and remove any matching added delta edges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError::InvalidEdge`] if `edge_type` is out of range or
+    /// [`DeltaError::CapacityExceeded`] if the tombstone limit would be exceeded.
     pub fn delete_edge(&mut self, from: NodeId, to: NodeId, edge_type: EdgeTypeId) -> Result<(), DeltaError> {
         if (edge_type as usize) >= MAX_EDGE_TYPES {
             return Err(DeltaError::InvalidEdge(format!(
@@ -382,6 +392,10 @@ impl DeltaOverlay {
     }
 
     /// Patch a single attribute on `node`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError::CapacityExceeded`] if node-count or attribute-byte limits would be exceeded.
     pub fn patch_node_attr(&mut self, node: NodeId, key: String, value: AttrValue) -> Result<(), DeltaError> {
         if !self.node_attr_patches.contains_key(&node) && self.node_attr_patches.len() >= self.limits.max_patched_nodes
         {
@@ -407,6 +421,10 @@ impl DeltaOverlay {
     }
 
     /// Merge a map of attribute patches onto `node`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError::CapacityExceeded`] if node-count or attribute-byte limits would be exceeded.
     pub fn patch_node_attrs(
         &mut self,
         node: NodeId,
@@ -720,7 +738,12 @@ mod tests {
                 let mut rev = p.nodes.clone();
                 rev.reverse();
                 let nodes = if dir == Direction::Undirected && rev < p.nodes { rev } else { p.nodes.clone() };
-                (nodes, (p.cost * 1e6).round() as i64)
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "test path costs are small finite values quantized for sorting"
+                )]
+                let qcost = (p.cost * 1e6).round() as i64;
+                (nodes, qcost)
             };
             let mut delta_cycles: Vec<_> = cd.cycles.iter().map(&canon_cycle).collect();
             let mut mat_cycles: Vec<_> = cm.cycles.iter().map(&canon_cycle).collect();

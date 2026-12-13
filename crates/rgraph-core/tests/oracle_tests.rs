@@ -36,8 +36,29 @@ impl Rng {
     }
 
     fn range(&mut self, upper: usize) -> usize {
-        (self.next() as usize) % upper
+        let upper_u64 = u64::try_from(upper).unwrap();
+        usize::try_from(self.next() % upper_u64).unwrap()
     }
+
+    fn range_u32(&mut self, upper: usize) -> u32 {
+        u32::try_from(self.range(upper)).unwrap()
+    }
+
+    fn range_u8(&mut self, upper: usize) -> u8 {
+        u8::try_from(self.range(upper)).unwrap()
+    }
+
+    fn range_f32(&mut self, upper: u16) -> f32 {
+        f32::from(u16::try_from(self.range(usize::from(upper))).unwrap())
+    }
+
+    fn range_f64(&mut self, upper: u32) -> f64 {
+        f64::from(self.range_u32(usize::try_from(upper).unwrap()))
+    }
+}
+
+fn wrap_node(val: usize, n: usize) -> NodeId {
+    NodeId::try_from(val % n).unwrap()
 }
 
 type PathSignature = (Vec<NodeId>, Vec<(EdgeTypeId, bool)>);
@@ -127,30 +148,30 @@ fn brute_force_simple_paths(view: View<'_>, src: NodeId, dst: NodeId, max_hops: 
 }
 
 fn random_graph(rng: &mut Rng) -> (Schema, Graph, Profile) {
-    let mut s = Schema::new(if rng.range(2) == 0 { 0.35 } else { 0.0 });
-    let l0 = s.add_label("Node", false).unwrap();
-    let l1 = s.add_label("Org", true).unwrap();
+    let mut schema = Schema::new(if rng.range(2) == 0 { 0.35 } else { 0.0 });
+    let l0 = schema.add_label("Node", false).unwrap();
+    let l1 = schema.add_label("Org", true).unwrap();
     // Mix of undirected, directed, asymmetric, and fractional weights.
-    let e0 = s.add_edge_type("UNDIR", 0.25, false).unwrap();
-    let e1 = s.add_edge_type_with_reverse("ASYM", 0.7, true, Some(2.1)).unwrap();
-    let e2 = s.add_edge_type("DIR", 1.3, true).unwrap();
-    let e3 = s.add_edge_type("MASS", 0.9, true).unwrap();
+    let e0 = schema.add_edge_type("UNDIR", 0.25, false).unwrap();
+    let e1 = schema.add_edge_type_with_reverse("ASYM", 0.7, true, Some(2.1)).unwrap();
+    let e2 = schema.add_edge_type("DIR", 1.3, true).unwrap();
+    let e3 = schema.add_edge_type("MASS", 0.9, true).unwrap();
 
-    let n = 6 + rng.range(5); // 6..10 nodes
-    let labels: Vec<u8> = (0..n).map(|_| if rng.range(3) == 0 { l1 } else { l0 }).collect();
-    let m = 12 + rng.range(16);
-    let mut edges = Vec::with_capacity(m);
-    for _ in 0..m {
-        let u = rng.range(n) as NodeId;
-        let mut v = rng.range(n) as NodeId;
+    let node_count = 6 + rng.range(5); // 6..10 nodes
+    let labels: Vec<u8> = (0..node_count).map(|_| if rng.range(3) == 0 { l1 } else { l0 }).collect();
+    let edge_count = 12 + rng.range(16);
+    let mut edges = Vec::with_capacity(edge_count);
+    for _ in 0..edge_count {
+        let u = rng.range_u32(node_count);
+        let mut v = rng.range_u32(node_count);
         if u == v {
-            v = ((v as usize + 1) % n) as NodeId;
+            v = wrap_node(v as usize + 1, node_count);
         }
         let et = [e0, e1, e2, e3][rng.range(4)];
-        let w = if rng.range(4) == 0 { Some(0.15 + (rng.range(20) as f32) * 0.15) } else { None };
-        edges.push((u, v, et, w));
+        let weight = if rng.range(4) == 0 { Some(0.15 + rng.range_f32(20) * 0.15) } else { None };
+        edges.push((u, v, et, weight));
     }
-    let g = build_csr(&s, n, labels, &edges, None);
+    let graph = build_csr(&schema, node_count, labels, &edges, None);
 
     let mut mass_limits = BTreeMap::new();
     if rng.range(2) == 0 {
@@ -158,7 +179,7 @@ fn random_graph(rng: &mut Rng) -> (Schema, Graph, Profile) {
     }
     let profile = Profile {
         name: "oracle".into(),
-        allowed_types: s.all_edge_types_mask(),
+        allowed_types: schema.all_edge_types_mask(),
         direction: Direction::Undirected,
         hub_threshold: if rng.range(2) == 0 { 6 } else { 50 },
         max_hops: 5,
@@ -166,7 +187,7 @@ fn random_graph(rng: &mut Rng) -> (Schema, Graph, Profile) {
         exempt_endpoints: rng.range(2) == 0,
         mass_limits,
     };
-    (s, g, profile)
+    (schema, graph, profile)
 }
 
 #[test]
@@ -181,13 +202,13 @@ fn randomized_oracle_matches_search_yen_and_enumerate_across_all_directions() {
         let dir = dirs[trial % dirs.len()];
         let view = g.view_for(&profile).with_rules(&rules).with_direction(dir);
 
-        let src = rng.range(n) as NodeId;
-        let mut dst = rng.range(n) as NodeId;
+        let src = rng.range_u32(n);
+        let mut dst = rng.range_u32(n);
         if dst == src {
-            dst = ((dst as usize + 1) % n) as NodeId;
+            dst = wrap_node(dst as usize + 1, n);
         }
-        let max_hops = 3 + (rng.range(3) as u8); // 3..=5
-        let cost_cap = 4.5 + (rng.range(6) as f64);
+        let max_hops = 3 + rng.range_u8(3); // 3..=5
+        let cost_cap = 4.5 + rng.range_f64(6);
 
         let truth = brute_force_simple_paths(view, src, dst, max_hops, cost_cap);
 
@@ -293,9 +314,9 @@ fn out_of_bounds_node_ids_never_panic() {
         1,
         Bounds { min_hops: 1, max_hops: 4, limit: 10, shortest_only: true, budget: 0 },
     );
-    assert!(en.paths.is_empty());
+    assert_eq!(en.paths.len(), 0);
     let nb = expand::neighbourhood(view, 99, 2, 10);
-    assert!(nb.nodes.is_empty());
+    assert_eq!(nb.nodes, Vec::<NodeId>::new());
 }
 
 #[expect(
@@ -386,7 +407,7 @@ fn brute_force_ppr(view: View<'_>, seeds: &[NodeId], alpha: f64) -> Vec<f64> {
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut is_pruned_hub = vec![false; n];
     for (u_idx, nbrs) in adj.iter_mut().enumerate() {
-        let u = u_idx as NodeId;
+        let u = NodeId::try_from(u_idx).unwrap();
         let is_seed = seed_set.contains(&u);
         if !is_seed && view.is_hub(u) {
             is_pruned_hub[u_idx] = true;
@@ -401,7 +422,7 @@ fn brute_force_ppr(view: View<'_>, seeds: &[NodeId], alpha: f64) -> Vec<f64> {
     }
 
     let mut teleport = vec![0.0f64; n];
-    let inv_s = 1.0 / (valid_seeds.len() as f64);
+    let inv_s = 1.0 / f64::from(u32::try_from(valid_seeds.len()).unwrap());
     for &s in &valid_seeds {
         teleport[s as usize] += inv_s;
     }
@@ -428,7 +449,7 @@ fn brute_force_ppr(view: View<'_>, seeds: &[NodeId], alpha: f64) -> Vec<f64> {
             if deg == 0 {
                 dangling_mass += ru;
             } else {
-                let share = (1.0 - alpha) * ru / (deg as f64);
+                let share = (1.0 - alpha) * ru / f64::from(u32::try_from(deg).unwrap());
                 for &v in &adj[u] {
                     next_r[v] += share;
                 }
@@ -468,14 +489,15 @@ fn randomized_analytics_oracle_matches_reach_meet_cycles_and_ppr() {
         let view = g.view_for(&profile).with_rules(&rules).with_direction(dir);
         let mut sc = Searcher::new(n);
 
-        let src = rng.range(n) as NodeId;
-        let max_hops = 3 + (rng.range(2) as u8); // 3..=4
-        let cost_cap = 4.0 + (rng.range(6) as f64);
+        let src = rng.range_u32(n);
+        let max_hops = 3 + rng.range_u8(2); // 3..=4
+        let cost_cap = 4.0 + rng.range_f64(6);
+        let n_id = NodeId::try_from(n).unwrap();
 
         // 1. analytics::reach vs brute-force cheapest simple path to every node v != src.
         let r = analytics::reach(&mut sc, view, src, max_hops, cost_cap, 0, CancelToken::none());
         let mut expected_reach: BTreeMap<NodeId, f64> = BTreeMap::new();
-        for v in 0..n as NodeId {
+        for v in 0..n_id {
             if v == src {
                 continue;
             }
@@ -503,15 +525,15 @@ fn randomized_analytics_oracle_matches_reach_meet_cycles_and_ppr() {
 
         // 2. analytics::meet vs brute-force per-seed reach intersection.
         let s1 = src;
-        let s2 = ((src as usize + 1 + rng.range(n - 1)) % n) as NodeId;
-        let s3 = ((s2 as usize + 1 + rng.range(n - 1)) % n) as NodeId;
+        let s2 = wrap_node(src as usize + 1 + rng.range(n - 1), n);
+        let s3 = wrap_node(s2 as usize + 1 + rng.range(n - 1), n);
         let seeds = if s3 == s1 { vec![s1, s2] } else { vec![s1, s2, s3] };
         let seed_set: BTreeSet<NodeId> = seeds.iter().copied().collect();
         let min_seeds = 2;
         let m = analytics::meet(&mut sc, view, &seeds, max_hops, cost_cap, min_seeds, 0, CancelToken::none());
 
         let mut expected_meet: BTreeMap<NodeId, (usize, f64)> = BTreeMap::new();
-        for v in 0..n as NodeId {
+        for v in 0..n_id {
             if seed_set.contains(&v) {
                 continue;
             }
@@ -623,7 +645,7 @@ fn ppr_does_not_stall_on_high_indegree_dangling_sink_blocked_hub_or_masked_edges
     let n = 160usize;
     let mut edges = Vec::new();
     edges.push((0, 1, wire, None));
-    for u in 2..n as NodeId {
+    for u in 2..NodeId::try_from(n).unwrap() {
         edges.push((u, 1, wire, None));
     }
     let g = build_csr(&s, n, vec![acc; n], &edges, None);
@@ -715,30 +737,30 @@ fn randomized_oracle_matches_with_allowed_labels_across_all_directions() {
     let dirs = [Direction::Undirected, Direction::Outgoing, Direction::Incoming, Direction::Schema];
 
     for trial in 0..36 {
-        let mut s = Schema::new(if rng.range(2) == 0 { 0.3 } else { 0.0 });
-        let l0 = s.add_label("Person", false).unwrap();
-        let l1 = s.add_label("Company", true).unwrap();
-        let l2 = s.add_label("Account", false).unwrap();
-        let e0 = s.add_edge_type("UNDIR", 0.5, false).unwrap();
-        let e1 = s.add_edge_type_with_reverse("ASYM", 0.8, true, Some(1.9)).unwrap();
-        let e2 = s.add_edge_type("DIR", 1.1, true).unwrap();
+        let mut schema = Schema::new(if rng.range(2) == 0 { 0.3 } else { 0.0 });
+        let l0 = schema.add_label("Person", false).unwrap();
+        let l1 = schema.add_label("Company", true).unwrap();
+        let l2 = schema.add_label("Account", false).unwrap();
+        let e0 = schema.add_edge_type("UNDIR", 0.5, false).unwrap();
+        let e1 = schema.add_edge_type_with_reverse("ASYM", 0.8, true, Some(1.9)).unwrap();
+        let e2 = schema.add_edge_type("DIR", 1.1, true).unwrap();
 
-        let n = 7 + rng.range(4); // 7..10 nodes
+        let node_count = 7 + rng.range(4); // 7..10 nodes
         let label_choices = [l0, l1, l2];
-        let labels: Vec<u8> = (0..n).map(|_| label_choices[rng.range(3)]).collect();
-        let m = 14 + rng.range(14);
-        let mut edges = Vec::with_capacity(m);
-        for _ in 0..m {
-            let u = rng.range(n) as NodeId;
-            let mut v = rng.range(n) as NodeId;
+        let labels: Vec<u8> = (0..node_count).map(|_| label_choices[rng.range(3)]).collect();
+        let edge_count = 14 + rng.range(14);
+        let mut edges = Vec::with_capacity(edge_count);
+        for _ in 0..edge_count {
+            let u = rng.range_u32(node_count);
+            let mut v = rng.range_u32(node_count);
             if u == v {
-                v = ((v as usize + 1) % n) as NodeId;
+                v = wrap_node(v as usize + 1, node_count);
             }
             let et = [e0, e1, e2][rng.range(3)];
-            let w = if rng.range(4) == 0 { Some(0.25 + (rng.range(12) as f32) * 0.2) } else { None };
-            edges.push((u, v, et, w));
+            let weight = if rng.range(4) == 0 { Some(0.25 + rng.range_f32(12) * 0.2) } else { None };
+            edges.push((u, v, et, weight));
         }
-        let g = build_csr(&s, n, labels, &edges, None);
+        let graph = build_csr(&schema, node_count, labels, &edges, None);
         let dir = dirs[trial % dirs.len()];
 
         // Construct non-trivial allowed_labels masks (1 or 2 of the 3 labels allowed).
@@ -755,30 +777,30 @@ fn randomized_oracle_matches_with_allowed_labels_across_all_directions() {
         }
 
         let hub_threshold = if rng.range(2) == 0 { 6 } else { 50 };
-        let allowed_types = if trial % 4 == 0 { 1u64 << e0 } else { s.all_edge_types_mask() };
-        let view = g.view(allowed_types, hub_threshold, dir).with_allowed_labels(mask);
+        let allowed_types = if trial % 4 == 0 { 1u64 << e0 } else { schema.all_edge_types_mask() };
+        let view = graph.view(allowed_types, hub_threshold, dir).with_allowed_labels(mask);
 
-        let src = rng.range(n) as NodeId;
-        let mut dst = rng.range(n) as NodeId;
+        let src = rng.range_u32(node_count);
+        let mut dst = rng.range_u32(node_count);
         if dst == src {
-            dst = ((dst as usize + 1) % n) as NodeId;
+            dst = wrap_node(dst as usize + 1, node_count);
         }
-        let max_hops = 3 + (rng.range(2) as u8);
-        let cost_cap = 5.0 + (rng.range(5) as f64);
+        let max_hops = 3 + rng.range_u8(2);
+        let cost_cap = 5.0 + rng.range_f64(5);
 
         let truth = brute_force_simple_paths(view, src, dst, max_hops, cost_cap);
 
         // 1. Searcher (with Potential + pull-back) matches brute-force optimal path cost.
-        let mut sc = Searcher::new(n);
+        let mut sc = Searcher::new(node_count);
         let pot = Potential::build(view, &[dst], cost_cap * 0.5, 1024, 10_000);
         sc.run_to_with_cancel(view, src, dst, cost_cap, max_hops, Mask::default(), pot.as_ref(), CancelToken::none());
         let got_path = sc.path(view, dst);
         match (truth.first(), got_path) {
             (None, None) => {}
-            (Some((exp_cost, _, _)), Some(p)) => {
-                assert!((p.cost - exp_cost).abs() < 1e-6, "trial {trial}: pair {} != {exp_cost}", p.cost);
-                for &mid in &p.nodes[1..p.nodes.len() - 1] {
-                    assert!(view.is_label_allowed(g.label(mid)), "disallowed intermediate {mid}");
+            (Some((exp_cost, _, _)), Some(path)) => {
+                assert!((path.cost - exp_cost).abs() < 1e-6, "trial {trial}: pair {} != {exp_cost}", path.cost);
+                for &mid in &path.nodes[1..path.nodes.len() - 1] {
+                    assert!(view.is_label_allowed(graph.label(mid)), "disallowed intermediate {mid}");
                 }
             }
             (exp, got) => panic!("trial {trial} dir={dir:?}: pair exp={exp:?} got={got:?}"),
@@ -787,14 +809,17 @@ fn randomized_oracle_matches_with_allowed_labels_across_all_directions() {
         // 2. If view.is_reversible(), flipping src <-> dst must yield identical optimal cost.
         if view.is_reversible() {
             let rev_truth = brute_force_simple_paths(view, dst, src, max_hops, cost_cap);
-            assert_eq!(truth.first().map(|x| x.0.round() as i64), rev_truth.first().map(|x| x.0.round() as i64));
+            #[expect(clippy::cast_possible_truncation, reason = "oracle path costs are small bounded finite floats")]
+            {
+                assert_eq!(truth.first().map(|x| x.0.round() as i64), rev_truth.first().map(|x| x.0.round() as i64));
+            }
         }
 
         // 3. Yen k=4 matches brute-force top-k costs (also exercises endpoint-swap on reversible views).
         let (ranked, _) = yen::run(&mut sc, view, &NoopPathFilter, src, dst, 4, cost_cap, max_hops, 100);
         assert_eq!(ranked.len(), truth.len().min(4), "trial {trial} dir={dir:?}: yen count mismatch");
-        for (i, r) in ranked.iter().enumerate() {
-            assert!((r.path.cost - truth[i].0).abs() < 1e-6, "trial {trial} rank {i}: yen cost mismatch");
+        for (i, item) in ranked.iter().enumerate() {
+            assert!((item.path.cost - truth[i].0).abs() < 1e-6, "trial {trial} rank {i}: yen cost mismatch");
         }
 
         // 4. Enumerate (shortest_only = true and false) matches brute-force paths.
@@ -809,45 +834,46 @@ fn randomized_oracle_matches_with_allowed_labels_across_all_directions() {
         assert_eq!(en_pat.paths.len(), all_unbounded.len(), "trial {trial} dir={dir:?}: pattern count mismatch");
 
         // 5. Reach matches brute-force paths to allowed-label targets.
-        let r = analytics::reach(&mut sc, view, src, max_hops, cost_cap, 0, CancelToken::none());
+        let node_limit = NodeId::try_from(node_count).unwrap();
+        let reach_res = analytics::reach(&mut sc, view, src, max_hops, cost_cap, 0, CancelToken::none());
         let mut exp_reach: BTreeMap<NodeId, f64> = BTreeMap::new();
-        for v in 0..n as NodeId {
-            if v == src || !view.is_label_allowed(g.label(v)) {
+        for v in 0..node_limit {
+            if v == src || !view.is_label_allowed(graph.label(v)) {
                 continue;
             }
             if let Some(best) = brute_force_simple_paths(view, src, v, max_hops, cost_cap).first() {
                 exp_reach.insert(v, best.0);
             }
         }
-        assert_eq!(r.entries.len(), exp_reach.len(), "trial {trial} dir={dir:?}: reach count mismatch");
-        for e in &r.entries {
-            assert!((e.cost - exp_reach[&e.node]).abs() < 1e-6);
+        assert_eq!(reach_res.entries.len(), exp_reach.len(), "trial {trial} dir={dir:?}: reach count mismatch");
+        for entry in &reach_res.entries {
+            assert!((entry.cost - exp_reach[&entry.node]).abs() < 1e-6);
         }
 
         // 6. Meet matches intersection of per-seed allowed-label reach sets + leg count parity.
         let m_res = analytics::meet(&mut sc, view, &[src, dst], max_hops, cost_cap, 2, 0, CancelToken::none());
         let mut exp_meet: BTreeMap<NodeId, f64> = BTreeMap::new();
-        for v in 0..n as NodeId {
-            if v == src || v == dst || !view.is_label_allowed(g.label(v)) {
+        for v in 0..node_limit {
+            if v == src || v == dst || !view.is_label_allowed(graph.label(v)) {
                 continue;
             }
-            if let (Some(a), Some(b)) = (
+            if let (Some(left_best), Some(right_best)) = (
                 brute_force_simple_paths(view, src, v, max_hops, cost_cap).first(),
                 brute_force_simple_paths(view, dst, v, max_hops, cost_cap).first(),
             ) {
-                exp_meet.insert(v, a.0 + b.0);
+                exp_meet.insert(v, left_best.0 + right_best.0);
             }
         }
         assert_eq!(m_res.bridges.len(), exp_meet.len(), "trial {trial} dir={dir:?}: meet count mismatch");
-        for b in &m_res.bridges {
-            assert_eq!(b.legs.len(), 2);
-            assert!((b.total_cost - exp_meet[&b.node]).abs() < 1e-6);
+        for bridge in &m_res.bridges {
+            assert_eq!(bridge.legs.len(), 2);
+            assert!((bridge.total_cost - exp_meet[&bridge.node]).abs() < 1e-6);
         }
 
         // 7. Cycles matches brute-force cycles under allowed_labels.
         let c_res = analytics::cycles(view, src, 2, max_hops, cost_cap, 50, 2_000_000, CancelToken::none());
         let mut exp_cycles: BTreeMap<Vec<(NodeId, u8)>, f64> = BTreeMap::new();
-        let mut visited = vec![false; n];
+        let mut visited = vec![false; node_count];
         visited[src as usize] = true;
         let mut cur_hops = Vec::new();
         brute_force_cycles_dfs(
@@ -869,7 +895,7 @@ fn randomized_oracle_matches_with_allowed_labels_across_all_directions() {
         // 8. PPR matches dense power iteration under allowed_labels.
         let p_res = analytics::ppr(view, &[src], 0.15, 1e-5, 200_000, 0, CancelToken::none());
         let p_truth = brute_force_ppr(view, &[src], 0.15);
-        let mut got_p = vec![0.0f64; n];
+        let mut got_p = vec![0.0f64; node_count];
         for &(id, sc_v) in &p_res.scores {
             got_p[id as usize] = sc_v;
         }
@@ -899,7 +925,7 @@ fn brute_force_temporal_dfs(
     hops: &mut Vec<(EdgeTypeId, bool)>,
     out: &mut BTreeMap<PathSignature, f64>,
 ) {
-    let target_len = hop_template.filter(|t| !t.is_empty()).map(|t| t.len() as u8);
+    let target_len = hop_template.filter(|t| !t.is_empty()).map(|t| u8::try_from(t.len()).unwrap());
     let limit_hops = target_len.unwrap_or(max_hops);
     if depth >= limit_hops {
         return;
@@ -1009,40 +1035,40 @@ fn brute_force_temporal_paths(
 }
 
 fn random_temporal_graph(rng: &mut Rng) -> (Schema, Graph, Profile) {
-    let mut s = Schema::new(if rng.range(2) == 0 { 0.25 } else { 0.0 });
-    let l0 = s.add_label("Person", false).unwrap();
-    let l1 = s.add_label("Account", false).unwrap();
-    let l2 = s.add_label("Org", true).unwrap();
-    let e0 = s.add_edge_type("OWNS", 0.5, false).unwrap();
-    let e1 = s.add_edge_type_with_reverse("WIRE", 0.8, true, Some(1.9)).unwrap();
-    let e2 = s.add_edge_type("PAYS", 1.1, true).unwrap();
-    let e3 = s.add_edge_type("LINK", 0.7, false).unwrap();
+    let mut schema = Schema::new(if rng.range(2) == 0 { 0.25 } else { 0.0 });
+    let l0 = schema.add_label("Person", false).unwrap();
+    let l1 = schema.add_label("Account", false).unwrap();
+    let l2 = schema.add_label("Org", true).unwrap();
+    let e0 = schema.add_edge_type("OWNS", 0.5, false).unwrap();
+    let e1 = schema.add_edge_type_with_reverse("WIRE", 0.8, true, Some(1.9)).unwrap();
+    let e2 = schema.add_edge_type("PAYS", 1.1, true).unwrap();
+    let e3 = schema.add_edge_type("LINK", 0.7, false).unwrap();
 
-    let n = 6 + rng.range(4); // 6..9 nodes
-    let labels: Vec<u8> = (0..n).map(|_| [l0, l1, l2][rng.range(3)]).collect();
-    let m = 16 + rng.range(16);
-    let mut edges = Vec::with_capacity(m);
-    let mut timestamps = Vec::with_capacity(m);
-    for _ in 0..m {
-        let u = rng.range(n) as NodeId;
-        let mut v = rng.range(n) as NodeId;
+    let node_count = 6 + rng.range(4); // 6..9 nodes
+    let labels: Vec<u8> = (0..node_count).map(|_| [l0, l1, l2][rng.range(3)]).collect();
+    let edge_count = 16 + rng.range(16);
+    let mut edges = Vec::with_capacity(edge_count);
+    let mut timestamps = Vec::with_capacity(edge_count);
+    for _ in 0..edge_count {
+        let u = rng.range_u32(node_count);
+        let mut v = rng.range_u32(node_count);
         if u == v {
-            v = ((v as usize + 1) % n) as NodeId;
+            v = wrap_node(v as usize + 1, node_count);
         }
         let et = [e0, e1, e2, e3][rng.range(4)];
-        let w = if rng.range(3) == 0 { Some(0.2 + (rng.range(15) as f32) * 0.2) } else { None };
+        let weight = if rng.range(3) == 0 { Some(0.2 + rng.range_f32(15) * 0.2) } else { None };
         let ts = if rng.range(10) == 0 { MISSING_TIMESTAMP } else { 100 + i64::try_from(rng.range(20)).unwrap() * 10 };
-        edges.push((u, v, et, w));
+        edges.push((u, v, et, weight));
         timestamps.push(ts);
     }
-    let g = build_csr_with_hot_cols(&s, n, labels, &edges, None, Some(&timestamps), None, None, None);
+    let graph = build_csr_with_hot_cols(&schema, node_count, labels, &edges, None, Some(&timestamps), None, None, None);
     let mut mass_limits = BTreeMap::new();
     if rng.range(3) == 0 {
         mass_limits.insert(e3, 6);
     }
     let profile = Profile {
         name: "temporal-oracle".into(),
-        allowed_types: s.all_edge_types_mask(),
+        allowed_types: schema.all_edge_types_mask(),
         direction: Direction::Undirected,
         hub_threshold: if rng.range(3) == 0 { 8 } else { 50 },
         max_hops: 4,
@@ -1050,7 +1076,7 @@ fn random_temporal_graph(rng: &mut Rng) -> (Schema, Graph, Profile) {
         exempt_endpoints: rng.range(2) == 0,
         mass_limits,
     };
-    (s, g, profile)
+    (schema, graph, profile)
 }
 
 #[test]
@@ -1065,13 +1091,13 @@ fn randomized_differential_temporal_oracle_matches_shortest_and_k_shortest() {
         let dir = dirs[trial % dirs.len()];
         let view = g.view_for(&profile).with_rules(&rules).with_direction(dir);
 
-        let src = rng.range(n) as NodeId;
-        let mut dst = rng.range(n) as NodeId;
+        let src = rng.range_u32(n);
+        let mut dst = rng.range_u32(n);
         if dst == src {
-            dst = ((dst as usize + 1) % n) as NodeId;
+            dst = wrap_node(dst as usize + 1, n);
         }
-        let max_hops = 2 + (rng.range(3) as u8); // 2..=4
-        let cost_cap = 5.0 + (rng.range(8) as f64);
+        let max_hops = 2 + rng.range_u8(3); // 2..=4
+        let cost_cap = 5.0 + rng.range_f64(8);
 
         let bounds = match trial % 5 {
             0 => TemporalBounds::monotonic(),
@@ -1147,16 +1173,16 @@ fn randomized_differential_hop_template_oracle_matches_shortest_and_k_shortest()
         let dir = dirs[trial % dirs.len()];
         let view = g.view_for(&profile).with_rules(&rules).with_direction(dir);
 
-        let src = rng.range(n) as NodeId;
-        let mut dst = rng.range(n) as NodeId;
+        let src = rng.range_u32(n);
+        let mut dst = rng.range_u32(n);
         if dst == src {
-            dst = ((dst as usize + 1) % n) as NodeId;
+            dst = wrap_node(dst as usize + 1, n);
         }
 
         let stages_len = 2 + rng.range(3); // 2..=4 stages
         let mut stages = Vec::with_capacity(stages_len);
         for _ in 0..stages_len {
-            let et_mask = (1u64 << (rng.range(4) as u8)) | (1u64 << (rng.range(4) as u8));
+            let et_mask = (1u64 << rng.range_u8(4)) | (1u64 << rng.range_u8(4));
             let target_labels = if rng.range(3) == 0 {
                 ALL_LABELS
             } else {
@@ -1170,7 +1196,7 @@ fn randomized_differential_hop_template_oracle_matches_shortest_and_k_shortest()
             stages.push(HopStage::new(et_mask, target_labels));
         }
         let tmpl = HopTemplate::new(stages);
-        let max_hops = stages_len as u8;
+        let max_hops = u8::try_from(stages_len).unwrap();
         let cost_cap = 12.0;
 
         // Test both pure hop template and combined hop template + temporal bounds.
@@ -1239,42 +1265,42 @@ fn randomized_delta_overlay_replacement_and_predicate_oracle() {
         [Direction::Undirected, Direction::Outgoing, Direction::Incoming, Direction::Schema, Direction::SchemaReverse];
 
     for trial in 0..60 {
-        let mut s = Schema::new(if rng.range(2) == 0 { 0.2 } else { 0.0 });
-        let l0 = s.add_label("Person", false).unwrap();
-        let l1 = s.add_label("Account", false).unwrap();
-        let l2 = s.add_label("Org", true).unwrap();
-        let e0 = s.add_edge_type("OWNS", 0.5, false).unwrap();
-        let e1 = s.add_edge_type_with_reverse("WIRE", 0.8, true, Some(1.7)).unwrap();
-        let e2 = s.add_edge_type("PAYS", 1.1, true).unwrap();
+        let mut schema = Schema::new(if rng.range(2) == 0 { 0.2 } else { 0.0 });
+        let l0 = schema.add_label("Person", false).unwrap();
+        let l1 = schema.add_label("Account", false).unwrap();
+        let l2 = schema.add_label("Org", true).unwrap();
+        let e0 = schema.add_edge_type("OWNS", 0.5, false).unwrap();
+        let e1 = schema.add_edge_type_with_reverse("WIRE", 0.8, true, Some(1.7)).unwrap();
+        let e2 = schema.add_edge_type("PAYS", 1.1, true).unwrap();
 
-        let n = 6 + rng.range(3); // 6..8 nodes
-        let labels: Vec<u8> = (0..n).map(|_| [l0, l1, l2][rng.range(3)]).collect();
-        let codes: Vec<u32> = (0..n).map(|_| [UNSET_NODE_CODE, 10, 20, 30][rng.range(4)]).collect();
-        let scores: Vec<f32> = (0..n).map(|_| [UNSET_NODE_SCORE, 0.2, 0.5, 0.9][rng.range(4)]).collect();
+        let node_count = 6 + rng.range(3); // 6..8 nodes
+        let labels: Vec<u8> = (0..node_count).map(|_| [l0, l1, l2][rng.range(3)]).collect();
+        let codes: Vec<u32> = (0..node_count).map(|_| [UNSET_NODE_CODE, 10, 20, 30][rng.range(4)]).collect();
+        let scores: Vec<f32> = (0..node_count).map(|_| [UNSET_NODE_SCORE, 0.2, 0.5, 0.9][rng.range(4)]).collect();
 
-        let m = 12 + rng.range(10);
-        let mut base_edges = Vec::with_capacity(m);
-        let mut base_ts = Vec::with_capacity(m);
-        let mut base_amt = Vec::with_capacity(m);
-        for _ in 0..m {
-            let u = rng.range(n) as NodeId;
-            let mut v = rng.range(n) as NodeId;
+        let edge_count = 12 + rng.range(10);
+        let mut base_edges = Vec::with_capacity(edge_count);
+        let mut base_ts = Vec::with_capacity(edge_count);
+        let mut base_amt = Vec::with_capacity(edge_count);
+        for _ in 0..edge_count {
+            let u = rng.range_u32(node_count);
+            let mut v = rng.range_u32(node_count);
             if u == v {
-                v = ((v as usize + 1) % n) as NodeId;
+                v = wrap_node(v as usize + 1, node_count);
             }
             let et = [e0, e1, e2][rng.range(3)];
-            let w = if rng.range(3) == 0 { Some(0.3 + (rng.range(10) as f32) * 0.25) } else { None };
+            let weight = if rng.range(3) == 0 { Some(0.3 + rng.range_f32(10) * 0.25) } else { None };
             let ts =
                 if rng.range(8) == 0 { MISSING_TIMESTAMP } else { 100 + i64::try_from(rng.range(15)).unwrap() * 10 };
-            let amt = if rng.range(8) == 0 { MISSING_AMOUNT } else { 100.0 + (rng.range(10) as f64) * 100.0 };
-            base_edges.push((u, v, et, w));
+            let amt = if rng.range(8) == 0 { MISSING_AMOUNT } else { 100.0 + rng.range_f64(10) * 100.0 };
+            base_edges.push((u, v, et, weight));
             base_ts.push(ts);
             base_amt.push(amt);
         }
 
         let base_g = build_csr_with_hot_cols(
-            &s,
-            n,
+            &schema,
+            node_count,
             labels.clone(),
             &base_edges,
             None,
@@ -1295,30 +1321,30 @@ fn randomized_delta_overlay_replacement_and_predicate_oracle() {
             tombstoned.insert((u, v, et));
             if rng.range(2) == 0 {
                 // Replace the tombstoned edge with a new delta edge having same (u, v, et) and new attrs!
-                let nw = 0.25 + (rng.range(8) as f32) * 0.3;
+                let nw = 0.25 + rng.range_f32(8) * 0.3;
                 let nts = 110 + i64::try_from(rng.range(15)).unwrap() * 10;
-                let namt = 150.0 + (rng.range(10) as f64) * 100.0;
+                let namt = 150.0 + rng.range_f64(10) * 100.0;
                 delta.add_edge(DeltaEdge::new(u, v, et).with_weight(nw).with_timestamp(nts).with_amount(namt)).unwrap();
             }
         }
         // Add 2..=4 brand new delta edges.
         let add_count = 2 + rng.range(3);
         for _ in 0..add_count {
-            let u = rng.range(n) as NodeId;
-            let mut v = rng.range(n) as NodeId;
+            let u = rng.range_u32(node_count);
+            let mut v = rng.range_u32(node_count);
             if u == v {
-                v = ((v as usize + 1) % n) as NodeId;
+                v = wrap_node(v as usize + 1, node_count);
             }
             let et = [e0, e1, e2][rng.range(3)];
             let mut de = DeltaEdge::new(u, v, et);
             if rng.range(2) == 0 {
-                de = de.with_weight(0.2 + (rng.range(10) as f32) * 0.3);
+                de = de.with_weight(0.2 + rng.range_f32(10) * 0.3);
             }
             if rng.range(5) != 0 {
                 de = de.with_timestamp(100 + i64::try_from(rng.range(15)).unwrap() * 10);
             }
             if rng.range(5) != 0 {
-                de = de.with_amount(100.0 + (rng.range(10) as f64) * 100.0);
+                de = de.with_amount(100.0 + rng.range_f64(10) * 100.0);
             }
             delta.add_edge(de).unwrap();
         }
@@ -1327,23 +1353,24 @@ fn randomized_delta_overlay_replacement_and_predicate_oracle() {
         let mut mat_edges = Vec::new();
         let mut mat_ts = Vec::new();
         let mut mat_amt = Vec::new();
-        for (i, &(u, v, et, w)) in base_edges.iter().enumerate() {
+        for (i, &(u, v, et, weight)) in base_edges.iter().enumerate() {
             if !tombstoned.contains(&(u, v, et)) {
-                mat_edges.push((u, v, et, w));
+                mat_edges.push((u, v, et, weight));
                 mat_ts.push(base_ts[i]);
                 mat_amt.push(base_amt[i]);
             }
         }
-        for e in delta.iter_added_edges() {
-            mat_edges.push((e.from, e.to, e.edge_type, e.weight));
-            mat_ts.push(e.timestamp.unwrap_or(MISSING_TIMESTAMP));
-            mat_amt.push(e.amount.unwrap_or(MISSING_AMOUNT));
+        for edge in delta.iter_added_edges() {
+            mat_edges.push((edge.from, edge.to, edge.edge_type, edge.weight));
+            mat_ts.push(edge.timestamp.unwrap_or(MISSING_TIMESTAMP));
+            mat_amt.push(edge.amount.unwrap_or(MISSING_AMOUNT));
         }
         // Note: use base graph's degrees as explicit degrees on mat_g so hub/penalty behavior matches DeltaOverlay!
-        let base_degs: Vec<u32> = (0..n as NodeId).map(|u| base_g.degree(u)).collect();
+        let node_limit = NodeId::try_from(node_count).unwrap();
+        let base_degs: Vec<u32> = (0..node_limit).map(|u| base_g.degree(u)).collect();
         let mat_g = build_csr_with_hot_cols(
-            &s,
-            n,
+            &schema,
+            node_count,
             labels,
             &mat_edges,
             Some(base_degs),
@@ -1354,14 +1381,14 @@ fn randomized_delta_overlay_replacement_and_predicate_oracle() {
         );
 
         let dir = dirs[trial % dirs.len()];
-        let src = rng.range(n) as NodeId;
-        let mut dst = rng.range(n) as NodeId;
+        let src = rng.range_u32(node_count);
+        let mut dst = rng.range_u32(node_count);
         if dst == src {
-            dst = ((dst as usize + 1) % n) as NodeId;
+            dst = wrap_node(dst as usize + 1, node_count);
         }
-        let max_hops = 2 + (rng.range(3) as u8);
+        let max_hops = 2 + rng.range_u8(3);
         let cost_cap = 8.0;
-        let all = s.all_edge_types_mask();
+        let all = schema.all_edge_types_mask();
         let allowed_codes = [10u32, 20, 30];
         let pred = match trial % 4 {
             0 => EdgePredicate::new(),
@@ -1376,18 +1403,18 @@ fn randomized_delta_overlay_replacement_and_predicate_oracle() {
         // 1. Pair search + Potential
         let pot_d = Potential::build(dv, &[dst], cost_cap * 0.5, 100, 1000);
         let pot_m = Potential::build(mv, &[dst], cost_cap * 0.5, 100, 1000);
-        let mut sc_d = Searcher::new(n);
-        let mut sc_m = Searcher::new(n);
+        let mut sc_d = Searcher::new(node_count);
+        let mut sc_m = Searcher::new(node_count);
         sc_d.run_to_with_cancel(dv, src, dst, cost_cap, max_hops, Mask::default(), pot_d.as_ref(), CancelToken::none());
         sc_m.run_to_with_cancel(mv, src, dst, cost_cap, max_hops, Mask::default(), pot_m.as_ref(), CancelToken::none());
         let pd = sc_d.path(dv, dst);
         let pm = sc_m.path(mv, dst);
         match (&pd, &pm) {
             (None, None) => {}
-            (Some(a), Some(b)) => {
+            (Some(lhs), Some(rhs)) => {
                 assert!(
-                    (a.cost - b.cost).abs() < 1e-6,
-                    "delta pair trial {trial} dir={dir:?} pred={pred:?}: delta={a:?} vs mat={b:?}"
+                    (lhs.cost - rhs.cost).abs() < 1e-6,
+                    "delta pair trial {trial} dir={dir:?} pred={pred:?}: delta={lhs:?} vs mat={rhs:?}"
                 );
             }
             _ => panic!("delta pair trial {trial} dir={dir:?} pred={pred:?}: delta={pd:?} vs mat={pm:?}"),
@@ -1397,20 +1424,20 @@ fn randomized_delta_overlay_replacement_and_predicate_oracle() {
         let (yd, _) = yen::run(&mut sc_d, dv, &NoopPathFilter, src, dst, 5, cost_cap, max_hops, 100);
         let (ym, _) = yen::run(&mut sc_m, mv, &NoopPathFilter, src, dst, 5, cost_cap, max_hops, 100);
         assert_eq!(yd.len(), ym.len(), "delta yen len trial {trial} dir={dir:?}");
-        for (i, (a, b)) in yd.iter().zip(&ym).enumerate() {
+        for (i, (lhs, rhs)) in yd.iter().zip(&ym).enumerate() {
             assert!(
-                (a.path.cost - b.path.cost).abs() < 1e-6,
+                (lhs.path.cost - rhs.path.cost).abs() < 1e-6,
                 "delta yen cost trial {trial} rank {i} dir={dir:?}: {} vs {}",
-                a.path.cost,
-                b.path.cost
+                lhs.path.cost,
+                rhs.path.cost
             );
         }
 
         // 3. Enumerate
         for shortest_only in [true, false] {
-            let b = Bounds { min_hops: 1, max_hops, limit: 30, shortest_only, budget: 0 };
-            let ed = enumerate::enumerate(dv, &NoopPathFilter, src, dst, b);
-            let em = enumerate::enumerate(mv, &NoopPathFilter, src, dst, b);
+            let bounds = Bounds { min_hops: 1, max_hops, limit: 30, shortest_only, budget: 0 };
+            let ed = enumerate::enumerate(dv, &NoopPathFilter, src, dst, bounds);
+            let em = enumerate::enumerate(mv, &NoopPathFilter, src, dst, bounds);
             assert_eq!(ed.paths.len(), em.paths.len(), "delta enum trial {trial} shortest={shortest_only} dir={dir:?}");
         }
 
@@ -1425,10 +1452,10 @@ fn randomized_delta_overlay_replacement_and_predicate_oracle() {
         let (tm, _) = temporal::shortest_path(mv, src, dst, cost_cap, max_hops, tb, None, CancelToken::none());
         match (&td, &tm) {
             (None, None) => {}
-            (Some(a), Some(b)) => {
+            (Some(lhs), Some(rhs)) => {
                 assert!(
-                    (a.cost - b.cost).abs() < 1e-6,
-                    "delta temporal trial {trial} dir={dir:?} tb={tb:?}: delta={a:?} vs mat={b:?}"
+                    (lhs.cost - rhs.cost).abs() < 1e-6,
+                    "delta temporal trial {trial} dir={dir:?} tb={tb:?}: delta={lhs:?} vs mat={rhs:?}"
                 );
             }
             _ => panic!("delta temporal trial {trial} dir={dir:?} tb={tb:?}: delta={td:?} vs mat={tm:?}"),
@@ -1460,12 +1487,12 @@ fn randomized_delta_overlay_replacement_and_predicate_oracle() {
             CancelToken::none(),
         );
         assert_eq!(temp_k_delta.len(), temp_k_mat.len(), "delta temporal yen len trial {trial} dir={dir:?} tb={tb:?}");
-        for (i, (a, b)) in temp_k_delta.iter().zip(&temp_k_mat).enumerate() {
+        for (i, (lhs, rhs)) in temp_k_delta.iter().zip(&temp_k_mat).enumerate() {
             assert!(
-                (a.path.cost - b.path.cost).abs() < 1e-6,
+                (lhs.path.cost - rhs.path.cost).abs() < 1e-6,
                 "delta temporal yen cost trial {trial} rank {i}: {} vs {}",
-                a.path.cost,
-                b.path.cost
+                lhs.path.cost,
+                rhs.path.cost
             );
         }
 
@@ -1493,21 +1520,21 @@ fn randomized_endpoint_penalty_hop_rules_potential_and_sorted_csr_oracle() {
 
     for trial in 0..48 {
         let alpha = if trial % 6 == 0 { 0.0 } else { 0.45 };
-        let mut s = Schema::new(alpha);
-        let l_person = s.add_label("Person", false).unwrap();
+        let mut schema = Schema::new(alpha);
+        let l_person = schema.add_label("Person", false).unwrap();
         // Exercise both all-unpenalized-labels (only EndpointPenalty active!) and mixed penalized labels.
-        let l_company = s.add_label("Company", trial % 3 != 0).unwrap();
+        let l_company = schema.add_label("Company", trial % 3 != 0).unwrap();
 
-        let e_def = s.add_edge_type("DEF", 0.6, false).unwrap();
-        let e_tgt = s.add_edge_type("TGT", 0.9, true).unwrap();
-        let e_both = s.add_edge_type("BOTH", 1.2, false).unwrap();
-        let e_asym = s.add_edge_type_with_reverse("ASYM_TGT", 0.8, true, Some(2.4)).unwrap();
-        let e_heavy = s.add_edge_type("HEAVY_BOTH", 3.5, true).unwrap();
+        let e_def = schema.add_edge_type("DEF", 0.6, false).unwrap();
+        let e_tgt = schema.add_edge_type("TGT", 0.9, true).unwrap();
+        let e_both = schema.add_edge_type("BOTH", 1.2, false).unwrap();
+        let e_asym = schema.add_edge_type_with_reverse("ASYM_TGT", 0.8, true, Some(2.4)).unwrap();
+        let e_heavy = schema.add_edge_type("HEAVY_BOTH", 3.5, true).unwrap();
 
-        s.set_edge_type_endpoint_penalty(e_tgt, EndpointPenalty::Target).unwrap();
-        s.set_edge_type_endpoint_penalty(e_both, EndpointPenalty::Both).unwrap();
-        s.set_edge_type_endpoint_penalty(e_asym, EndpointPenalty::Target).unwrap();
-        s.set_edge_type_endpoint_penalty(e_heavy, EndpointPenalty::Both).unwrap();
+        schema.set_edge_type_endpoint_penalty(e_tgt, EndpointPenalty::Target).unwrap();
+        schema.set_edge_type_endpoint_penalty(e_both, EndpointPenalty::Both).unwrap();
+        schema.set_edge_type_endpoint_penalty(e_asym, EndpointPenalty::Target).unwrap();
+        schema.set_edge_type_endpoint_penalty(e_heavy, EndpointPenalty::Both).unwrap();
 
         // Core small graph (8..11 nodes) plus optional leaf burst on a high-degree node (>= 64 arcs)
         // on every 3rd trial so sorted-CSR selective code-range slicing is heavily exercised in both
@@ -1515,35 +1542,36 @@ fn randomized_endpoint_penalty_hop_rules_potential_and_sorted_csr_oracle() {
         let core_n = 8 + rng.range(4);
         let has_burst = trial % 3 == 0;
         let burst_leaves = if has_burst { 72 } else { 0 };
-        let n = core_n + burst_leaves;
+        let node_count = core_n + burst_leaves;
 
-        let mut labels: Vec<u8> = (0..n).map(|_| if rng.range(3) == 0 { l_company } else { l_person }).collect();
-        let m = 18 + rng.range(18);
-        let mut edges = Vec::with_capacity(m + burst_leaves);
+        let mut labels: Vec<u8> =
+            (0..node_count).map(|_| if rng.range(3) == 0 { l_company } else { l_person }).collect();
+        let edge_count = 18 + rng.range(18);
+        let mut edges = Vec::with_capacity(edge_count + burst_leaves);
         let all_ets = [e_def, e_tgt, e_both, e_asym, e_heavy];
-        for _ in 0..m {
-            let u = rng.range(core_n) as NodeId;
-            let mut v = rng.range(core_n) as NodeId;
+        for _ in 0..edge_count {
+            let u = rng.range_u32(core_n);
+            let mut v = rng.range_u32(core_n);
             if u == v {
-                v = ((v as usize + 1) % core_n) as NodeId;
+                v = wrap_node(v as usize + 1, core_n);
             }
             let et = all_ets[rng.range(all_ets.len())];
             // Keep most trials unweighted to hit the fast specialized hot path; mix explicit weights on some.
-            let w = if trial % 5 == 4 && rng.range(3) == 0 { Some(0.3 + (rng.range(12) as f32) * 0.25) } else { None };
-            edges.push((u, v, et, w));
+            let weight = if trial % 5 == 4 && rng.range(3) == 0 { Some(0.3 + rng.range_f32(12) * 0.25) } else { None };
+            edges.push((u, v, et, weight));
         }
         if has_burst {
             // Attach 72 dead-end HEAVY_BOTH and TGT leaves to core node 0 (unpenalized) so node 0
             // has degree >= 72 and triggers `arcs.len() >= 64` sorted-CSR code-range iteration!
             labels[0] = l_person;
-            for leaf in core_n..n {
+            for leaf in core_n..node_count {
                 let et = if leaf % 2 == 0 { e_heavy } else { e_tgt };
-                edges.push((0, leaf as NodeId, et, None));
+                edges.push((0, NodeId::try_from(leaf).unwrap(), et, None));
             }
         }
 
-        let g = build_csr(&s, n, labels, &edges, None);
-        assert!(g.is_sorted_csr());
+        let graph = build_csr(&schema, node_count, labels, &edges, None);
+        assert!(graph.is_sorted_csr());
 
         let mut mass_limits = BTreeMap::new();
         if trial % 2 == 0 {
@@ -1557,7 +1585,7 @@ fn randomized_endpoint_penalty_hop_rules_potential_and_sorted_csr_oracle() {
         let allowed_types = match trial % 4 {
             1 => (1u64 << e_def) | (1u64 << e_tgt) | (1u64 << e_both),
             2 => (1u64 << e_tgt) | (1u64 << e_asym) | (1u64 << e_heavy),
-            _ => s.all_edge_types_mask(),
+            _ => schema.all_edge_types_mask(),
         };
         let dir = dirs[trial % dirs.len()];
         let profile = Profile {
@@ -1577,22 +1605,22 @@ fn randomized_endpoint_penalty_hop_rules_potential_and_sorted_csr_oracle() {
             mass_limits,
         };
         let rules = HopRules::from_profile(&profile);
-        let view = g.view_for(&profile).with_rules(&rules);
+        let view = graph.view_for(&profile).with_rules(&rules);
 
-        let src = if has_burst && trial % 6 == 0 { 0 } else { rng.range(core_n) as NodeId };
-        let mut dst = rng.range(core_n) as NodeId;
+        let src = if has_burst && trial % 6 == 0 { 0 } else { rng.range_u32(core_n) };
+        let mut dst = rng.range_u32(core_n);
         if dst == src {
-            dst = ((dst as usize + 1) % core_n) as NodeId;
+            dst = wrap_node(dst as usize + 1, core_n);
         }
-        let max_hops = 3 + (rng.range(2) as u8); // 3..=4
-        let cost_cap = 4.5 + (rng.range(7) as f64);
+        let max_hops = 3 + rng.range_u8(2); // 3..=4
+        let cost_cap = 4.5 + rng.range_f64(7);
 
         let truth = brute_force_simple_paths(view, src, dst, max_hops, cost_cap);
 
         // 1. Pair search with Potential (both sparse and dense modes) matches brute-force DFS.
         let pot = Potential::build(view, &[dst], cost_cap * 0.6, 4096, 50_000);
         for force_dense in [false, true] {
-            let mut sc = Searcher::new(n);
+            let mut sc = Searcher::new(node_count);
             if force_dense {
                 sc.set_sparse_max_cap(0);
             }
@@ -1609,13 +1637,13 @@ fn randomized_endpoint_penalty_hop_rules_potential_and_sorted_csr_oracle() {
             let got = sc.path(view, dst);
             match (truth.first(), got) {
                 (None, None) => {}
-                (Some((exp_cost, _, _)), Some(p)) => {
+                (Some((exp_cost, _, _)), Some(path)) => {
                     assert!(
-                        (p.cost - exp_cost).abs() < 1e-6,
+                        (path.cost - exp_cost).abs() < 1e-6,
                         "trial {trial} dense={force_dense} dir={dir:?} src={src} dst={dst}: pair {} != oracle {exp_cost}",
-                        p.cost
+                        path.cost
                     );
-                    assert!(p.len() <= max_hops as usize);
+                    assert!(path.len() <= max_hops as usize);
                 }
                 (exp, got) => {
                     panic!(
@@ -1626,7 +1654,7 @@ fn randomized_endpoint_penalty_hop_rules_potential_and_sorted_csr_oracle() {
         }
 
         // 2. Yen k=4 matches brute-force top-k costs.
-        let mut sc = Searcher::new(n);
+        let mut sc = Searcher::new(node_count);
         let (ranked, _) = yen::run(&mut sc, view, &NoopPathFilter, src, dst, 4, cost_cap, max_hops, 120);
         let exp_k = truth.len().min(4);
         assert_eq!(
@@ -1635,12 +1663,12 @@ fn randomized_endpoint_penalty_hop_rules_potential_and_sorted_csr_oracle() {
             "trial {trial} dir={dir:?} src={src} dst={dst}: yen count {} != oracle {exp_k}",
             ranked.len()
         );
-        for (i, r) in ranked.iter().enumerate() {
+        for (idx, item) in ranked.iter().enumerate() {
             assert!(
-                (r.path.cost - truth[i].0).abs() < 1e-6,
-                "trial {trial} dir={dir:?} rank {i}: yen {} != oracle {}",
-                r.path.cost,
-                truth[i].0
+                (item.path.cost - truth[idx].0).abs() < 1e-6,
+                "trial {trial} dir={dir:?} rank {idx}: yen {} != oracle {}",
+                item.path.cost,
+                truth[idx].0
             );
         }
 
@@ -1648,7 +1676,7 @@ fn randomized_endpoint_penalty_hop_rules_potential_and_sorted_csr_oracle() {
         let mut target_set: HashSet<NodeId> = HashSet::new();
         target_set.insert(dst);
         for offset in 1..=3 {
-            let cand = ((dst as usize + offset) % core_n) as NodeId;
+            let cand = wrap_node(dst as usize + offset, core_n);
             if cand != src {
                 target_set.insert(cand);
             }
@@ -1656,7 +1684,7 @@ fn randomized_endpoint_penalty_hop_rules_potential_and_sorted_csr_oracle() {
         let target_vec: Vec<NodeId> = target_set.iter().copied().collect();
         let multi_pot = Potential::build(view, &target_vec, cost_cap * 0.6, 4096, 50_000);
         for force_dense in [false, true] {
-            let mut sc_cross = Searcher::new(n);
+            let mut sc_cross = Searcher::new(node_count);
             if force_dense {
                 sc_cross.set_sparse_max_cap(0);
             }
@@ -1669,21 +1697,21 @@ fn randomized_endpoint_penalty_hop_rules_potential_and_sorted_csr_oracle() {
                 multi_pot.as_ref(),
                 CancelToken::none(),
             );
-            for &t in &target_vec {
-                let t_truth = brute_force_simple_paths(view, src, t, max_hops, cost_cap);
-                let got_p = sc_cross.path(view, t);
+            for &target in &target_vec {
+                let t_truth = brute_force_simple_paths(view, src, target, max_hops, cost_cap);
+                let got_p = sc_cross.path(view, target);
                 match (t_truth.first(), got_p) {
                     (None, None) => {}
-                    (Some((exp_cost, _, _)), Some(p)) => {
+                    (Some((exp_cost, _, _)), Some(path)) => {
                         assert!(
-                            (p.cost - exp_cost).abs() < 1e-6,
-                            "trial {trial} dense={force_dense} dir={dir:?} cross {src}->{t}: {} != oracle {exp_cost}",
-                            p.cost
+                            (path.cost - exp_cost).abs() < 1e-6,
+                            "trial {trial} dense={force_dense} dir={dir:?} cross {src}->{target}: {} != oracle {exp_cost}",
+                            path.cost
                         );
                     }
                     (exp, got) => {
                         panic!(
-                            "trial {trial} dense={force_dense} dir={dir:?} cross {src}->{t}: exp={exp:?}, got={got:?}"
+                            "trial {trial} dense={force_dense} dir={dir:?} cross {src}->{target}: exp={exp:?}, got={got:?}"
                         );
                     }
                 }
@@ -1701,43 +1729,43 @@ fn randomized_profile_accelerator_oracle() {
     let ep_modes = [EndpointPenalty::LabelDefault, EndpointPenalty::Target, EndpointPenalty::Both];
 
     for trial in 0..50 {
-        let mut s = Schema::new(if rng.range(3) == 0 { 0.0 } else { 0.35 });
-        let l0 = s.add_label("Person", false).unwrap();
-        let l1 = s.add_label("Org", true).unwrap();
-        let l2 = s.add_label("Asset", false).unwrap();
+        let mut schema = Schema::new(if rng.range(3) == 0 { 0.0 } else { 0.35 });
+        let l0 = schema.add_label("Person", false).unwrap();
+        let l1 = schema.add_label("Org", true).unwrap();
+        let l2 = schema.add_label("Asset", false).unwrap();
 
-        let e0 = s.add_edge_type("UNDIR", 0.35, false).unwrap();
+        let e0 = schema.add_edge_type("UNDIR", 0.35, false).unwrap();
         let e1 = if trial % 4 == 0 {
-            s.add_edge_type_with_reverse("ASYM", 0.75, true, Some(1.85)).unwrap()
+            schema.add_edge_type_with_reverse("ASYM", 0.75, true, Some(1.85)).unwrap()
         } else {
-            s.add_edge_type("SYM_DIR", 0.85, true).unwrap()
+            schema.add_edge_type("SYM_DIR", 0.85, true).unwrap()
         };
-        let e2 = s.add_edge_type("LINK", 1.1, true).unwrap();
-        let e3 = s.add_edge_type("MASS", 0.65, true).unwrap();
+        let e2 = schema.add_edge_type("LINK", 1.1, true).unwrap();
+        let e3 = schema.add_edge_type("MASS", 0.65, true).unwrap();
 
-        s.set_edge_type_endpoint_penalty(e1, ep_modes[trial % 3]).unwrap();
-        s.set_edge_type_endpoint_penalty(e3, ep_modes[(trial + 1) % 3]).unwrap();
+        schema.set_edge_type_endpoint_penalty(e1, ep_modes[trial % 3]).unwrap();
+        schema.set_edge_type_endpoint_penalty(e3, ep_modes[(trial + 1) % 3]).unwrap();
 
-        let n = 8 + rng.range(8); // 8..15 nodes
+        let node_count = 8 + rng.range(8); // 8..15 nodes
         let label_choices = [l0, l1, l2];
-        let labels: Vec<u8> = (0..n).map(|_| label_choices[rng.range(3)]).collect();
-        let m = 18 + rng.range(24);
-        let mut edges = Vec::with_capacity(m);
-        for _ in 0..m {
-            let u = rng.range(n) as NodeId;
-            let mut v = rng.range(n) as NodeId;
+        let labels: Vec<u8> = (0..node_count).map(|_| label_choices[rng.range(3)]).collect();
+        let edge_count = 18 + rng.range(24);
+        let mut edges = Vec::with_capacity(edge_count);
+        for _ in 0..edge_count {
+            let u = rng.range_u32(node_count);
+            let mut v = rng.range_u32(node_count);
             if u == v {
-                v = ((v as usize + 1) % n) as NodeId;
+                v = wrap_node(v as usize + 1, node_count);
             }
             let et = [e0, e1, e2, e3][rng.range(4)];
-            let w = if rng.range(5) == 0 { Some(0.2 + (rng.range(16) as f32) * 0.15) } else { None };
-            edges.push((u, v, et, w));
+            let weight = if rng.range(5) == 0 { Some(0.2 + rng.range_f32(16) * 0.15) } else { None };
+            edges.push((u, v, et, weight));
         }
-        let g = build_csr(&s, n, labels, &edges, None);
+        let graph = build_csr(&schema, node_count, labels, &edges, None);
 
         let mut mass_limits = BTreeMap::new();
         if rng.range(3) != 0 {
-            mass_limits.insert(e3, 3 + (rng.range(3) as u32));
+            mass_limits.insert(e3, 3 + rng.range_u32(3));
         }
         if rng.range(4) == 0 {
             mass_limits.insert(e2, 4);
@@ -1747,7 +1775,7 @@ fn randomized_profile_accelerator_oracle() {
         let allowed_types = match trial % 5 {
             1 => (1u64 << e0) | (1u64 << e3),
             2 => (1u64 << e0) | (1u64 << e1) | (1u64 << e2),
-            _ => s.all_edge_types_mask(),
+            _ => schema.all_edge_types_mask(),
         };
         let profile = Profile {
             name: format!("accel_trial_{trial}"),
@@ -1760,21 +1788,21 @@ fn randomized_profile_accelerator_oracle() {
             mass_limits,
         };
         let rules = HopRules::from_profile(&profile);
-        let view = g.view_for(&profile).with_rules(&rules);
+        let view = graph.view_for(&profile).with_rules(&rules);
         let accel = if trial % 2 == 0 {
-            ProfileAccelerator::build(&g, &profile)
+            ProfileAccelerator::build(&graph, &profile)
         } else {
-            ProfileAccelerator::build_with_threads(&g, &profile, 3)
+            ProfileAccelerator::build_with_threads(&graph, &profile, 3)
         };
         let mut scratch = AccelScratch::new();
-        let mut sc = Searcher::new(n);
+        let mut sc = Searcher::new(node_count);
 
         // 1. Pair oracle across multiple (src, dst, max_hops, cost_cap) queries per graph.
-        for q in 0..4 {
-            let src = rng.range(n) as NodeId;
-            let dst = rng.range(n) as NodeId;
-            let max_hops = 1 + (rng.range(5) as u8); // 1..=5
-            let cost_cap = 2.0 + (rng.range(10) as f64);
+        for query_idx in 0..4 {
+            let src = rng.range_u32(node_count);
+            let dst = rng.range_u32(node_count);
+            let max_hops = 1 + rng.range_u8(5); // 1..=5
+            let cost_cap = 2.0 + rng.range_f64(10);
 
             let truth = if src == dst {
                 vec![(0.0, vec![src], Vec::new())]
@@ -1783,25 +1811,25 @@ fn randomized_profile_accelerator_oracle() {
             };
 
             let (got, stats) =
-                accel.pair_with_cancel(&g, &mut scratch, src, dst, cost_cap, max_hops, CancelToken::none());
+                accel.pair_with_cancel(&graph, &mut scratch, src, dst, cost_cap, max_hops, CancelToken::none());
             assert!(!stats.cancelled);
             match (truth.first(), got) {
                 (None, None) => {}
-                (Some((exp_cost, _, _)), Some(p)) => {
+                (Some((exp_cost, _, _)), Some(path)) => {
                     assert!(
-                        (p.cost - exp_cost).abs() < 1e-6,
-                        "trial {trial} q={q} dir={dir:?} exempt={} src={src} dst={dst} hops={max_hops} cap={cost_cap}: accel {} != oracle {exp_cost} (path={:?})",
+                        (path.cost - exp_cost).abs() < 1e-6,
+                        "trial {trial} q={query_idx} dir={dir:?} exempt={} src={src} dst={dst} hops={max_hops} cap={cost_cap}: accel {} != oracle {exp_cost} (path={:?})",
                         profile.exempt_endpoints,
-                        p.cost,
-                        p.nodes
+                        path.cost,
+                        path.nodes
                     );
-                    assert!(p.len() <= max_hops as usize);
-                    assert_eq!(p.nodes.first().copied(), Some(src));
-                    assert_eq!(p.nodes.last().copied(), Some(dst));
+                    assert!(path.len() <= max_hops as usize);
+                    assert_eq!(path.nodes.first().copied(), Some(src));
+                    assert_eq!(path.nodes.last().copied(), Some(dst));
                 }
                 (exp, got) => {
                     panic!(
-                        "trial {trial} q={q} dir={dir:?} exempt={} src={src} dst={dst} hops={max_hops} cap={cost_cap}: exp={exp:?}, got={got:?}",
+                        "trial {trial} q={query_idx} dir={dir:?} exempt={} src={src} dst={dst} hops={max_hops} cap={cost_cap}: exp={exp:?}, got={got:?}",
                         profile.exempt_endpoints
                     );
                 }
@@ -1814,16 +1842,16 @@ fn randomized_profile_accelerator_oracle() {
         let mut left = Vec::with_capacity(left_len);
         let mut right = Vec::with_capacity(right_len);
         for _ in 0..left_len {
-            left.push(rng.range(n) as NodeId);
+            left.push(rng.range_u32(node_count));
         }
         for _ in 0..right_len {
-            right.push(rng.range(n) as NodeId);
+            right.push(rng.range_u32(node_count));
         }
-        let cross_hops = 1 + (rng.range(4) as u8); // 1..=4
-        let cross_cap = 3.0 + (rng.range(8) as f64);
+        let cross_hops = 1 + rng.range_u8(4); // 1..=4
+        let cross_cap = 3.0 + rng.range_f64(8);
 
         let (hits, cancelled) =
-            accel.cross_with_cancel(&g, &left, &right, cross_cap, cross_hops, 2, CancelToken::none());
+            accel.cross_with_cancel(&graph, &left, &right, cross_cap, cross_hops, 2, CancelToken::none());
         assert!(!cancelled);
 
         let unique_left: BTreeSet<NodeId> = left.iter().copied().collect();
@@ -1862,14 +1890,14 @@ fn randomized_profile_accelerator_oracle() {
             hits.len(),
             exp_map.len()
         );
-        for (u, v, p) in &hits {
+        for (u, v, path) in &hits {
             let exp_c = exp_map[&(*u, *v)];
             assert!(
-                (p.cost - exp_c).abs() < 1e-6,
+                (path.cost - exp_c).abs() < 1e-6,
                 "trial {trial} dir={dir:?} cross {u}->{v}: accel {} != oracle {exp_c}",
-                p.cost
+                path.cost
             );
-            assert!(p.len() <= cross_hops as usize);
+            assert!(path.len() <= cross_hops as usize);
         }
     }
 }

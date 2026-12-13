@@ -586,6 +586,7 @@ pub fn ppr<F: HopFilter>(
     let mut queue: VecDeque<NodeId> = VecDeque::new();
     let mut in_queue: FastSet<NodeId> = FastSet::default();
 
+    #[expect(clippy::cast_precision_loss, reason = "PageRank push divides probability mass by seed count in f64")]
     let init_mass = 1.0 / (valid_seeds.len() as f64);
     for &s in &valid_seeds {
         *residual.entry(s).or_insert(0.0) += init_mass;
@@ -608,16 +609,16 @@ pub fn ppr<F: HopFilter>(
             return out;
         }
         pops += 1;
-        if (out.pushes as usize) >= push_cap {
+        if out.pushes >= push_cap as u64 {
             break;
         }
         let r_u = residual.get(&u).copied().unwrap_or(0.0);
         if r_u <= 0.0 {
             continue;
         }
-        if let Some(&cached_deg) = deg_cache.get(&u)
-            && r_u / (cached_deg.max(1) as f64) < eps
-        {
+        #[expect(clippy::cast_precision_loss, reason = "PageRank push threshold compares residual/degree in f64")]
+        let below_eps = deg_cache.get(&u).is_some_and(|&cached_deg| r_u / (cached_deg.max(1) as f64) < eps);
+        if below_eps {
             continue;
         }
 
@@ -653,10 +654,15 @@ pub fn ppr<F: HopFilter>(
             *estimate.entry(u).or_insert(0.0) += alpha * r_u;
             residual.insert(u, 0.0);
             if allow_expand {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "PageRank teleportation divides probability mass by seed count in f64"
+                )]
                 let teleport = (1.0 - alpha) * r_u / (valid_seeds.len() as f64);
                 for &s in &valid_seeds {
                     let rs = residual.entry(s).or_insert(0.0);
                     *rs += teleport;
+                    #[expect(clippy::cast_precision_loss, reason = "PageRank push normalizes by node degree in f64")]
                     let s_deg = deg_cache.get(&s).copied().unwrap_or(1).max(1) as f64;
                     if *rs / s_deg >= eps && in_queue.insert(s) {
                         queue.push_back(s);
@@ -670,16 +676,19 @@ pub fn ppr<F: HopFilter>(
             out.pushes += 1;
             continue;
         }
-        if r_u / (deg as f64) < eps {
+        #[expect(clippy::cast_precision_loss, reason = "PageRank push normalizes residual mass by node degree in f64")]
+        let deg_f64 = deg as f64;
+        if r_u / deg_f64 < eps {
             continue;
         }
 
         *estimate.entry(u).or_insert(0.0) += alpha * r_u;
         residual.insert(u, 0.0);
-        let push_mass = (1.0 - alpha) * r_u / (deg as f64);
+        let push_mass = (1.0 - alpha) * r_u / deg_f64;
         for &v in &neighbors {
             let rv = residual.entry(v).or_insert(0.0);
             *rv += push_mass;
+            #[expect(clippy::cast_precision_loss, reason = "PageRank push normalizes by neighbor degree in f64")]
             let v_deg = deg_cache.get(&v).copied().unwrap_or(1).max(1) as f64;
             if *rv / v_deg >= eps && in_queue.insert(v) {
                 queue.push_back(v);
@@ -706,6 +715,7 @@ mod tests {
     use crate::schema::{Direction, Schema};
 
     #[test]
+    #[expect(clippy::many_single_char_names, reason = "concise graph analytics test bindings (s, g, r, m, c, p)")]
     fn reach_meet_cycles_and_ppr_work_end_to_end() {
         let mut s = Schema::new(0.0);
         let acc = s.add_label("Account", false).unwrap();
@@ -740,7 +750,7 @@ mod tests {
         assert_eq!(c.cycles[0].nodes, vec![0, 1, 2, 0]);
 
         let p = ppr(view_dir, &[0], 0.15, 1e-4, 10_000, 10, CancelToken::none());
-        assert!(!p.scores.is_empty());
+        assert_ne!(p.scores, Vec::new());
         assert_eq!(p.scores[0].0, 0);
         let sum_scores: f64 = p.scores.iter().map(|x| x.1).sum();
         assert!((sum_scores + p.residual_sum - 1.0).abs() < 1e-6);
@@ -760,7 +770,7 @@ mod tests {
         let view_undir = g2.view(s2.all_edge_types_mask(), 100, Direction::Undirected);
         let c_undir = cycles(view_undir, 0, 2, 4, 20.0, 10, 100_000, CancelToken::none());
         assert!(c_undir.cycles.iter().all(|p| p.len() >= 3), "spurious 2-hop backtrack found: {:?}", c_undir.cycles);
-        assert!(!c_undir.cycles.is_empty());
+        assert_ne!(c_undir.cycles, Vec::new());
     }
 
     #[test]

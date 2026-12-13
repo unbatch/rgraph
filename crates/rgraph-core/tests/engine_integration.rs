@@ -831,7 +831,11 @@ fn compressed_csr_matches_flat_bit_for_bit_across_all_kernels_and_features() {
 
     // Mega-hub node 0 -> nodes 1..=1100 with a few parallel edges right on skip boundaries (256, 512).
     for v in 1..=1100u32 {
-        let w = if v % 7 == 0 { Some(0.5 + (v % 5) as f32 * 0.25) } else { None };
+        let w = if v % 7 == 0 {
+            Some(0.5 + f32::from(u8::try_from(v % 5).expect("mod 5 fits in u8")) * 0.25)
+        } else {
+            None
+        };
         push_edge(0, v, e_wire, w, 1_000 + i64::from(v), 100.0 + f64::from(v), if v % 2 == 0 { 840 } else { 978 });
         if v == 256 || v == 512 || v == 5 {
             // Multigraph parallel edge (delta == 0 in compressed run!)
@@ -854,10 +858,13 @@ fn compressed_csr_matches_flat_bit_for_bit_across_all_kernels_and_features() {
         push_edge(i, i + 1, e_link, None, 500, 50.0, 978);
     }
 
-    let node_codes: Vec<u32> = (0..n as u32).map(|i| (i % 5) + 1).collect();
-    let node_scores: Vec<f32> = (0..n as u32).map(|i| (i % 10) as f32 * 0.1).collect();
+    let n_u32 = u32::try_from(n).expect("test node count fits in u32");
+    let node_codes: Vec<u32> = (0..n_u32).map(|i| (i % 5) + 1).collect();
+    let node_scores: Vec<f32> =
+        (0..n_u32).map(|i| f32::from(u8::try_from(i % 10).expect("mod 10 fits in u8")) * 0.1).collect();
     let named_edges = vec![NamedEdgeHotInput::U32 { name: "currency".into(), values: cur_col }];
-    let named_nodes = vec![NamedHotCol::node_i64("tier", (0..n).map(|i| i64::from((i % 4) as u32)).collect())];
+    let named_nodes =
+        vec![NamedHotCol::node_i64("tier", (0..n).map(|i| i64::try_from(i % 4).expect("mod 4 fits in i64")).collect())];
 
     let graph = build_csr_with_named_hot_cols(
         &schema,
@@ -882,7 +889,7 @@ fn compressed_csr_matches_flat_bit_for_bit_across_all_kernels_and_features() {
     let keys: Vec<String> = (0..n).map(|i| format!("acct-{i:04}")).collect();
     let names: Vec<String> = (0..n).map(|i| format!("Account {i}")).collect();
     let prov = Provenance {
-        node_count: n as u32,
+        node_count: n_u32,
         edge_count: edges.len() as u64,
         created_at: 1_700_000_000,
         dataset: "parity".into(),

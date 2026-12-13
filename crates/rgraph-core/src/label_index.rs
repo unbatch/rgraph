@@ -55,6 +55,7 @@ impl LabelIndex {
 
         for (idx, &lbl) in labels.iter().enumerate() {
             let l = lbl as usize;
+            #[expect(clippy::cast_possible_truncation, reason = "label array length is node_count <= u32::MAX")]
             let nid = idx as NodeId;
             let hi = (nid >> 16) as u16;
             let lo = (nid & 0xFFFF) as u16;
@@ -90,6 +91,7 @@ impl LabelIndex {
         let dir_end = HEADER_BYTES + num_labels * LABEL_ENTRY_BYTES;
         let mut out = Vec::with_capacity(dir_end + labels.len() / 4);
         out.extend_from_slice(&INDEX_VERSION.to_le_bytes());
+        #[expect(clippy::cast_possible_truncation, reason = "num_labels is bounded by 256")]
         out.extend_from_slice(&(num_labels as u32).to_le_bytes());
         // Reserve space for label directory entries.
         out.resize(dir_end, 0);
@@ -97,6 +99,7 @@ impl LabelIndex {
         for l in 0..num_labels {
             let chunks = &label_chunks[l];
             let card = cardinalities[l];
+            #[expect(clippy::cast_possible_truncation, reason = "16-bit chunk count is bounded by 65_536")]
             let num_chunks = chunks.len() as u32;
             let chunks_offset = if chunks.is_empty() {
                 0u64
@@ -125,6 +128,10 @@ impl LabelIndex {
                 if rem != 0 {
                     out.resize(out.len() + (align - rem), 0);
                 }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "single-label roaring block fits in u32 relative offset (<= 512 MiB for 2^32 nodes)"
+                )]
                 let rel_off = (out.len() - block_start) as u32;
                 let ch_base = block_start + ci * CHUNK_HEADER_BYTES;
                 out[ch_base..ch_base + 2].copy_from_slice(&key.to_le_bytes());
@@ -147,6 +154,11 @@ impl LabelIndex {
     }
 
     /// Wrap and validate a zero-copy `Region<u8>` loaded from an `RGRAPH01` snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidData` if the label index header, directory, chunk tables,
+    /// or (when `verify` is true) container payloads are malformed or out of bounds.
     pub fn from_region(bytes: Region<u8>, node_count: usize, verify: bool) -> io::Result<Self> {
         if bytes.is_empty() {
             return Ok(Self::default());
@@ -245,6 +257,10 @@ impl LabelIndex {
 
     /// Wrap a zero-copy `Region<u8>` validating only the 8-byte header and `num_labels * 16 B`
     /// label directory in `O(num_labels)` time (skipping the chunk header loop for `<1 ms` open).
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidData` if the header or label directory is truncated or invalid.
     pub fn from_region_header_only(bytes: Region<u8>, node_count: usize) -> io::Result<Self> {
         if bytes.is_empty() {
             return Ok(Self::default());
@@ -494,6 +510,7 @@ impl StreamingLabelIndexBuilder {
     /// Push the next node's [`LabelId`] in ascending `NodeId` order (`0, 1, 2, ...`).
     #[inline]
     pub fn push(&mut self, lbl: LabelId) {
+        #[expect(clippy::cast_possible_truncation, reason = "streamed node count is bounded by NodeId (u32::MAX)")]
         let nid = self.node_count as NodeId;
         let hi = (nid >> 16) as u16;
         let lo = (nid & 0xFFFF) as u16;
@@ -519,12 +536,14 @@ impl StreamingLabelIndexBuilder {
         let dir_end = HEADER_BYTES + num_labels * LABEL_ENTRY_BYTES;
         let mut out = Vec::with_capacity(dir_end + 1024);
         out.extend_from_slice(&INDEX_VERSION.to_le_bytes());
+        #[expect(clippy::cast_possible_truncation, reason = "num_labels is bounded by 256")]
         out.extend_from_slice(&(num_labels as u32).to_le_bytes());
         out.resize(dir_end, 0);
 
         for l in 0..num_labels {
             let chunks = &self.label_chunks[l];
             let card = self.cardinalities[l];
+            #[expect(clippy::cast_possible_truncation, reason = "16-bit chunk count is bounded by 65_536")]
             let num_chunks = chunks.len() as u32;
             let chunks_offset = if chunks.is_empty() {
                 0u64
@@ -551,6 +570,10 @@ impl StreamingLabelIndexBuilder {
                 if rem != 0 {
                     out.resize(out.len() + (align - rem), 0);
                 }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "single-label roaring block fits in u32 relative offset (<= 512 MiB for 2^32 nodes)"
+                )]
                 let rel_off = (out.len() - block_start) as u32;
                 let ch_base = block_start + ci * CHUNK_HEADER_BYTES;
                 out[ch_base..ch_base + 2].copy_from_slice(&key.to_le_bytes());
@@ -598,13 +621,13 @@ fn encode_chunk(lows: &[u16]) -> EncodedChunk {
         }
         payload.extend_from_slice(&start.to_le_bytes());
         payload.extend_from_slice(&(prev - start).to_le_bytes());
-        EncodedChunk { kind: CONTAINER_RUN, param: (num_runs - 1) as u16, payload }
+        EncodedChunk { kind: CONTAINER_RUN, param: u16::try_from(num_runs - 1).unwrap_or(u16::MAX), payload }
     } else if array_bytes <= BITSET_BYTES {
         let mut payload = Vec::with_capacity(array_bytes);
         for &v in lows {
             payload.extend_from_slice(&v.to_le_bytes());
         }
-        EncodedChunk { kind: CONTAINER_ARRAY, param: (card - 1) as u16, payload }
+        EncodedChunk { kind: CONTAINER_ARRAY, param: u16::try_from(card - 1).unwrap_or(u16::MAX), payload }
     } else {
         let mut words = [0u64; BITSET_WORDS];
         for &v in lows {
@@ -614,7 +637,7 @@ fn encode_chunk(lows: &[u16]) -> EncodedChunk {
         for w in words {
             payload.extend_from_slice(&w.to_le_bytes());
         }
-        EncodedChunk { kind: CONTAINER_BITSET, param: (card - 1) as u16, payload }
+        EncodedChunk { kind: CONTAINER_BITSET, param: u16::try_from(card - 1).unwrap_or(u16::MAX), payload }
     }
 }
 
@@ -699,7 +722,7 @@ fn verify_chunk_payload(kind: u8, param: u16, base_hi: u32, payload: &[u8], node
                     return Err(bad("node id out of bounds in array container"));
                 }
             }
-            Ok(count as u32)
+            Ok(u32::from(param) + 1)
         }
         CONTAINER_BITSET => {
             let expected = u32::from(param) + 1;
@@ -709,7 +732,7 @@ fn verify_chunk_payload(kind: u8, param: u16, base_hi: u32, payload: &[u8], node
                 if word != 0 {
                     pop += word.count_ones();
                     let highest_bit = word.ilog2();
-                    let max_lo = (wi as u32) * 64 + highest_bit;
+                    let max_lo = u32::try_from(wi).unwrap_or(0) * 64 + highest_bit;
                     if (base_hi | max_lo) as usize >= node_count {
                         return Err(bad("node id out of bounds in bitset container"));
                     }
@@ -910,7 +933,7 @@ impl Iterator for LabelNodesIter<'_> {
                     {
                         let tz = cur_word.trailing_zeros();
                         *cur_word &= *cur_word - 1;
-                        let lo = (*word_idx as u32) * 64 + tz;
+                        let lo = u32::try_from(*word_idx).unwrap_or(0) * 64 + tz;
                         let nid = *base_hi | lo;
                         if (nid as usize) < self.node_count {
                             return Some(nid);
@@ -980,8 +1003,11 @@ mod tests {
         let verified = LabelIndex::from_region(idx.as_bytes().to_vec().into(), n, true).expect("verify");
 
         for lbl in 0u8..=3 {
-            let expected: Vec<NodeId> =
-                labels.iter().enumerate().filter_map(|(i, &l)| (l == lbl).then_some(i as NodeId)).collect();
+            let expected: Vec<NodeId> = labels
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &l)| (l == lbl).then_some(u32::try_from(i).unwrap()))
+                .collect();
             assert_eq!(verified.label_count(lbl) as usize, expected.len(), "count for label {lbl}");
             let got: Vec<NodeId> = verified.iter_label(lbl).collect();
             assert_eq!(got, expected, "iter for label {lbl}");
@@ -1016,7 +1042,7 @@ mod tests {
         let idx = LabelIndex::build(&labels);
         let mut raw = idx.as_bytes().to_vec();
         // Corrupt the Run container payload to start=65535, len_m1=65535 (would overflow 16-bit chunk!).
-        let chunks_off = u64::from_le_bytes(raw[32..40].try_into().unwrap()) as usize;
+        let chunks_off = usize::try_from(u64::from_le_bytes(raw[32..40].try_into().unwrap())).unwrap();
         let rel_off = u32::from_le_bytes(raw[chunks_off + 8..chunks_off + 12].try_into().unwrap()) as usize;
         let payload = chunks_off + rel_off;
         raw[payload..payload + 2].copy_from_slice(&u16::MAX.to_le_bytes());
@@ -1066,7 +1092,7 @@ mod tests {
         let labels = vec![1u8; 100];
         let idx = LabelIndex::build(&labels);
         let base_raw = idx.as_bytes().to_vec();
-        let chunks_off = read_u64_le(&base_raw, 32).expect("chunks_off") as usize;
+        let chunks_off = usize::try_from(read_u64_le(&base_raw, 32).expect("chunks_off")).unwrap();
 
         // 1. Out-of-bounds rel_off in chunk header.
         let mut bad_rel = base_raw.clone();

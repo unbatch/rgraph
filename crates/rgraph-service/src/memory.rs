@@ -242,12 +242,20 @@ impl MemoryPlan {
     }
 
     /// Verify that the plan fits inside `limit_bytes` (when known).
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::OutOfMemory` if the estimated footprint exceeds the effective memory limit.
     pub fn check(&self, limit_bytes: Option<u64>) -> io::Result<()> {
         self.check_with_reserved(limit_bytes, 0)
     }
 
     /// Verify that the plan plus `reserved_bytes` (e.g. active `/components` working buffers)
     /// fits inside `limit_bytes` (when known).
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::OutOfMemory` if total plus reserved bytes exceed the effective memory limit.
     pub fn check_with_reserved(&self, limit_bytes: Option<u64>, reserved_bytes: u64) -> io::Result<()> {
         let Some(limit) = limit_bytes else {
             return Ok(());
@@ -336,6 +344,10 @@ pub fn detect_limit() -> Option<u64> {
         unsafe extern "system" {
             fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
         }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Win32 MEMORYSTATUSEX is a fixed 64-byte struct whose size always fits in u32"
+        )]
         let mut status = MemoryStatusEx {
             dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
             dw_memory_load: 0,

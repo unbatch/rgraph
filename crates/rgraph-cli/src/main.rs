@@ -436,6 +436,10 @@ fn parse_named_pred_shorthand(raw: &str) -> CliResult<NamedHotPredicateSpec> {
                 let (min_d, max_d) = parse_named_pred_range_f64(expr, name)?;
                 let min = min_d
                     .map(|v| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "CLI parses numeric range bounds as f64 and narrows to f32 with finiteness check"
+                        )]
                         let f = v as f32;
                         if !f.is_finite() {
                             return Err(CliError::usage(format!("non-finite f32 min '{v}' for '{name}'")));
@@ -445,6 +449,10 @@ fn parse_named_pred_shorthand(raw: &str) -> CliResult<NamedHotPredicateSpec> {
                     .transpose()?;
                 let max = max_d
                     .map(|v| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "CLI parses numeric range bounds as f64 and narrows to f32 with finiteness check"
+                        )]
                         let f = v as f32;
                         if !f.is_finite() {
                             return Err(CliError::usage(format!("non-finite f32 max '{v}' for '{name}'")));
@@ -951,12 +959,17 @@ fn cmd_generate(args: &[String]) -> CliResult {
         "Generated {} nodes, {} edges ({:.2} MiB) -> {} (gen {:.1} ms, pack {:.1} ms)",
         snap.provenance.node_count,
         snap.provenance.edge_count,
-        bytes as f64 / (1024.0 * 1024.0),
+        bytes_to_mib(bytes),
         out_path.display(),
         gen_ms,
         pack_ms
     );
     Ok(())
+}
+
+#[expect(clippy::cast_precision_loss, reason = "human-readable MiB display tolerates f64 rounding")]
+fn bytes_to_mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
 }
 
 fn parse_string_cols_arg(csv: &str, out: &mut Vec<String>) -> CliResult {
@@ -1192,7 +1205,7 @@ fn cmd_import(args: &[String]) -> CliResult {
             "Imported {} nodes, {} edges ({:.2} MiB, external{}: {} partitions, {} arc spill runs, {} dict spill runs) -> {} in {:.1} ms",
             stats.node_count,
             stats.edge_count,
-            stats.file_bytes as f64 / (1024.0 * 1024.0),
+            bytes_to_mib(stats.file_bytes),
             if compress_csr { "+compressed-csr" } else { "" },
             stats.partitions,
             stats.arc_spill_runs,
@@ -1314,7 +1327,7 @@ fn cmd_import(args: &[String]) -> CliResult {
         "Imported {} nodes, {} edges ({:.2} MiB{}) -> {} in {:.1} ms",
         snap.provenance.node_count,
         snap.provenance.edge_count,
-        bytes as f64 / (1024.0 * 1024.0),
+        bytes_to_mib(bytes),
         if compress_csr { ", compressed-csr" } else { "" },
         out_path.display(),
         t0.elapsed().as_secs_f64() * 1000.0
@@ -1385,6 +1398,7 @@ fn cmd_transcode_csr(args: &[String], compress: bool) -> CliResult {
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let output_bytes =
         std::fs::metadata(&out_path).map_err(|e| CliError::runtime(format!("{}: {e}", out_path.display())))?.len();
+    #[expect(clippy::cast_precision_loss, reason = "compression ratio display tolerates f64 rounding")]
     let ratio = if input_bytes > 0 { output_bytes as f64 / input_bytes as f64 } else { 1.0 };
 
     if as_json {
@@ -1398,9 +1412,9 @@ fn cmd_transcode_csr(args: &[String], compress: bool) -> CliResult {
         println!(
             "{verb} {} ({:.2} MiB) -> {} ({:.2} MiB, ratio {ratio:.3}x) in {elapsed_ms:.1} ms",
             in_path.display(),
-            input_bytes as f64 / (1024.0 * 1024.0),
+            bytes_to_mib(input_bytes),
             out_path.display(),
-            output_bytes as f64 / (1024.0 * 1024.0),
+            bytes_to_mib(output_bytes),
         );
     }
     Ok(())
@@ -1481,7 +1495,7 @@ fn cmd_refresh(args: &[String]) -> CliResult {
         out_path.display(),
         refreshed.provenance.node_count,
         refreshed.provenance.edge_count,
-        bytes as f64 / (1024.0 * 1024.0),
+        bytes_to_mib(bytes),
         t0.elapsed().as_secs_f64() * 1000.0
     );
     Ok(())
@@ -2714,7 +2728,7 @@ fn cmd_bench(args: &[String]) -> CliResult {
     let snap_path = PathBuf::from(&args[0]);
     let mut queries = 100usize;
     let mut spec = QuerySpec { max_candidates: Some(50), ..QuerySpec::default() };
-    let mut k = 3usize;
+    let mut k_paths = 3usize;
     let mut seed = 7u64;
     let mut verify_mode = default_verify_mode();
 
@@ -2732,7 +2746,7 @@ fn cmd_bench(args: &[String]) -> CliResult {
                 let c: f64 = parse_arg(next_val(args, &mut i, "--cost-cap")?, "--cost-cap")?;
                 spec.cost_cap = Some(validate_cost_cap(c)?);
             }
-            "-k" | "--k" => k = parse_arg(next_val(args, &mut i, "-k")?, "-k")?,
+            "-k" | "--k" => k_paths = parse_arg(next_val(args, &mut i, "-k")?, "-k")?,
             "--seed" => seed = parse_arg(next_val(args, &mut i, "--seed")?, "--seed")?,
             other => return Err(CliError::usage(format!("unknown flag '{other}'"))),
         }
@@ -2746,7 +2760,8 @@ fn cmd_bench(args: &[String]) -> CliResult {
     let engine = QueryEngine::new(&snap);
     let resolved = engine.resolve(&spec).map_err(CliError::from_engine)?;
     let n = snap.graph.node_count();
-    if n < 2 {
+    let n_u32 = snap.provenance.node_count;
+    if n < 2 || n_u32 < 2 {
         return Err(CliError::runtime("snapshot has fewer than 2 nodes"));
     }
 
@@ -2760,12 +2775,13 @@ fn cmd_bench(args: &[String]) -> CliResult {
         z ^ (z >> 31)
     };
 
+    let n_u64 = u64::from(n_u32);
     let pairs: Vec<(u32, u32)> = (0..queries)
         .map(|_| {
-            let a = (next_u64() as usize % n) as u32;
-            let mut b = (next_u64() as usize % n) as u32;
+            let a = u32::try_from(next_u64() % n_u64).unwrap_or(0);
+            let mut b = u32::try_from(next_u64() % n_u64).unwrap_or(0);
             if a == b {
-                b = ((b as usize + 1) % n) as u32;
+                b = u32::try_from((u64::from(b) + 1) % n_u64).unwrap_or(0);
             }
             (a, b)
         })
@@ -2792,7 +2808,8 @@ fn cmd_bench(args: &[String]) -> CliResult {
     let t_yen = Instant::now();
     for &(a, b) in &pairs {
         let ts = Instant::now();
-        let (paths, _) = engine.yens(&mut sc, a, b, k, &spec, CancelToken::none()).map_err(CliError::from_engine)?;
+        let (paths, _) =
+            engine.yens(&mut sc, a, b, k_paths, &spec, CancelToken::none()).map_err(CliError::from_engine)?;
         yen_paths += paths.len();
         yen_lat_us.push(ts.elapsed().as_secs_f64() * 1_000_000.0);
     }
@@ -2804,6 +2821,8 @@ fn cmd_bench(args: &[String]) -> CliResult {
             return 0.0;
         }
         #[expect(clippy::cast_sign_loss, reason = "percentile p is clamped to [0.0, 1.0]")]
+        #[expect(clippy::cast_possible_truncation, reason = "rounded percentile index is clamped to xs.len() - 1")]
+        #[expect(clippy::cast_precision_loss, reason = "benchmark sample count easily fits in f64 mantissa")]
         let idx = (((xs.len() - 1) as f64) * p.clamp(0.0, 1.0)).round() as usize;
         xs[idx.min(xs.len() - 1)]
     };
@@ -2816,15 +2835,16 @@ fn cmd_bench(args: &[String]) -> CliResult {
         "Profile: {} (max_hops={}, cost_cap={}, queries={queries})",
         resolved.profile.name, resolved.max_hops, resolved.cost_cap
     );
+    #[expect(clippy::cast_precision_loss, reason = "average settled count display tolerates f64 rounding")]
+    let avg_settled = total_settled as f64 / queries.max(1) as f64;
     println!(
-        "  Pair search : found={pair_found}/{queries}, avg_settled={:.1}, p50={:.2} ms, p95={:.2} ms, p99={:.2} ms, total={pair_total_ms:.1} ms",
-        total_settled as f64 / queries.max(1) as f64,
+        "  Pair search : found={pair_found}/{queries}, avg_settled={avg_settled:.1}, p50={:.2} ms, p95={:.2} ms, p99={:.2} ms, total={pair_total_ms:.1} ms",
         pct(&pair_lat_us, 0.50) / 1000.0,
         pct(&pair_lat_us, 0.95) / 1000.0,
         pct(&pair_lat_us, 0.99) / 1000.0,
     );
     println!(
-        "  Yen (k={k})   : total_paths={yen_paths}, p50={:.2} ms, p95={:.2} ms, p99={:.2} ms, total={yen_total_ms:.1} ms",
+        "  Yen (k={k_paths})   : total_paths={yen_paths}, p50={:.2} ms, p95={:.2} ms, p99={:.2} ms, total={yen_total_ms:.1} ms",
         pct(&yen_lat_us, 0.50) / 1000.0,
         pct(&yen_lat_us, 0.95) / 1000.0,
         pct(&yen_lat_us, 0.99) / 1000.0,

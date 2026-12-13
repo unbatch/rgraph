@@ -171,6 +171,10 @@ fn is_safe_job_id(id: &str) -> bool {
 
 impl Jobs {
     /// Initialize the job store, reloading any persisted job records from `jobs_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `jobs_dir` cannot be created or read.
     pub fn new(
         max_running: usize,
         max_queued: usize,

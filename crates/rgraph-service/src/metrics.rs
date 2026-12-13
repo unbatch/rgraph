@@ -167,7 +167,7 @@ struct LatencyHist {
 impl LatencyHist {
     fn observe(&self, dur: Duration) {
         let ms = dur.as_secs_f64() * 1000.0;
-        let us = dur.as_micros().min(u128::from(u64::MAX)) as u64;
+        let us = u64::try_from(dur.as_micros()).unwrap_or(u64::MAX);
         self.sum_us.fetch_add(us, Ordering::Relaxed);
         self.count.fetch_add(1, Ordering::Relaxed);
         let idx = BUCKETS_MS.iter().position(|&b| ms <= b).unwrap_or(BUCKETS_MS.len());
@@ -294,6 +294,10 @@ impl Metrics {
             }
             cum += bucket_vals[BUCKETS_MS.len()];
             let _ = writeln!(out, "rgraph_request_duration_seconds_bucket{{endpoint=\"{lbl}\",le=\"+Inf\"}} {cum}");
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "Prometheus duration sum is formatted as floating-point seconds"
+            )]
             let sum_s = hist.sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
             let _ = writeln!(out, "rgraph_request_duration_seconds_sum{{endpoint=\"{lbl}\"}} {sum_s:.6}");
             // Emit `_count` equal to `le="+Inf"` from the same snapshot to uphold Prometheus invariants.

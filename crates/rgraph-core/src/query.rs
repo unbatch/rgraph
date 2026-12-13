@@ -562,6 +562,7 @@ mod tests {
     use crate::schema::{Direction, Schema};
 
     #[test]
+    #[expect(clippy::many_single_char_names, reason = "concise graph query test bindings (s, e, g, p, r, m, c)")]
     fn query_builders_run_cleanly() {
         let mut s = Schema::new(0.0);
         let person = s.add_label("Person", false).unwrap();
@@ -599,10 +600,10 @@ mod tests {
         assert_eq!(m.bridges.len(), 2);
 
         let c = CyclesQuery::new(0).min_hops(3).max_hops(4).cost_cap(10.0).limit(10).run(view);
-        assert!(!c.cycles.is_empty());
+        assert_ne!(c.cycles, Vec::new());
 
         let ppr_res = PprQuery::new(&[0]).alpha(0.15).eps(1e-4).limit(10).run(view);
-        assert!(!ppr_res.scores.is_empty());
+        assert_ne!(ppr_res.scores, Vec::new());
 
         // Label filter: allow only Company intermediaries (excludes Address node 2).
         let mut only_co = [0u64; 4];
@@ -633,16 +634,16 @@ mod tests {
 
     #[test]
     fn pair_query_rejects_oob_endpoints_and_aborts_on_spilled_blocked() {
-        let mut s = Schema::new(0.0);
-        let l = s.add_label("N", false).unwrap();
-        let e = s.add_edge_type("E", 1.0, false).unwrap();
-        let n = 40usize;
-        let mut edges: Vec<_> = (0..n as NodeId - 1).map(|u| (u, u + 1, e, None)).collect();
+        let mut schema = Schema::new(0.0);
+        let lbl = schema.add_label("N", false).unwrap();
+        let et = schema.add_edge_type("E", 1.0, false).unwrap();
+        let n = 40u32;
+        let mut edges: Vec<_> = (0..n - 1).map(|u| (u, u + 1, et, None)).collect();
         // Expensive shortcut 0 -> 39 (cost 35.0) + cheaper 2-hop? Actually 0->39 (weight 100) vs chain (cost 39).
-        edges.push((0, 39, e, Some(35.0)));
-        let g = build_csr(&s, n, vec![l; n], &edges, None);
-        let view = g.view(s.all_edge_types_mask(), 1000, Direction::Undirected);
-        let mut sc = Searcher::new(n);
+        edges.push((0, 39, et, Some(35.0)));
+        let g = build_csr(&schema, n as usize, vec![lbl; n as usize], &edges, None);
+        let view = g.view(schema.all_edge_types_mask(), 1000, Direction::Undirected);
+        let mut sc = Searcher::new(n as usize);
 
         // OOB source, OOB target, and equal OOB endpoints must return (None, default) without panicking.
         let (p1, st1) = PairQuery::new(999, 0).run(&mut sc, view);

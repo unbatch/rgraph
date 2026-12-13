@@ -5,7 +5,7 @@ use super::potential::TypeThresholds;
 use super::{EMPTY_SLOT, Mask, Potential, SPARSE_INIT_CAP, SearchStats, Searcher, Terminals, cost_eps, sparse_hash};
 use crate::csr_codec::{self, RowRuns};
 use crate::graph::{CancelToken, CsrStorage, FORWARD, Graph, HopFilter, HopRules, NodeId, TYPE_MASK, View, arc_code};
-use crate::schema::{EdgeTypeId, MAX_EDGE_TYPES};
+use crate::schema::MAX_EDGE_TYPES;
 
 /// Read-only context hoisted once per search for [`Searcher::relax_row_fast`].
 #[expect(
@@ -281,6 +281,10 @@ impl Searcher {
             }
             CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
                 let row_range = byte_off.arcs(t);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "CSR arc offsets are validated <= usize::MAX at snapshot load"
+                )]
                 let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(t as usize) as usize);
                 for run in RowRuns::new(&data[row_range]) {
                     let code = run.code;
@@ -459,9 +463,10 @@ impl Searcher {
             'codes: for (is_fwd, &dir_mask) in masks.iter().enumerate() {
                 let mut m = dir_mask;
                 while m != 0 {
-                    let t = m.trailing_zeros() as usize;
+                    let t_u8 = u8::try_from(m.trailing_zeros()).unwrap_or(0);
+                    let t = usize::from(t_u8);
                     m &= m - 1;
-                    let code = arc_code(t as EdgeTypeId, is_fwd != 0);
+                    let code = arc_code(t_u8, is_fwd != 0);
                     let sub = g.arcs_of_code(u, code);
                     if sub.is_empty() {
                         continue;
@@ -1257,6 +1262,10 @@ impl Searcher {
                     }
                     CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
                         let row_range = byte_off.arcs(u);
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "CSR arc offsets are validated <= usize::MAX at snapshot load"
+                        )]
                         let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
                         for run in RowRuns::new(&data[row_range]) {
                             let code = run.code;

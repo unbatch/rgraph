@@ -31,6 +31,7 @@ struct PendingSection<'a> {
 }
 
 impl<'a> PendingSection<'a> {
+    #[expect(clippy::cast_possible_truncation, reason = "Pod primitive element sizes are at most 8 bytes")]
     fn from_slice<T: Pod>(kind: SectionKind, data: &'a [T]) -> Self {
         Self { kind, elem_size: std::mem::size_of::<T>() as u32, elem_len: data.len() as u64, bytes: as_bytes(data) }
     }
@@ -42,12 +43,20 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// options ([`ChecksumAlgo::Crc32c`], compressed label index).
 ///
 /// Writes to a sibling temporary file, flushes and fsyncs, then renames into place.
+///
+/// # Errors
+///
+/// Returns an I/O error if creating, writing, syncing, or renaming the snapshot file fails.
 pub fn write_snapshot(snapshot: &Snapshot, path: &Path) -> io::Result<u64> {
     write_snapshot_with_options(snapshot, path, PackOptions::default())
 }
 
 /// Atomically serialize `snapshot` into an `RGRAPH01` binary file at `path` using the requested
 /// section [`ChecksumAlgo`].
+///
+/// # Errors
+///
+/// Returns an I/O error if creating, writing, syncing, or renaming the snapshot file fails.
 pub fn write_snapshot_with_checksum(snapshot: &Snapshot, path: &Path, algo: ChecksumAlgo) -> io::Result<u64> {
     write_snapshot_with_options(snapshot, path, PackOptions { checksum: algo, ..PackOptions::default() })
 }
@@ -55,6 +64,10 @@ pub fn write_snapshot_with_checksum(snapshot: &Snapshot, path: &Path, algo: Chec
 /// Atomically serialize `snapshot` into a binary file at `path` using custom [`PackOptions`].
 ///
 /// Writes to a sibling temporary file, flushes and fsyncs, then renames into place.
+///
+/// # Errors
+///
+/// Returns an I/O error if creating, writing, syncing, or renaming the snapshot file fails.
 pub fn write_snapshot_with_options(snapshot: &Snapshot, path: &Path, opts: PackOptions) -> io::Result<u64> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -94,16 +107,28 @@ pub fn write_snapshot_with_options(snapshot: &Snapshot, path: &Path, opts: PackO
 }
 
 /// Serialize `snapshot` into an in-memory `RGRAPH01` byte vector using [`PackOptions::default`].
+///
+/// # Errors
+///
+/// Returns an I/O error if encoding fails.
 pub fn write_snapshot_to_vec(snapshot: &Snapshot) -> io::Result<Vec<u8>> {
     write_snapshot_to_vec_with_options(snapshot, PackOptions::default())
 }
 
 /// Serialize `snapshot` into an in-memory `RGRAPH01` byte vector using `algo`.
+///
+/// # Errors
+///
+/// Returns an I/O error if encoding fails.
 pub fn write_snapshot_to_vec_with_checksum(snapshot: &Snapshot, algo: ChecksumAlgo) -> io::Result<Vec<u8>> {
     write_snapshot_to_vec_with_options(snapshot, PackOptions { checksum: algo, ..PackOptions::default() })
 }
 
 /// Serialize `snapshot` into an in-memory byte vector using custom [`PackOptions`].
+///
+/// # Errors
+///
+/// Returns an I/O error if encoding fails.
 pub fn write_snapshot_to_vec_with_options(snapshot: &Snapshot, opts: PackOptions) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let _ = write_snapshot_to_writer(snapshot, &mut out, opts)?;
@@ -239,7 +264,9 @@ impl StreamingSnapshotWriter {
 
         let file = File::create(&tmp_path)?;
         let mut w = BufWriter::with_capacity(1 << 20, file);
-        if let Err(e) = write_zeros(&mut w, reserved_header_bytes as usize) {
+        let reserved_usize = usize::try_from(reserved_header_bytes)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "reserved header size exceeds usize"))?;
+        if let Err(e) = write_zeros(&mut w, reserved_usize) {
             drop(w);
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
@@ -265,7 +292,8 @@ impl StreamingSnapshotWriter {
         let aligned = align_up(self.written, SECTION_ALIGN);
         if aligned > self.written {
             if let Some(ref mut w) = self.w {
-                write_zeros(w, (aligned - self.written) as usize)?;
+                let pad = usize::try_from(aligned - self.written).unwrap_or(0);
+                write_zeros(w, pad)?;
             }
             self.written = aligned;
         }
@@ -405,7 +433,7 @@ impl StreamingSnapshotWriter {
                         .ok_or_else(|| io::Error::other("streaming snapshot writer already finished"))?;
                     let mut rem = byte_len;
                     while rem > 0 {
-                        let want = rem.min(self.copy_buf.len() as u64) as usize;
+                        let want = usize::try_from(rem.min(self.copy_buf.len() as u64)).unwrap_or(self.copy_buf.len());
                         let n = src.read(&mut self.copy_buf[..want])?;
                         if n == 0 {
                             return Err(io::Error::new(
@@ -691,14 +719,18 @@ fn write_snapshot_to_writer<W: Write>(snapshot: &Snapshot, w: &mut W, opts: Pack
 
     for (sec, entry) in sections.iter().zip(&entries) {
         if entry.offset > written {
-            write_zeros(w, (entry.offset - written) as usize)?;
+            let pad = usize::try_from(entry.offset - written)
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "section padding exceeds usize"))?;
+            write_zeros(w, pad)?;
             written = entry.offset;
         }
         w.write_all(sec.bytes)?;
         written += sec.bytes.len() as u64;
     }
     if cursor > written {
-        write_zeros(w, (cursor - written) as usize)?;
+        let pad = usize::try_from(cursor - written)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "trailer padding exceeds usize"))?;
+        write_zeros(w, pad)?;
         written = cursor;
     }
 
@@ -756,8 +788,9 @@ pub fn refresh_snapshot_edges(
     let mut removed_arcs: Vec<u32> = if has_base_degree { vec![0; n] } else { Vec::new() };
     let mut kept_arcs: Vec<u32> = if has_base_degree { vec![0; n] } else { Vec::new() };
 
+    let n_u32 = u32::try_from(n).unwrap_or(u32::MAX);
     // Keep all forward stored edges from untouched edge types.
-    for u in 0..n as NodeId {
+    for u in 0..n_u32 {
         base.graph.for_each_arc(u, |v, code, arc_opt| {
             if (code & FORWARD) == 0 {
                 return true;
@@ -850,7 +883,7 @@ pub fn refresh_snapshot_edges(
         None
     };
 
-    let labels: Vec<u8> = (0..n as NodeId).map(|u| base.graph.label(u)).collect();
+    let labels: Vec<u8> = (0..n_u32).map(|u| base.graph.label(u)).collect();
     let node_named = base.graph.clone_node_named_hot_cols();
     let mut new_graph = if combined_arc_named.is_empty() && node_named.is_empty() {
         crate::graph::build_csr_with_hot_cols(
@@ -893,7 +926,7 @@ pub fn refresh_snapshot_edges(
     };
     let (kb, ko, kh, kn, nb, no) = base.clone_key_and_name_regions();
     let provenance = Provenance {
-        node_count: n as u32,
+        node_count: n_u32,
         edge_count: (new_graph.arc_count() / 2) as u64,
         created_at: Provenance::now_unix(),
         dataset: base.provenance.dataset.clone(),
@@ -1066,7 +1099,7 @@ fn stream_scan_min_explicit_weight_from_file(
     let mut rem = byte_len;
     let mut min_w = f64::INFINITY;
     while rem > 0 {
-        let want = (rem.min(buf.len() as u64) as usize) & !3;
+        let want = usize::try_from(rem.min(buf.len() as u64)).unwrap_or(buf.len()) & !3;
         f.read_exact(&mut buf[..want])?;
         for &chunk in buf[..want].as_chunks::<4>().0 {
             let w = f32::from_le_bytes(chunk);
@@ -1100,7 +1133,7 @@ fn narrow_u64_offsets_to_u32_file(
     let mut out_buf = Vec::with_capacity(1 << 17);
     let mut rem = count;
     while rem > 0 {
-        let chunk_elems = rem.min((in_buf.len() / 8) as u64) as usize;
+        let chunk_elems = usize::try_from(rem.min((in_buf.len() / 8) as u64)).unwrap_or(in_buf.len() / 8);
         let in_bytes = chunk_elems * 8;
         r.read_exact(&mut in_buf[..in_bytes])?;
         out_buf.clear();
@@ -1124,6 +1157,10 @@ fn narrow_u64_offsets_to_u32_file(
 /// and `SectionKind::GraphStats` if absent, and applies the smart `CsrOff` rule (retaining
 /// `CsrOff` when `total_arcs <= u32::MAX` or any per-arc column is present, and otherwise
 /// omitting `CsrOff` in favor of `NodeDegree`).
+///
+/// # Errors
+///
+/// Returns an I/O error if reading `src`, validating sections, or writing `dst` fails.
 #[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
     let src = src.as_ref();
@@ -1179,7 +1216,7 @@ pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> i
 
     // Build optional KeyRadixIndex and GraphStats if absent from `src`.
     let built_key_radix: Vec<u64> = if find_opt(SectionKind::KeyRadixIndex).is_none_or(|e| e.elem_len == 0)
-        && (node_count as usize) >= KEY_RADIX_MIN_NODES
+        && node_count >= KEY_RADIX_MIN_NODES as u64
     {
         if let Some(kh) = find_opt(SectionKind::KeyHashes)
             && kh.elem_len > 0
@@ -1261,7 +1298,7 @@ pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> i
     let _ = check_entry_file_bounds(off_entry, file_bytes)?;
     let _ = check_entry_file_bounds(adj_entry, file_bytes)?;
     let _ = check_entry_file_bounds(etype_entry, file_bytes)?;
-    let max_et = schema.edge_types.len() as u8;
+    let max_et = u8::try_from(schema.edge_types.len()).unwrap_or(64);
     let total_arcs = adj_entry.elem_len;
 
     // Detect any per-arc column (weights, timestamps, amounts, or arc-scoped named hot cols).
@@ -1317,7 +1354,8 @@ pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> i
         if next_arc_off < prev_arc_off || next_arc_off > total_arcs {
             return Err(io::Error::new(ErrorKind::InvalidData, "corrupted csr.off during compression"));
         }
-        let deg = (next_arc_off - prev_arc_off) as usize;
+        let deg = usize::try_from(next_arc_off - prev_arc_off)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "row degree exceeds usize during compression"))?;
         prev_arc_off = next_arc_off;
 
         adj_bytes_buf.resize(deg * 4, 0);
@@ -1511,6 +1549,10 @@ pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> i
 /// Copies all non-CSR sections verbatim without re-hashing, emits `SectionKind::KeyRadixIndex`
 /// (when `node_count >= 1024`) and `SectionKind::GraphStats` if absent, and clears
 /// [`INCOMPAT_FLAG_COMPRESSED_CSR`].
+///
+/// # Errors
+///
+/// Returns an I/O error if reading `src`, validating/decoding compressed rows, or writing `dst` fails.
 #[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn decompress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
     let src = src.as_ref();
@@ -1543,11 +1585,11 @@ pub fn decompress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) ->
     };
     let find_opt =
         |kind: SectionKind| -> Option<SectionEntry> { parsed.sections.iter().copied().find(|e| e.kind == kind) };
-    let max_et = schema.edge_types.len() as u8;
+    let max_et = u8::try_from(schema.edge_types.len()).unwrap_or(64);
     let node_count = u64::from(parsed.provenance.node_count);
 
     let built_key_radix: Vec<u64> = if find_opt(SectionKind::KeyRadixIndex).is_none_or(|e| e.elem_len == 0)
-        && (node_count as usize) >= KEY_RADIX_MIN_NODES
+        && node_count >= KEY_RADIX_MIN_NODES as u64
     {
         if let Some(kh) = find_opt(SectionKind::KeyHashes)
             && kh.elem_len > 0
@@ -1691,14 +1733,17 @@ pub fn decompress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) ->
             }
             None => None,
         };
-        let row_len_bytes = (next_byte_off - prev_byte_off) as usize;
+        let row_len_bytes = usize::try_from(next_byte_off - prev_byte_off)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "compressed row byte length exceeds usize"))?;
         prev_byte_off = next_byte_off;
 
         row_buf.resize(row_len_bytes, 0);
         if row_len_bytes > 0 {
             comp_data_r.read_exact(&mut row_buf)?;
         }
-        let validated_arcs = csr_codec::validate_row(&row_buf, node_count as usize, max_et, expected_row)?;
+        let node_count_usize = usize::try_from(node_count)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "node_count exceeds usize"))?;
+        let validated_arcs = csr_codec::validate_row(&row_buf, node_count_usize, max_et, expected_row)?;
         let mut decoded_arcs = 0usize;
         let mut io_err: Option<io::Error> = None;
 

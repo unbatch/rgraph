@@ -43,6 +43,7 @@ fn hop_limit_and_superseded_history_reconstruction() {
 }
 
 #[test]
+#[expect(clippy::many_single_char_names, reason = "concise graph search test bindings (s, l, e, g, p)")]
 fn directed_asymmetric_and_fractional_weights_with_potential() {
     let mut s = Schema::new(0.0);
     s.tie_break_eps = 0.0;
@@ -84,14 +85,15 @@ fn cooperative_cancellation_stops_search() {
 }
 
 #[test]
+#[expect(clippy::many_single_char_names, reason = "concise graph search test bindings (s, l, e, n, g)")]
 fn lazy_dense_allocation_stays_unallocated_for_sparse_and_spills_cleanly() {
     let mut s = Schema::new(0.0);
     s.tie_break_eps = 0.0;
     let l = s.add_label("N", false).unwrap();
     let e = s.add_edge_type("E", 1.0, false).unwrap();
-    let n = 100usize;
-    let edges: Vec<_> = (0..n as NodeId - 1).map(|u| (u, u + 1, e, None)).collect();
-    let g = build_csr(&s, n, vec![l; n], &edges, None);
+    let n = 100u32;
+    let edges: Vec<_> = (0..n - 1).map(|u| (u, u + 1, e, None)).collect();
+    let g = build_csr(&s, n as usize, vec![l; n as usize], &edges, None);
     let view = g.view(s.all_edge_types_mask(), 1000, Direction::Undirected);
 
     let mut sc = Searcher::new(100_000);
@@ -100,7 +102,7 @@ fn lazy_dense_allocation_stays_unallocated_for_sparse_and_spills_cleanly() {
     assert_eq!(sc.resident_bytes(), 0);
     assert!(sc.cost(0).is_none());
     assert_eq!(sc.hop_count(0), 0);
-    assert!(sc.settled_entries().is_empty());
+    assert_eq!(sc.settled_entries(), Vec::new());
     sc.release();
 
     // Sparse query must NOT allocate paged dense structures.
@@ -130,7 +132,7 @@ fn lazy_dense_allocation_stays_unallocated_for_sparse_and_spills_cleanly() {
     assert!(sc.cost(25).is_none());
 
     // Direct-dense mode (`sparse_max_cap == 0`) lazily allocates on first run and resets cleanly.
-    let mut dense_sc = Searcher::new(n);
+    let mut dense_sc = Searcher::new(n as usize);
     assert!(!dense_sc.dense_allocated());
     dense_sc.set_sparse_max_cap(0);
     dense_sc.run_to(view, 0, 5, 10.0, 6, Mask::default());
@@ -140,7 +142,7 @@ fn lazy_dense_allocation_stays_unallocated_for_sparse_and_spills_cleanly() {
     dense_sc.release();
     assert!(!dense_sc.dense_allocated());
     assert!(dense_sc.cost(5).is_none());
-    assert!(dense_sc.settled_entries().is_empty());
+    assert_eq!(dense_sc.settled_entries(), Vec::new());
 
     // Empty 0-node graph never panics on new/run/cost/settled_entries/release.
     let g0 = build_csr(&s, 0, Vec::new(), &[], None);
@@ -149,19 +151,20 @@ fn lazy_dense_allocation_stays_unallocated_for_sparse_and_spills_cleanly() {
     let stats0 = sc0.run_to(view0, 0, 0, 10.0, 4, Mask::default());
     assert_eq!(stats0.settled, 0);
     assert!(sc0.cost(0).is_none());
-    assert!(sc0.settled_entries().is_empty());
+    assert_eq!(sc0.settled_entries(), Vec::new());
     sc0.release();
 }
 
 #[test]
+#[expect(clippy::many_single_char_names, reason = "concise graph search test bindings (s, l, e, n, g)")]
 fn sparse_only_mode_blocks_spill_without_allocating_dense_arrays() {
     let mut s = Schema::new(0.0);
     s.tie_break_eps = 0.0;
     let l = s.add_label("N", false).unwrap();
     let e = s.add_edge_type("E", 1.0, false).unwrap();
-    let n = 100usize;
-    let edges: Vec<_> = (0..n as NodeId - 1).map(|u| (u, u + 1, e, None)).collect();
-    let g = build_csr(&s, n, vec![l; n], &edges, None);
+    let n = 100u32;
+    let edges: Vec<_> = (0..n - 1).map(|u| (u, u + 1, e, None)).collect();
+    let g = build_csr(&s, n as usize, vec![l; n as usize], &edges, None);
     let view = g.view(s.all_edge_types_mask(), 1000, Direction::Undirected);
 
     let mut sc = Searcher::new(100_000);
@@ -279,19 +282,20 @@ fn large_weight_cost_eps_astar_optimality_and_simple_fast_cancel() {
 }
 
 #[test]
+#[expect(clippy::many_single_char_names, reason = "concise graph search test bindings (s, l, e, n, g)")]
 fn paged_dense_max_dense_bytes_enforced_across_all_paths() {
     // Chain of 1024 nodes spanning 4 dense pages (256 nodes/page * 2304 B = 9216 B + 16 B dir).
     let mut s = Schema::new(0.0);
     s.tie_break_eps = 0.0;
     let l = s.add_label("N", false).unwrap();
     let e = s.add_edge_type("E", 1.0, false).unwrap();
-    let n = 1024usize;
-    let edges: Vec<_> = (0..n as NodeId - 1).map(|u| (u, u + 1, e, None)).collect();
-    let g = build_csr(&s, n, vec![l; n], &edges, None);
+    let n = 1024u32;
+    let edges: Vec<_> = (0..n - 1).map(|u| (u, u + 1, e, None)).collect();
+    let g = build_csr(&s, n as usize, vec![l; n as usize], &edges, None);
     let view = g.view(s.all_edge_types_mask(), 1000, Direction::Undirected);
 
     // 1. Direct dense mode (`sparse_max_cap == 0`) with tiny cap blocks at directory allocation.
-    let mut sc = Searcher::new(n);
+    let mut sc = Searcher::new(n as usize);
     sc.set_sparse_max_cap(0);
     sc.set_max_dense_bytes(8); // smaller than 4*4 = 16 B page_dir
     let st_dir = sc.run(view, 0, 1000.0, 10);
@@ -312,14 +316,14 @@ fn paged_dense_max_dense_bytes_enforced_across_all_paths() {
     // Now connect 0 -> 300 so a 2-hop search touches page 0 and page 1 inside `relax_row_fast`.
     let mut edges2 = edges.clone();
     edges2.push((1, 300, e, None));
-    let g2 = build_csr(&s, n, vec![l; n], &edges2, None);
+    let g2 = build_csr(&s, n as usize, vec![l; n as usize], &edges2, None);
     let view2 = g2.view(s.all_edge_types_mask(), 1000, Direction::Undirected);
     let st_dense_abort = sc.run(view2, 0, 1000.0, 3);
     assert!(st_dense_abort.spilled_blocked, "dense relax_row_fast MUST abort when hitting max_dense_bytes");
     assert_eq!(sc.dense_pages_allocated(), 1);
 
     // 3. Spill-from-sparse path hitting max_dense_bytes mid-spill resets cleanly and recovers.
-    let mut sc_spill = Searcher::new(n);
+    let mut sc_spill = Searcher::new(n as usize);
     sc_spill.set_sparse_max_cap(16);
     sc_spill.set_max_dense_bytes(16 + std::mem::size_of::<DensePage>());
     // Build edges touching nodes across 2 different pages before spill triggers (page 0 and page 2).
@@ -327,7 +331,7 @@ fn paged_dense_max_dense_bytes_enforced_across_all_paths() {
     for k in 1..20u32 {
         spread_edges.push((0, k * 30, e, None)); // spans nodes 30..570 -> pages 0, 1, 2
     }
-    let g_spread = build_csr(&s, n, vec![l; n], &spread_edges, None);
+    let g_spread = build_csr(&s, n as usize, vec![l; n as usize], &spread_edges, None);
     let v_spread = g_spread.view(s.all_edge_types_mask(), 1000, Direction::Undirected);
     let st_spill_abort = sc_spill.run(v_spread, 0, 100.0, 2);
     assert!(st_spill_abort.spilled_blocked);

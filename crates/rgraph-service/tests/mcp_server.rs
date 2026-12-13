@@ -230,7 +230,7 @@ async fn mcp_http_protocol_all_tools_acls_and_error_codes() {
 
     let notif = post_mcp(addr, Some(all_tok), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
     assert_eq!(notif.status, 202);
-    assert!(notif.body.is_empty());
+    assert_eq!(notif.body, "");
 
     let ping = post_mcp(addr, Some(all_tok), r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#).await;
     assert_eq!(ping.status, 200);
@@ -334,7 +334,7 @@ async fn mcp_http_protocol_all_tools_acls_and_error_codes() {
     .await;
     assert_eq!(cb["result"]["isError"], false);
     let bridges = cb["result"]["structuredContent"]["bridges"].as_array().unwrap();
-    assert!(!bridges.is_empty());
+    assert_ne!(bridges, &Vec::<Value>::new());
     assert_eq!(bridges[0]["node"]["key"], "a1");
     assert_eq!(bridges[0]["legs"].as_array().unwrap().len(), 2);
 
@@ -347,7 +347,7 @@ async fn mcp_http_protocol_all_tools_acls_and_error_codes() {
     )
     .await;
     assert_eq!(fc["result"]["isError"], false);
-    assert!(!fc["result"]["structuredContent"]["cycles"].as_array().unwrap().is_empty());
+    assert_ne!(fc["result"]["structuredContent"]["cycles"].as_array().unwrap(), &Vec::<Value>::new());
     assert!(fc["result"]["structuredContent"]["mermaid"].as_str().unwrap().contains("graph LR"));
 
     // 10. Tool 7: expand_neighbourhood + US spelling alias expand_neighborhood (on non-default dataset "beta" + Mermaid).
@@ -376,7 +376,7 @@ async fn mcp_http_protocol_all_tools_acls_and_error_codes() {
     // 11. Tool 8: ppr_neighborhood.
     let ppr = call_tool(all_tok, 18, "ppr_neighborhood", json!({ "seeds": ["a0"], "direction": "outgoing" })).await;
     assert_eq!(ppr["result"]["isError"], false);
-    assert!(!ppr["result"]["structuredContent"]["scores"].as_array().unwrap().is_empty());
+    assert_ne!(ppr["result"]["structuredContent"]["scores"].as_array().unwrap(), &Vec::<Value>::new());
 
     // 12. ACL enforcement on tools/call:
     //     - alpha_only explicitly requesting "beta" -> JSON-RPC -32003.

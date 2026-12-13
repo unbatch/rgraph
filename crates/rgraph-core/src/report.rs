@@ -189,12 +189,9 @@ pub fn render_snapshot_info(info: &SnapshotInfo) -> String {
     let _ = writeln!(out, "Snapshot format : RGRAPH01 v{}", info.format_version);
     let _ = writeln!(out, "Dataset         : {}", info.provenance.dataset);
     let _ = writeln!(out, "Created (unix)  : {}", info.provenance.created_at);
-    let _ = writeln!(
-        out,
-        "File size       : {} bytes ({:.2} MiB)",
-        info.file_bytes,
-        info.file_bytes as f64 / (1024.0 * 1024.0)
-    );
+    #[expect(clippy::cast_precision_loss, reason = "human-readable MiB display tolerates f64 rounding")]
+    let file_mib = info.file_bytes as f64 / (1024.0 * 1024.0);
+    let _ = writeln!(out, "File size       : {} bytes ({file_mib:.2} MiB)", info.file_bytes);
     let _ = writeln!(out, "Nodes           : {}", info.provenance.node_count);
     let _ = writeln!(out, "Edges           : {}", info.provenance.edge_count);
     let _ = writeln!(out, "Sorted CSR      : {}", info.sorted_csr);

@@ -182,6 +182,11 @@ impl Arenas {
 
     /// Borrow a sparse-only L2-resident arena (`allow_dense_spill = false`), waiting up to
     /// `timeout` and ensuring capacity `>= min_nodes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AcquireError::Timeout`] if no permit becomes available within `timeout` or
+    /// [`AcquireError::Closed`] if the pool semaphore is closed.
     pub async fn acquire_sparse(&self, timeout: Duration, min_nodes: usize) -> Result<Lease, AcquireError> {
         self.sparse.acquire(timeout, min_nodes).await
     }
@@ -189,6 +194,10 @@ impl Arenas {
     /// Borrow a full dense-capable arena (`allow_dense_spill = true`), waiting up to `timeout`
     /// and ensuring capacity `>= min_nodes`. Returns [`AcquireError::DenseDisabled`] when
     /// `dense_permits = 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AcquireError::DenseDisabled`], [`AcquireError::Timeout`], or [`AcquireError::Closed`].
     pub async fn acquire_dense(&self, timeout: Duration, min_nodes: usize) -> Result<Lease, AcquireError> {
         match &self.dense {
             Some(pool) => pool.acquire(timeout, min_nodes).await,
@@ -197,6 +206,10 @@ impl Arenas {
     }
 
     /// Borrow a dense-capable arena (alias for [`Self::acquire_dense`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AcquireError::DenseDisabled`], [`AcquireError::Timeout`], or [`AcquireError::Closed`].
     pub async fn acquire(&self, timeout: Duration, min_nodes: usize) -> Result<Lease, AcquireError> {
         self.acquire_dense(timeout, min_nodes).await
     }
@@ -309,6 +322,10 @@ impl ClientLimits {
     }
 
     /// Try to acquire a concurrency slot for `client` without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlotRefusal::ClientLimit`] or [`SlotRefusal::BatchLimit`] when concurrency limits are saturated.
     pub fn try_acquire(&self, client: &str) -> Result<ClientSlot, SlotRefusal> {
         let (sem, interactive) = match self.by_client.get(client) {
             Some((s, i)) => (Some(Arc::clone(s)), *i),

@@ -452,8 +452,14 @@ impl Searcher {
         if pool_idx == self.page_pool.len() {
             self.page_pool.push(DensePage::new_boxed());
         }
-        self.page_dir[page_idx] = pool_idx as u32;
-        self.dirty_pages.push(page_idx as u32);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "node count <= u32::MAX so dense page_idx and pool_idx fit in u32"
+        )]
+        {
+            self.page_dir[page_idx] = pool_idx as u32;
+            self.dirty_pages.push(page_idx as u32);
+        }
         Some(pool_idx)
     }
 

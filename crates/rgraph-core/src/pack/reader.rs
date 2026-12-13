@@ -75,12 +75,20 @@ impl<'a> Backing<'a> {
 ///
 /// Uses [`VerifyMode::Structural`] (header+directory checksum plus structural safety invariants).
 /// When compiled without the `mmap` feature, reads the file into a shared byte buffer instead.
+///
+/// # Errors
+///
+/// Returns an I/O error if the file cannot be read/mapped or fails header or structural validation.
 pub fn open_snapshot(path: impl AsRef<Path>) -> io::Result<Snapshot> {
     open_snapshot_with_options(path, OpenOptions { verify: VerifyMode::Structural })
 }
 
 /// Map an `RGRAPH01` snapshot file zero-copy from disk, optionally verifying section
 /// checksums (CRC32C or FNV-1a) and full CSR/index/attribute structural integrity.
+///
+/// # Errors
+///
+/// Returns an I/O error if the file cannot be read/mapped or fails verification.
 pub fn open_snapshot_verified(path: impl AsRef<Path>, verify_checksums: bool) -> io::Result<Snapshot> {
     let verify = if verify_checksums { VerifyMode::Full } else { VerifyMode::Structural };
     open_snapshot_with_options(path, OpenOptions { verify })
@@ -90,6 +98,10 @@ pub fn open_snapshot_verified(path: impl AsRef<Path>, verify_checksums: bool) ->
 ///
 /// With [`VerifyMode::HeaderOnly`], skips all full-array scans so opening trusted immutable
 /// snapshots completes in `< 1 ms` regardless of graph size.
+///
+/// # Errors
+///
+/// Returns an I/O error if the file cannot be read/mapped or fails the requested verification checks.
 pub fn open_snapshot_with_options(path: impl AsRef<Path>, opts: OpenOptions) -> io::Result<Snapshot> {
     let path = path.as_ref();
     #[cfg(feature = "mmap")]
@@ -119,6 +131,10 @@ pub fn open_snapshot_with_options(path: impl AsRef<Path>, opts: OpenOptions) -> 
 ///
 /// Zero-copy for naturally aligned sections and requires neither filesystem access nor `mmap`,
 /// making it suitable for `wasm32-unknown-unknown`, embedded blobs, and FFI byte buffers.
+///
+/// # Errors
+///
+/// Returns `io::ErrorKind::InvalidData` if the snapshot bytes are malformed or fail verification.
 pub fn open_snapshot_from_bytes(bytes: Arc<[u8]>, verify: bool) -> io::Result<Snapshot> {
     let mode = if verify { VerifyMode::Full } else { VerifyMode::Structural };
     open_snapshot_from_bytes_with_options(bytes, OpenOptions { verify: mode })
@@ -126,6 +142,10 @@ pub fn open_snapshot_from_bytes(bytes: Arc<[u8]>, verify: bool) -> io::Result<Sn
 
 /// Open an `RGRAPH01` snapshot directly from an in-memory shared byte buffer (`Arc<[u8]>`)
 /// using custom [`OpenOptions`].
+///
+/// # Errors
+///
+/// Returns `io::ErrorKind::InvalidData` if the snapshot bytes are malformed or fail the requested checks.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "public API accepts owned Arc<[u8]> to avoid forcing callers to borrow before transferring ownership"
@@ -145,12 +165,20 @@ pub fn open_snapshot_from_bytes_with_options(bytes: Arc<[u8]>, opts: OpenOptions
 /// Open an `RGRAPH01` snapshot directly from an owned `Vec<u8>` without copying the underlying
 /// buffer into an `Arc<[u8]>`, avoiding a 2x peak memory spike on memory-constrained targets
 /// such as `wasm32-unknown-unknown`.
+///
+/// # Errors
+///
+/// Returns `io::ErrorKind::InvalidData` if the snapshot bytes are malformed or fail verification.
 pub fn open_snapshot_from_vec(bytes: Vec<u8>, verify: bool) -> io::Result<Snapshot> {
     let mode = if verify { VerifyMode::Full } else { VerifyMode::Structural };
     open_snapshot_from_vec_with_options(bytes, OpenOptions { verify: mode })
 }
 
 /// Open an `RGRAPH01` snapshot directly from an owned `Vec<u8>` using custom [`OpenOptions`].
+///
+/// # Errors
+///
+/// Returns `io::ErrorKind::InvalidData` if the snapshot bytes are malformed or fail the requested checks.
 pub fn open_snapshot_from_vec_with_options(bytes: Vec<u8>, opts: OpenOptions) -> io::Result<Snapshot> {
     let shared = Arc::new(bytes);
     let parsed = parse_header(&shared)?;
@@ -271,7 +299,7 @@ pub(super) fn load_snapshot_from_backing(
         return Err(io::Error::new(ErrorKind::InvalidData, "corrupted node array dimensions in snapshot"));
     }
 
-    let max_et = schema.edge_types.len() as u8;
+    let max_et = u8::try_from(schema.edge_types.len()).unwrap_or(64);
     let (csr, arc_count, has_arc_off) = if compressed_csr {
         let byte_off = read_csr_off_region(backing, find(SectionKind::CsrCompOff)?)?;
         let comp_data = backing.region::<u8>(find(SectionKind::CsrCompData)?)?;
@@ -329,9 +357,9 @@ pub(super) fn load_snapshot_from_backing(
                 return Err(io::Error::new(ErrorKind::InvalidData, "non-monotonic compressed CSR arc offsets"));
             }
             let mut decoded_total = 0usize;
-            for u in 0..expected_nodes {
-                let b_range = byte_off.arcs(u as NodeId);
-                let expected_row = arc_off.as_ref().map(|ao| ao.arcs(u as NodeId).len());
+            for u in 0..provenance.node_count {
+                let b_range = byte_off.arcs(u);
+                let expected_row = arc_off.as_ref().map(|ao| ao.arcs(u).len());
                 let row_arcs = csr_codec::validate_row(&comp_data[b_range], expected_nodes, max_et, expected_row)?;
                 decoded_total = decoded_total
                     .checked_add(row_arcs)
@@ -371,8 +399,8 @@ pub(super) fn load_snapshot_from_backing(
             }
         }
         if full_verify && sorted_csr {
-            for u in 0..expected_nodes {
-                let range = off.arcs(u as NodeId);
+            for u in 0..provenance.node_count {
+                let range = off.arcs(u);
                 for a in range.start..range.end.saturating_sub(1) {
                     if (etype[a], adj[a]) > (etype[a + 1], adj[a + 1]) {
                         return Err(io::Error::new(
@@ -704,8 +732,7 @@ pub(super) fn load_snapshot_from_backing(
             let Some(tag) = ValueTag::from_u8(na_tags[i]) else {
                 return Err(io::Error::new(ErrorKind::InvalidData, "invalid node attribute value tag"));
             };
-            if tag == ValueTag::String && (na_values[i] > u64::from(u32::MAX) || (na_values[i] as usize) >= na_dict_len)
-            {
+            if tag == ValueTag::String && !u32::try_from(na_values[i]).is_ok_and(|id| (id as usize) < na_dict_len) {
                 return Err(io::Error::new(ErrorKind::InvalidData, "out-of-bounds node attribute string value id"));
             }
         }
@@ -738,6 +765,10 @@ pub(super) fn load_snapshot_from_backing(
         for i in 0..ea_pairs.len() {
             let pair = ea_pairs[i];
             let src = (pair >> 32) as usize;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "low 32 bits of packed (src, dst) edge pair hold target NodeId"
+            )]
             let dst = (pair as u32) as usize;
             if src >= expected_nodes
                 || dst >= expected_nodes
@@ -749,8 +780,7 @@ pub(super) fn load_snapshot_from_backing(
             let Some(tag) = ValueTag::from_u8(ea_tags[i]) else {
                 return Err(io::Error::new(ErrorKind::InvalidData, "invalid edge attribute value tag"));
             };
-            if tag == ValueTag::String && (ea_values[i] > u64::from(u32::MAX) || (ea_values[i] as usize) >= ea_dict_len)
-            {
+            if tag == ValueTag::String && !u32::try_from(ea_values[i]).is_ok_and(|id| (id as usize) < ea_dict_len) {
                 return Err(io::Error::new(ErrorKind::InvalidData, "out-of-bounds edge attribute string value id"));
             }
         }

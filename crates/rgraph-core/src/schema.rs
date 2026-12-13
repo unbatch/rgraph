@@ -234,6 +234,10 @@ impl Schema {
     }
 
     /// Add a node label and return its assigned [`LabelId`] (`1..=255`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidInput` if `name` is empty, already exists, or `MAX_LABELS` is reached.
     pub fn add_label(&mut self, name: impl Into<String>, penalized: bool) -> io::Result<LabelId> {
         let name = name.into();
         if name.is_empty() {
@@ -248,12 +252,19 @@ impl Schema {
                 format!("schema supports at most {MAX_LABELS} labels"),
             ));
         }
-        let id = (self.labels.len() + 1) as LabelId;
+        let id = LabelId::try_from(self.labels.len() + 1).map_err(|_| {
+            io::Error::new(ErrorKind::InvalidInput, format!("schema supports at most {MAX_LABELS} labels"))
+        })?;
         self.labels.push(LabelSpec { id, name, penalized });
         Ok(id)
     }
 
     /// Add an edge type and return its assigned [`EdgeTypeId`] (`0..64`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidInput` if `name` is empty/duplicate, `base_weight` is invalid,
+    /// or `MAX_EDGE_TYPES` is reached.
     pub fn add_edge_type(
         &mut self,
         name: impl Into<String>,
@@ -264,6 +275,11 @@ impl Schema {
     }
 
     /// Add an edge type with an optional asymmetric reverse weight.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidInput` if `name` is empty/duplicate, weights are invalid,
+    /// or `MAX_EDGE_TYPES` is reached.
     pub fn add_edge_type_with_reverse(
         &mut self,
         name: impl Into<String>,
@@ -298,7 +314,9 @@ impl Schema {
                 format!("schema supports at most {MAX_EDGE_TYPES} edge types"),
             ));
         }
-        let id = self.edge_types.len() as EdgeTypeId;
+        let id = EdgeTypeId::try_from(self.edge_types.len()).map_err(|_| {
+            io::Error::new(ErrorKind::InvalidInput, format!("schema supports at most {MAX_EDGE_TYPES} edge types"))
+        })?;
         self.edge_types.push(EdgeTypeSpec {
             id,
             name,
@@ -311,6 +329,10 @@ impl Schema {
     }
 
     /// Configure the [`EndpointPenalty`] mode for an existing edge type.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidInput` if `id` does not exist in this schema.
     pub fn set_edge_type_endpoint_penalty(&mut self, id: EdgeTypeId, penalty: EndpointPenalty) -> io::Result<()> {
         let spec = self
             .edge_types
@@ -321,6 +343,10 @@ impl Schema {
     }
 
     /// Register a named query profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidInput` if the profile name is empty/duplicate or bounds are invalid.
     pub fn add_profile(&mut self, profile: Profile) -> io::Result<()> {
         if profile.name.is_empty() {
             return Err(io::Error::new(ErrorKind::InvalidInput, "profile name cannot be empty"));
@@ -438,6 +464,10 @@ impl Schema {
     }
 
     /// Validate internal schema invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidData` if weights, IDs, counts, or profiles violate schema invariants.
     pub fn validate(&self) -> io::Result<()> {
         use std::collections::HashSet;
 
@@ -564,6 +594,9 @@ impl Schema {
     /// exempt_endpoints = true
     /// mass_limits = { OWNS = 10 }
     /// ```
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidData` if the TOML syntax, types, or schema constraints are invalid.
     #[expect(
         clippy::too_many_lines,
         reason = "multi-step routine kept inline for sequential readability and performance"
@@ -867,6 +900,10 @@ impl Schema {
 
     /// Encode this schema into a deterministic little-endian binary blob for embedding in snapshots.
     #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "schema tables (labels, edge types, profiles, mass limits) fit well within u32 length prefixes"
+    )]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&1u32.to_le_bytes()); // schema codec version
@@ -914,6 +951,10 @@ impl Schema {
     }
 
     /// Decode a schema from bytes produced by [`Schema::to_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the binary schema blob is truncated, unsupported, or fails validation.
     pub fn from_bytes(mut bytes: &[u8]) -> io::Result<Self> {
         let ver = read_u32(&mut bytes)?;
         if ver != 1 {
@@ -1033,6 +1074,7 @@ fn format_toml_string(s: &str) -> String {
     out
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "schema identifier strings fit in u32 wire length prefix")]
 fn write_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u32).to_le_bytes());
     out.extend_from_slice(s.as_bytes());

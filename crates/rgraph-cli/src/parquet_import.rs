@@ -92,6 +92,7 @@ fn dict_cell_as_attr<K: ArrowDictionaryKeyType>(
     cell_as_attr(dict.values().as_ref(), key_idx, force_str)
 }
 
+#[expect(clippy::cast_precision_loss, reason = "Parquet Decimal128 values are imported into f64 amount/score columns")]
 fn decimal128_to_f64(raw: i128, scale: i8) -> f64 {
     (raw as f64) / 10f64.powi(i32::from(scale))
 }
@@ -168,11 +169,25 @@ fn cell_as_f64(col: &dyn Array, row: usize) -> io::Result<Option<f64>> {
             let raw = downcast_col::<Decimal128Array>(col)?.value(row);
             Ok(Some(decimal128_to_f64(raw, *scale)))
         }
-        DataType::Int64 => Ok(Some(downcast_col::<Int64Array>(col)?.value(row) as f64)),
+        DataType::Int64 => {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "Parquet Int64 columns widen to f64 for numeric weights/amounts"
+            )]
+            let v = downcast_col::<Int64Array>(col)?.value(row) as f64;
+            Ok(Some(v))
+        }
         DataType::Int32 => Ok(Some(f64::from(downcast_col::<Int32Array>(col)?.value(row)))),
         DataType::Int16 => Ok(Some(f64::from(downcast_col::<Int16Array>(col)?.value(row)))),
         DataType::Int8 => Ok(Some(f64::from(downcast_col::<Int8Array>(col)?.value(row)))),
-        DataType::UInt64 => Ok(Some(downcast_col::<UInt64Array>(col)?.value(row) as f64)),
+        DataType::UInt64 => {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "Parquet UInt64 columns widen to f64 for numeric weights/amounts"
+            )]
+            let v = downcast_col::<UInt64Array>(col)?.value(row) as f64;
+            Ok(Some(v))
+        }
         DataType::UInt32 => Ok(Some(f64::from(downcast_col::<UInt32Array>(col)?.value(row)))),
         DataType::UInt16 => Ok(Some(f64::from(downcast_col::<UInt16Array>(col)?.value(row)))),
         DataType::UInt8 => Ok(Some(f64::from(downcast_col::<UInt8Array>(col)?.value(row)))),
@@ -595,6 +610,10 @@ pub fn external_import_parquet(
                         .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.parquet:{row_no}: {e}")))?
                     {
                         Some(w) => {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "RGRAPH01 stores edge weights as IEEE-754 f32 and rejects non-finite/non-positive values"
+                            )]
                             let w32 = w as f32;
                             if !w.is_finite() || w <= 0.0 || !w32.is_finite() || w32 <= 0.0 {
                                 return Err(io::Error::new(
@@ -778,6 +797,10 @@ fn stream_parquet_edges(
                     .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.parquet:{row_no}: {e}")))?
                 {
                     Some(w) => {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "RGRAPH01 stores edge weights as IEEE-754 f32 and rejects non-finite/non-positive values"
+                        )]
                         let w32 = w as f32;
                         if !w.is_finite() || w <= 0.0 || !w32.is_finite() || w32 <= 0.0 {
                             return Err(io::Error::new(

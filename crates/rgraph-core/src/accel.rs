@@ -55,6 +55,10 @@ fn f64_to_f32_floor(v: f64) -> f32 {
     if v <= 0.0 {
         return 0.0;
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "projected accelerator intentionally stores floor-rounded f32 weights"
+    )]
     let f = v as f32;
     if f64::from(f) > v { f.next_down() } else { f }
 }
@@ -750,6 +754,7 @@ impl ProfileAccelerator {
             let mut exempt_out = 0u64;
             let mut exempt_in = 0u64;
             for u_idx in node_start..node_end {
+                #[expect(clippy::cast_possible_truncation, reason = "graph node count fits in NodeId (u32)")]
                 let u = u_idx as NodeId;
                 let u_deg = g.degree(u);
                 g.for_each_arc(u, |v, code, arc| {
@@ -798,27 +803,21 @@ impl ProfileAccelerator {
             #[cfg(not(target_family = "wasm"))]
             {
                 let words_per_thread = num_words.div_ceil(eff_threads);
+                let chunk_nodes = words_per_thread * 64;
                 std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(eff_threads);
-                    let mut node_start = 0usize;
-                    while node_start < n {
-                        let node_end = (node_start + words_per_thread * 64).min(n);
-                        let s = node_start;
-                        let e = node_end;
-                        handles.push(scope.spawn(move || count_range(s, e)));
-                        node_start = node_end;
-                    }
-                    let mut tn = 0u64;
-                    let mut te = 0u64;
-                    let mut ti = 0u64;
-                    for h in handles {
-                        let (a, b, c) = match h.join() {
+                    let handles: Vec<_> = (0..n)
+                        .step_by(chunk_nodes)
+                        .map(|start| scope.spawn(move || count_range(start, (start + chunk_nodes).min(n))))
+                        .collect();
+                    let (mut tn, mut te, mut ti) = (0u64, 0u64, 0u64);
+                    for handle in handles {
+                        let (n_arcs, n_exempt, n_exempt_in) = match handle.join() {
                             Ok(v) => v,
                             Err(payload) => std::panic::resume_unwind(payload),
                         };
-                        tn += a;
-                        te += b;
-                        ti += c;
+                        tn += n_arcs;
+                        te += n_exempt;
+                        ti += n_exempt_in;
                     }
                     (tn, te, ti)
                 })
@@ -827,6 +826,10 @@ impl ProfileAccelerator {
             unreachable!()
         };
 
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "projected arc counts are bounded by resident memory address space"
+        )]
         Self::projected_resident_bytes(n, total_arcs as usize, total_exempt as usize, total_exempt_in as usize)
     }
 
@@ -904,6 +907,10 @@ impl ProfileAccelerator {
         clippy::too_many_lines,
         reason = "multi-step routine kept inline for sequential readability and performance"
     )]
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "graph projection uses standard mathematical notation (g, n, u, v, t, w)"
+    )]
     fn build_internal<F: HopFilter>(
         g: &Graph,
         profile: &Profile,
@@ -978,6 +985,7 @@ impl ProfileAccelerator {
          -> u64 {
             let mut local_exempt_in = 0u64;
             for u_idx in node_start..node_end {
+                #[expect(clippy::cast_possible_truncation, reason = "graph node count fits in NodeId (u32)")]
                 let u = u_idx as NodeId;
                 let local = u_idx - node_start;
                 let u_deg = g.degree(u);
@@ -1123,10 +1131,13 @@ impl ProfileAccelerator {
             let mut local_exempt_in: FastMap<NodeId, Vec<ProjArc>> = FastMap::default();
 
             for u_idx in node_start..node_end {
+                #[expect(clippy::cast_possible_truncation, reason = "graph node count fits in NodeId (u32)")]
                 let u = u_idx as NodeId;
                 let u_deg = g.degree(u);
+                #[expect(clippy::cast_possible_truncation, reason = "chunk-local CSR arc offsets fit in usize")]
                 let row_start = (off_ref[u_idx] - base_off) as usize;
                 let mut pos = row_start;
+                #[expect(clippy::cast_possible_truncation, reason = "chunk-local exempt CSR arc offsets fit in usize")]
                 let erow_start = if has_exempt_out { (eoff_ref[u_idx] - exempt_base) as usize } else { 0 };
                 let mut epos = erow_start;
 
@@ -1190,7 +1201,12 @@ impl ProfileAccelerator {
                 let mut node_start = 0usize;
                 while node_start < n {
                     let node_end = (node_start + words_per_thread * 64).min(n);
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "resident projected slice length fits in usize"
+                    )]
                     let take_arcs = (off_ref[node_end] - off_ref[node_start]) as usize;
+                    #[expect(clippy::cast_possible_truncation, reason = "resident exempt slice length fits in usize")]
                     let take_exempt =
                         if has_exempt_out { (eoff_ref[node_end] - eoff_ref[node_start]) as usize } else { 0 };
                     let (a_chunk, a_tail) = arcs_rest.split_at_mut(take_arcs);
@@ -2386,7 +2402,7 @@ impl ProfileAccelerator {
             if base_graph.is_sorted_csr() && row_len >= 64 {
                 for (is_fwd, mut mask) in [(false, rev_allowed), (true, fwd_allowed)] {
                     while mask != 0 {
-                        let t = mask.trailing_zeros() as EdgeTypeId;
+                        let t = EdgeTypeId::try_from(mask.trailing_zeros()).unwrap_or(0);
                         mask &= mask - 1;
                         let code = arc_code(t, is_fwd);
                         base_graph.for_each_arc_matching_target(u, code, v, |arc| {
@@ -2473,7 +2489,7 @@ mod tests {
         assert_eq!(acc.arc_count(), 0);
         assert_eq!(acc.profile_name(), "default");
         assert!(acc.pair(&g, &mut scratch, 0, 1, 10.0, 4).0.is_none());
-        assert!(acc.cross(&g, &[0], &[1], 10.0, 4, 2).is_empty());
+        assert_eq!(acc.cross(&g, &[0], &[1], 10.0, 4, 2), Vec::new());
         scratch.release();
     }
 
@@ -2524,8 +2540,9 @@ mod tests {
         let mut sc = Searcher::new(n);
 
         // Hub 3 must NOT relay 0 -> 3 -> 4, but 3 as source (3 -> 4) or target (0 -> 3) IS allowed!
-        for a in 0..n as NodeId {
-            for b in 0..n as NodeId {
+        let n_u32 = u32::try_from(n).unwrap();
+        for a in 0..n_u32 {
+            for b in 0..n_u32 {
                 for max_hops in [1u8, 2, 3, 5] {
                     let (exp, _) = PairQuery::new(a, b).max_hops(max_hops).cost_cap(15.0).run(&mut sc, view);
                     let (got, _) = acc.pair(&g, &mut scratch, a, b, 15.0, max_hops);
@@ -2677,6 +2694,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::many_single_char_names, reason = "concise graph test bindings (s, e, g, p, c)")]
     fn cancellation_stops_pair_and_cross_immediately() {
         let mut s = Schema::new(0.0);
         let n_lbl = s.add_label("N", false).unwrap();
@@ -2691,7 +2709,7 @@ mod tests {
         assert!(st.cancelled);
 
         let (hits, c) = acc.cross_with_cancel(&g, &[0, 1], &[2, 3], 10.0, 4, 2, CancelToken::from_flag(&cancelled));
-        assert!(hits.is_empty());
+        assert_eq!(hits, Vec::new());
         assert!(c);
     }
 
@@ -2729,8 +2747,12 @@ mod tests {
         };
         s.add_profile(profile.clone()).unwrap();
         let keys: Vec<String> = (0..n).map(|i| format!("k{i}")).collect();
-        let prov =
-            Provenance { node_count: n as u32, edge_count: edges.len() as u64, created_at: 0, dataset: "t".into() };
+        let prov = Provenance {
+            node_count: u32::try_from(n).unwrap(),
+            edge_count: edges.len() as u64,
+            created_at: 0,
+            dataset: "t".into(),
+        };
         let snap = Snapshot::from_parts(s, prov, g, NodeAttrs::default(), EdgeAttrs::default(), &keys, &[]);
 
         assert!(snap.build_profile_accelerator("nonexistent").is_none());

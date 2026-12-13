@@ -961,6 +961,10 @@ pub struct PprResponse {
 }
 
 /// Parse an optional direction string into [`Direction`].
+///
+/// # Errors
+///
+/// Returns an error message if `raw` is `Some` and is not a recognized direction name.
 pub fn parse_direction(raw: Option<&str>) -> Result<Option<Direction>, String> {
     match raw {
         None => Ok(None),
@@ -971,6 +975,10 @@ pub fn parse_direction(raw: Option<&str>) -> Result<Option<Direction>, String> {
 }
 
 /// Convert a list of edge type names into a `u64` bitmask using `schema`.
+///
+/// # Errors
+///
+/// Returns an error message if any edge type name is unknown in `schema`.
 pub fn parse_edge_types(schema: &Schema, names: Option<&[String]>) -> Result<Option<u64>, String> {
     let Some(names) = names else {
         return Ok(None);
@@ -982,6 +990,10 @@ pub fn parse_edge_types(schema: &Schema, names: Option<&[String]>) -> Result<Opt
 }
 
 /// Convert optional `allowedLabels` and `excludeLabels` lists into a 256-bit node-label mask.
+///
+/// # Errors
+///
+/// Returns an error message if any label name is unknown in `schema`.
 pub fn parse_label_filter(
     schema: &Schema,
     allowed: Option<&[String]>,
@@ -1007,6 +1019,10 @@ pub fn parse_label_filter(
 }
 
 /// Convert optional numeric edge predicate bounds into a validated [`EdgePredicate`].
+///
+/// # Errors
+///
+/// Returns an error message if bounds are non-finite or inverted (`min > max`).
 pub fn parse_edge_predicate(
     min_ts: Option<i64>,
     max_ts: Option<i64>,
@@ -1036,6 +1052,10 @@ fn parse_finite_f64_bound(n: &serde_json::Number, label: &str) -> Result<f64, St
 }
 
 fn parse_finite_f32_bound(n: &serde_json::Number, label: &str) -> Result<f32, String> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "JSON numbers parse as f64; f32 hot-column bounds intentionally narrow and are checked for finiteness"
+    )]
     let v = parse_finite_f64_bound(n, label)? as f32;
     if !v.is_finite() {
         return Err(format!("non-finite {label} '{n}'"));
@@ -1101,6 +1121,10 @@ fn parse_one_named_predicate(req: &NamedPredicateRequest) -> Result<NamedHotPred
 }
 
 /// Parse optional `namedPredicates` request items into validated [`NamedHotPredicateSpec`]s.
+///
+/// # Errors
+///
+/// Returns an error message if the clause count exceeds `MAX_NAMED_PREDICATES` or any clause is malformed.
 pub fn parse_named_predicates(reqs: Option<&[NamedPredicateRequest]>) -> Result<Vec<NamedHotPredicateSpec>, String> {
     let Some(reqs) = reqs else {
         return Ok(Vec::new());
@@ -1113,6 +1137,10 @@ pub fn parse_named_predicates(reqs: Option<&[NamedPredicateRequest]>) -> Result<
 
 /// Convert optional built-in and `RGRAPH01` named hot-column predicate bounds into a validated
 /// [`OwnedEdgePredicate`].
+///
+/// # Errors
+///
+/// Returns an error message if any built-in or named predicate bound is malformed or invalid.
 pub fn parse_edge_predicate_with_named(
     min_ts: Option<i64>,
     max_ts: Option<i64>,
@@ -1128,6 +1156,10 @@ pub fn parse_edge_predicate_with_named(
 }
 
 /// Parse optional [`TemporalRequest`] into validated [`TemporalBounds`].
+///
+/// # Errors
+///
+/// Returns an error message if temporal bounds are inverted or negative where disallowed.
 pub fn parse_temporal(req: Option<&TemporalRequest>) -> Result<TemporalBounds, String> {
     let Some(r) = req else {
         return Ok(TemporalBounds::none());
@@ -1144,6 +1176,10 @@ pub fn parse_temporal(req: Option<&TemporalRequest>) -> Result<TemporalBounds, S
 }
 
 /// Parse optional `hopTemplate` stages into a validated [`HopTemplate`].
+///
+/// # Errors
+///
+/// Returns an error message if the stage count exceeds `max_stages` or references unknown schema names.
 pub fn parse_hop_template(
     schema: &Schema,
     stages: Option<&[HopStageRequest]>,
@@ -1239,6 +1275,10 @@ impl From<DeltaStats> for DeltaStatsOut {
 }
 
 /// Convert a scalar JSON value into an [`AttrValue`] for delta node attribute patches.
+///
+/// # Errors
+///
+/// Returns an error message if `val` is not a string, boolean, or finite number.
 pub fn json_to_attr_value(val: &Value) -> Result<AttrValue, String> {
     match val {
         Value::String(s) => Ok(AttrValue::String(s.clone())),
@@ -1247,7 +1287,12 @@ pub fn json_to_attr_value(val: &Value) -> Result<AttrValue, String> {
             if let Some(i) = n.as_i64() {
                 Ok(AttrValue::Int(i))
             } else if let Some(u) = n.as_u64() {
-                Ok(i64::try_from(u).map_or(AttrValue::Float(u as f64), AttrValue::Int))
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "u64 JSON integers above i64::MAX fall back to f64 in AttrValue::Float"
+                )]
+                let fallback = AttrValue::Float(u as f64);
+                Ok(i64::try_from(u).map_or(fallback, AttrValue::Int))
             } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
                 Ok(AttrValue::Float(f))
             } else {

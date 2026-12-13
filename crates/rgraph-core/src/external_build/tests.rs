@@ -2,7 +2,6 @@ use std::fs;
 
 use super::*;
 use crate::attrs::AttrValue;
-use crate::graph::NodeId;
 use crate::ingest::{CsvImportConfig, IdMode, NodeArena, import_csv, import_jsonl};
 use crate::pack::{ChecksumAlgo, PackOptions, SectionKind, inspect_snapshot, open_snapshot_verified};
 use crate::query::PairQuery;
@@ -34,7 +33,9 @@ fn chunked_string_dict_spills_deduplicates_and_remaps_across_runs() {
 
     for (r, exp) in refs.into_iter().zip(expected) {
         let gid = fin.resolve(r) as usize;
-        let got = std::str::from_utf8(&blob[off[gid] as usize..off[gid + 1] as usize]).unwrap();
+        let lo = usize::try_from(off[gid]).unwrap();
+        let hi = usize::try_from(off[gid + 1]).unwrap();
+        let got = std::str::from_utf8(&blob[lo..hi]).unwrap();
         assert_eq!(got, exp);
     }
 }
@@ -123,7 +124,7 @@ fn external_csv_and_jsonl_builders_match_in_memory_snapshots_under_forced_spilli
     assert_eq!(ext_snap.graph.arc_count(), mem_snap.graph.arc_count());
 
     // Exact node-by-node, arc-by-arc, hot-column, and attribute parity!
-    for u in 0..mem_snap.graph.node_count() as NodeId {
+    for u in 0..mem_snap.provenance.node_count {
         assert_eq!(ext_snap.key_of(u), mem_snap.key_of(u));
         assert_eq!(ext_snap.name_of(u), mem_snap.name_of(u));
         assert_eq!(ext_snap.graph.label(u), mem_snap.graph.label(u));
@@ -191,7 +192,9 @@ fn multipass_bounded_fanin_merge_handles_over_64_runs_parallel_edges_and_empty_g
     let off: Vec<u64> = off_raw.as_chunks::<8>().0.iter().map(|&c| u64::from_le_bytes(c)).collect();
     for (r, exp) in refs.into_iter().zip(expected) {
         let gid = fin.resolve(r) as usize;
-        assert_eq!(std::str::from_utf8(&blob[off[gid] as usize..off[gid + 1] as usize]).unwrap(), exp);
+        let lo = usize::try_from(off[gid]).unwrap();
+        let hi = usize::try_from(off[gid + 1]).unwrap();
+        assert_eq!(std::str::from_utf8(&blob[lo..hi]).unwrap(), exp);
     }
 
     // 2. Force > 64 CSR arc runs in a SINGLE partition + > 64 attr runs + parallel edges + duplicate attr overwrite!
@@ -390,7 +393,7 @@ fn external_node_builder_dedup_label_key_fallback_dangling_and_edges_only_parity
     assert_eq!(ext_snap.graph.arc_count(), mem_snap.graph.arc_count());
     assert!(ext_snap.has_label_index());
 
-    for u in 0..mem_snap.graph.node_count() as NodeId {
+    for u in 0..mem_snap.provenance.node_count {
         assert_eq!(ext_snap.key_of(u), mem_snap.key_of(u), "key mismatch node {u}");
         assert_eq!(ext_snap.name_of(u), mem_snap.name_of(u), "name mismatch node {u}");
         assert_eq!(ext_snap.graph.label(u), mem_snap.graph.label(u), "label mismatch node {u}");
@@ -469,7 +472,7 @@ fn external_csr_adaptive_promotion_parallel_merge_compressed_and_over_256_parts(
     let lbl = schema.add_label("Host", true).unwrap();
     let link = schema.add_edge_type("LINK", 1.0, true).unwrap();
 
-    let n = 400usize;
+    let n = 400u32;
     let mut arena_flat = NodeArena::new();
     let mut arena_comp = NodeArena::new();
     for i in 0..n {
@@ -490,13 +493,13 @@ fn external_csr_adaptive_promotion_parallel_merge_compressed_and_over_256_parts(
         .with_compress_csr(true)
         .with_pack_options(PackOptions { checksum: ChecksumAlgo::Fnv1a64, write_label_index: true });
 
-    let mut b_flat = ExternalCsrBuilder::new(n, flat_cfg).unwrap();
-    let mut b_comp = ExternalCsrBuilder::new(n, comp_cfg).unwrap();
+    let mut b_flat = ExternalCsrBuilder::new(n as usize, flat_cfg).unwrap();
+    let mut b_comp = ExternalCsrBuilder::new(n as usize, comp_cfg).unwrap();
 
     // Phase 1: push 10,000 UNWEIGHTED edges (20,000 arcs) -> forces multiple Base (9B/arc) flushes & parallel sort!
     for i in 0..10_000u32 {
-        let u = i % (n as u32);
-        let v = (i * 29 + 7) % (n as u32);
+        let u = i % n;
+        let v = (i * 29 + 7) % n;
         if u != v {
             b_flat.push_edge(u, v, link, None, None, None).unwrap();
             b_comp.push_edge(u, v, link, None, None, None).unwrap();
@@ -504,10 +507,10 @@ fn external_csr_adaptive_promotion_parallel_merge_compressed_and_over_256_parts(
     }
     // Phase 2: promote mid-stream to weighted + timestamped + amounted edges!
     for i in 0..10_000u32 {
-        let u = (i * 3) % (n as u32);
-        let v = (i * 41 + 11) % (n as u32);
+        let u = (i * 3) % n;
+        let v = (i * 41 + 11) % n;
         if u != v {
-            let w = Some(0.5 + f32::from((i % 5) as u8));
+            let w = Some(0.5 + f32::from(u8::try_from(i % 5).unwrap()));
             let ts = Some(1_700_000_000i64 + i64::from(i));
             let amt = Some(10.0 + f64::from(i % 100));
             b_flat.push_edge(u, v, link, w, ts, amt).unwrap();
@@ -561,8 +564,8 @@ fn external_csr_adaptive_promotion_parallel_merge_compressed_and_over_256_parts(
         assert_eq!(comp_arcs, flat_arcs, "arc mismatch on node {u}");
     }
 
-    let mut sc1 = Searcher::new(n);
-    let mut sc2 = Searcher::new(n);
+    let mut sc1 = Searcher::new(n as usize);
+    let mut sc2 = Searcher::new(n as usize);
     let v1 = snap_flat.graph.view(snap_flat.schema.all_edge_types_mask(), 1000, Direction::Outgoing);
     let v2 = snap_comp.graph.view(snap_comp.schema.all_edge_types_mask(), 1000, Direction::Outgoing);
     let (p1, _) = PairQuery::new(0, 399).max_hops(10).cost_cap(500.0).run(&mut sc1, v1);
@@ -618,7 +621,7 @@ fn external_csr_large_arcs_layout_omits_csr_off_emits_degree_and_u64_comp_off() 
     let lbl = schema.add_label("Host", true).unwrap();
     let link = schema.add_edge_type("LINK", 1.0, true).unwrap();
 
-    let n = 64usize;
+    let n = 64u32;
     let mut arena = NodeArena::new();
     for i in 0..n {
         arena.insert(lbl, &format!("h{i}"), "").unwrap();
@@ -629,16 +632,16 @@ fn external_csr_large_arcs_layout_omits_csr_off_emits_degree_and_u64_comp_off() 
         .with_partitions(8)
         .with_threads(2)
         .with_compress_csr(true);
-    let mut builder = ExternalCsrBuilder::new(n, cfg).unwrap();
+    let mut builder = ExternalCsrBuilder::new(n as usize, cfg).unwrap();
     builder.force_large_arcs_layout = true;
-    for i in 0..n as u32 {
-        builder.push_edge(i, (i + 1) % n as u32, link, None, None, None).unwrap();
-        builder.push_edge(i, (i * 7 + 3) % n as u32, link, None, None, None).unwrap();
+    for i in 0..n {
+        builder.push_edge(i, (i + 1) % n, link, None, None, None).unwrap();
+        builder.push_edge(i, (i * 7 + 3) % n, link, None, None, None).unwrap();
     }
 
     let out_comp = dir.path().join("large_layout.rgraph");
     let stats = builder.finish_to_file(&out_comp, &schema, arena, "large-layout".into()).unwrap();
-    assert_eq!(stats.node_count, n as u32);
+    assert_eq!(stats.node_count, n);
     assert!(stats.edge_count > 0);
 
     // Verify CsrOff is omitted, NodeDegree is populated, and CsrCompOff uses 8-byte u64 offsets!
@@ -646,18 +649,18 @@ fn external_csr_large_arcs_layout_omits_csr_off_emits_degree_and_u64_comp_off() 
     assert!(info.compressed_csr);
     assert!(info.sections.iter().all(|s| s.kind != SectionKind::CsrOff), "CsrOff must be omitted");
     let deg_sec = info.sections.iter().find(|s| s.kind == SectionKind::NodeDegree).unwrap();
-    assert_eq!(deg_sec.elem_len, n as u64);
+    assert_eq!(deg_sec.elem_len, u64::from(n));
     let comp_off_sec = info.sections.iter().find(|s| s.kind == SectionKind::CsrCompOff).unwrap();
     assert_eq!(comp_off_sec.elem_size, 8);
-    assert_eq!(comp_off_sec.elem_len, (n + 1) as u64);
+    assert_eq!(comp_off_sec.elem_len, u64::from(n + 1));
 
     // Open and query in all 3 VerifyModes (HeaderOnly, Structural, Full).
     for mode in [VerifyMode::HeaderOnly, VerifyMode::Structural, VerifyMode::Full] {
         let snap = open_snapshot_with_options(&out_comp, OpenOptions { verify: mode }).expect("open large layout");
         assert!(snap.graph.is_compressed_csr());
-        assert_eq!(snap.graph.node_count(), n);
-        assert_eq!(snap.graph.arc_count(), (stats.edge_count * 2) as usize);
-        let mut sc = Searcher::new(n);
+        assert_eq!(snap.graph.node_count(), n as usize);
+        assert_eq!(snap.graph.arc_count() as u64, stats.edge_count * 2);
+        let mut sc = Searcher::new(n as usize);
         let v = snap.graph.view(snap.schema.all_edge_types_mask(), 1000, Direction::Outgoing);
         let (p, _) = PairQuery::new(0, 31).max_hops(16).cost_cap(100.0).run(&mut sc, v);
         assert!(p.is_some(), "expected path under mode {mode:?}");
@@ -668,7 +671,7 @@ fn external_csr_large_arcs_layout_omits_csr_off_emits_degree_and_u64_comp_off() 
     decompress_snapshot_file(&out_comp, &out_flat).expect("decompress large layout");
     let snap_flat = open_snapshot_verified(&out_flat, true).expect("open decompressed");
     assert!(!snap_flat.graph.is_compressed_csr());
-    assert_eq!(snap_flat.graph.arc_count(), (stats.edge_count * 2) as usize);
+    assert_eq!(snap_flat.graph.arc_count() as u64, stats.edge_count * 2);
 }
 
 #[test]

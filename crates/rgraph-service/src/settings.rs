@@ -118,6 +118,10 @@ fn normalize_accelerate_profiles(raw: Vec<String>, context: &str) -> Result<Vec<
 
 impl Config {
     /// Parse a strict `rgraphd.toml` configuration file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if TOML syntax, bind address, client auth, or dataset settings are invalid.
     #[expect(
         clippy::too_many_lines,
         reason = "multi-step routine kept inline for sequential readability and performance"
@@ -657,7 +661,7 @@ accelerate_profiles = []
         assert_eq!(mcfg.accelerate_profiles, vec!["ownership".to_string(), "full".to_string()]);
         assert_eq!(mcfg.graphs["icij"].accelerate_profiles, vec!["ownership".to_string(), "full".to_string()]);
         assert_eq!(mcfg.graphs["ted"].accelerate_profiles, vec!["default".to_string()]);
-        assert!(mcfg.graphs["raw"].accelerate_profiles.is_empty());
+        assert_eq!(mcfg.graphs["raw"].accelerate_profiles, Vec::<String>::new());
 
         let bad_empty = r#"
 snapshot = "demo.rgraph"

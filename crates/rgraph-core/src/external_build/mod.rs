@@ -261,6 +261,10 @@ impl std::fmt::Debug for StagedNodeAttrs {
 impl StagedNodeAttrs {
     /// Create a disk-spilling node attribute accumulator using `cfg.spill_dir` and
     /// `cfg.memory_budget_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the spill directory cannot be created.
     pub fn new(cfg: &ExternalBuildConfig) -> io::Result<Self> {
         let guard = SpillDirGuard::create(&cfg.spill_dir)?;
         let builder = ExternalNodeAttrsBuilder::new(guard.path().to_path_buf(), cfg.effective_budget());
@@ -268,6 +272,10 @@ impl StagedNodeAttrs {
     }
 
     /// Record a node attribute row (automatically spilled when memory budget fills).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if spilling attribute runs or string dictionary chunks fails.
     pub fn push(&mut self, node: NodeId, key: &str, value: &AttrValue) -> io::Result<()> {
         self.has_rows = true;
         self.builder.push(node, key, value)
@@ -316,6 +324,10 @@ impl std::fmt::Debug for ExternalCsrBuilder {
 
 impl ExternalCsrBuilder {
     /// Create a new disk-spilling CSR + attribute builder for a graph with `node_count` nodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `node_count` exceeds `NodeId::MAX - 1` or creating the spill directory fails.
     pub fn new(node_count: usize, cfg: ExternalBuildConfig) -> io::Result<Self> {
         if node_count >= NodeId::MAX as usize {
             return Err(io::Error::new(
@@ -357,6 +369,10 @@ impl ExternalCsrBuilder {
     }
 
     /// Create a disk-spilling builder adopting node attributes already spilled into `staged`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `node_count` is invalid or creating the spill directory fails.
     pub fn new_with_staged_node_attrs(
         node_count: usize,
         cfg: ExternalBuildConfig,
@@ -374,6 +390,10 @@ impl ExternalCsrBuilder {
     /// Push one directed edge `(u -> v)` with optional explicit weight, timestamp, and amount.
     ///
     /// Self-loops (`u == v`) are skipped to match [`crate::graph::build_csr`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if endpoints, edge type, or weight are invalid, or if spilling an arc run fails.
     pub fn push_edge(
         &mut self,
         u: NodeId,
@@ -459,6 +479,10 @@ impl ExternalCsrBuilder {
     }
 
     /// Record a columnar node attribute (spilled via chunked string dictionary when budget fills).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `node` is out of bounds or spilling attribute chunks fails.
     pub fn push_node_attr(&mut self, node: NodeId, key: &str, value: &AttrValue) -> io::Result<()> {
         if (node as usize) >= self.node_count {
             return Err(io::Error::new(
@@ -470,6 +494,10 @@ impl ExternalCsrBuilder {
     }
 
     /// Record a columnar edge attribute (spilled via chunked string dictionary when budget fills).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if endpoints or `edge_type` are out of bounds or spilling attribute chunks fails.
     pub fn push_edge_attr(
         &mut self,
         src: NodeId,

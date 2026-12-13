@@ -241,6 +241,7 @@ impl NativeSnapshot {
 
         let snap = py
             .detach(move || -> Result<Snapshot, String> {
+                let node_count = u32::try_from(n).map_err(|_| format!("node count {n} exceeds u32::MAX"))?;
                 let mut schema = Schema::new(degree_penalty_alpha);
                 let mut label_map: HashMap<String, LabelId> = HashMap::new();
                 let mut labels: Vec<LabelId> = Vec::with_capacity(n);
@@ -255,7 +256,8 @@ impl NativeSnapshot {
                         created
                     };
                     labels.push(lid);
-                    if key_to_id.insert(key.clone(), idx as NodeId).is_some() {
+                    let node_id = NodeId::try_from(idx).map_err(|_| format!("node index {idx} exceeds u32::MAX"))?;
+                    if key_to_id.insert(key.clone(), node_id).is_some() {
                         return Err(format!("duplicate node key '{key}'"));
                     }
                 }
@@ -300,7 +302,7 @@ impl NativeSnapshot {
                     node_scores,
                 );
                 let provenance = Provenance {
-                    node_count: n as u32,
+                    node_count,
                     edge_count: (graph.arc_count() / 2) as u64,
                     created_at: Provenance::now_unix(),
                     dataset: ds,

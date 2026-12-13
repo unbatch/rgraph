@@ -40,7 +40,7 @@ pub const FORWARD: u8 = 0x80;
 #[must_use]
 #[inline]
 pub const fn arc_code(edge_type: EdgeTypeId, forward: bool) -> u8 {
-    debug_assert!(edge_type < MAX_EDGE_TYPES as u8);
+    debug_assert!((edge_type as usize) < MAX_EDGE_TYPES);
     if forward { edge_type | FORWARD } else { edge_type }
 }
 
@@ -229,6 +229,7 @@ impl CsrOff {
     #[must_use]
     pub(crate) fn from_u64_vec(off: Vec<u64>) -> Self {
         if u32::try_from(off.last().copied().unwrap_or(0)).is_ok() {
+            #[expect(clippy::cast_possible_truncation, reason = "last monotonic CSR offset was verified <= u32::MAX")]
             let compact: Vec<u32> = off.into_iter().map(|x| x as u32).collect();
             Self::U32(compact.into())
         } else {
@@ -266,6 +267,10 @@ impl CsrOff {
         let i = u as usize;
         match self {
             Self::U32(r) => r[i] as usize..r[i + 1] as usize,
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "CSR offsets are validated <= usize::MAX at snapshot load"
+            )]
             Self::U64(r) => r[i] as usize..r[i + 1] as usize,
         }
     }
@@ -276,7 +281,7 @@ impl CsrOff {
         let i = u as usize;
         match self {
             Self::U32(r) => r[i + 1].saturating_sub(r[i]),
-            Self::U64(r) => r[i + 1].saturating_sub(r[i]).min(u64::from(u32::MAX)) as u32,
+            Self::U64(r) => u32::try_from(r[i + 1].saturating_sub(r[i])).unwrap_or(u32::MAX),
         }
     }
 
@@ -515,6 +520,11 @@ impl Graph {
     ///
     /// Validates array lengths, offset bounds, and schema edge-type limits so corrupted external
     /// containers return [`std::io::ErrorKind::InvalidData`] instead of panicking.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidData` if CSR dimensions, offsets, adjacency IDs, edge types,
+    /// or penalties violate graph invariants.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal call passes explicit algorithmic parameters without wrapper allocation"
@@ -571,7 +581,7 @@ impl Graph {
         if penalty.iter().any(|&p| !p.is_finite() || p < 0.0) {
             return Err(bad("penalty values must be finite and non-negative"));
         }
-        let n_u32 = n as NodeId;
+        let n_u32 = NodeId::try_from(n).map_err(|_| bad("CSR node count exceeds NodeId::MAX - 1"))?;
         let check_slice = |adj_s: &[NodeId], et_s: &[u8]| -> bool {
             adj_s.iter().zip(et_s.iter()).all(|(&v, &code)| {
                 v < n_u32 && (code & 0x40) == 0 && (valid_et_mask & (1u64 << (code & TYPE_MASK))) != 0
@@ -715,16 +725,16 @@ impl Graph {
                 assert!(!off.is_empty(), "CSR offsets must have at least 1 element");
                 let n = off.len() - 1;
                 assert_eq!(adj.len(), etype.len(), "adj and etype must be parallel");
-                assert_eq!(off.get(n) as usize, adj.len(), "off[n] must equal arc count");
+                assert_eq!(off.get(n), adj.len() as u64, "off[n] must equal arc count");
                 (n, adj.len())
             }
             CsrStorage::Compressed { byte_off, data, arc_off, arc_count } => {
                 assert!(!byte_off.is_empty(), "compressed CSR byte offsets must have at least 1 element");
                 let n = byte_off.len() - 1;
-                assert_eq!(byte_off.get(n) as usize, data.len(), "byte_off[n] must equal comp_data len");
+                assert_eq!(byte_off.get(n), data.len() as u64, "byte_off[n] must equal comp_data len");
                 if let Some(ao) = arc_off {
                     assert_eq!(ao.len(), n + 1, "arc_off must have length node_count + 1");
-                    assert_eq!(ao.get(n) as usize, *arc_count, "arc_off[n] must equal arc_count");
+                    assert_eq!(ao.get(n), *arc_count as u64, "arc_off[n] must equal arc_count");
                 }
                 (n, *arc_count)
             }
@@ -767,7 +777,7 @@ impl Graph {
         }
         let [rev_eff, fwd_eff] = &mut eff_base;
         for (t, (rev_slot, fwd_slot)) in rev_eff.iter_mut().zip(fwd_eff.iter_mut()).enumerate() {
-            let eps = (t as f64 + 1.0) * schema.tie_break_eps;
+            let eps = (f64::from(u8::try_from(t).unwrap_or(0)) + 1.0) * schema.tie_break_eps;
             *rev_slot = 1.0 + eps;
             *fwd_slot = 1.0 + eps;
         }
@@ -775,7 +785,7 @@ impl Graph {
             assert!((e.id as usize) < MAX_EDGE_TYPES, "edge type id {} exceeds limit {}", e.id, MAX_EDGE_TYPES);
             let idx = e.id as usize;
             let rb = e.reverse_weight.unwrap_or(e.base_weight);
-            let eps = (idx as f64 + 1.0) * schema.tie_break_eps;
+            let eps = (f64::from(e.id) + 1.0) * schema.tie_break_eps;
             fwd_base[idx] = e.base_weight;
             rev_base[idx] = rb;
             eff_base[0][idx] = rb + eps;
@@ -793,7 +803,12 @@ impl Graph {
         let mut penalty_lut = Box::new([0.0f32; 4096]);
         if schema.degree_penalty_alpha > 0.0 {
             for (d, slot) in penalty_lut.iter_mut().enumerate() {
-                *slot = (schema.degree_penalty_alpha * (1.0 + d as f64).ln()) as f32;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "degree penalty LUT intentionally stores f32 values to stay L1-resident"
+                )]
+                let pen = (schema.degree_penalty_alpha * (1.0 + f64::from(u16::try_from(d).unwrap_or(0))).ln()) as f32;
+                *slot = pen;
             }
         }
 
@@ -869,7 +884,7 @@ impl Graph {
             has_penalties,
             symmetric_weights: schema.is_symmetric(),
             min_explicit_weight,
-            edge_type_count: schema.edge_types.len() as u8,
+            edge_type_count: u8::try_from(schema.edge_types.len()).unwrap_or(64),
             sorted_csr,
         }
     }
@@ -880,7 +895,9 @@ impl Graph {
         if alpha <= 0.0 || !schema.labels.iter().any(|l| l.penalized) {
             return Vec::new();
         }
-        (0..n as NodeId)
+        #[expect(clippy::cast_possible_truncation, reason = "graph node count fits in NodeId (u32)")]
+        let n_u32 = n as NodeId;
+        (0..n_u32)
             .map(|u| {
                 if schema.label_is_penalized(label[u as usize]) { Self::penalty_of(alpha, off.degree(u)) } else { 0.0 }
             })
@@ -904,18 +921,18 @@ impl Graph {
     /// Logarithmic degree penalty stored as `f32`, accelerated by a 65,536-entry `ln(1 + d)` LUT.
     #[must_use]
     #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "RGRAPH01 stores node degree penalties as f32")]
     pub fn penalty_of(alpha: f64, degree: u32) -> f32 {
         (alpha * Self::ln1p_fast(degree)) as f32
     }
 
     #[inline]
     fn ln1p_fast(degree: u32) -> f64 {
-        const LUT_LEN: usize = 65_536;
+        const LUT_LEN: u32 = 65_536;
         static LUT: std::sync::OnceLock<Box<[f64]>> = std::sync::OnceLock::new();
-        if (degree as usize) < LUT_LEN {
-            let lut = LUT.get_or_init(|| {
-                (0..LUT_LEN as u32).map(|d| (1.0 + f64::from(d)).ln()).collect::<Vec<_>>().into_boxed_slice()
-            });
+        if degree < LUT_LEN {
+            let lut = LUT
+                .get_or_init(|| (0..LUT_LEN).map(|d| (1.0 + f64::from(d)).ln()).collect::<Vec<_>>().into_boxed_slice());
             lut[degree as usize]
         } else {
             (1.0 + f64::from(degree)).ln()
@@ -1210,7 +1227,9 @@ impl Graph {
         if (deg as usize) < 4096 {
             self.penalty_lut[deg as usize]
         } else {
-            (self.degree_penalty_alpha * (1.0 + f64::from(deg)).ln()) as f32
+            #[expect(clippy::cast_possible_truncation, reason = "degree penalties are stored and returned as f32")]
+            let pen = (self.degree_penalty_alpha * (1.0 + f64::from(deg)).ln()) as f32;
+            pen
         }
     }
 
@@ -1351,6 +1370,10 @@ impl Graph {
             }
             CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
                 let r = byte_off.arcs(u);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "CSR arc offsets are validated <= usize::MAX at snapshot load"
+                )]
                 let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
                 for run in RowRuns::new(&data[r]) {
                     if run.code == etype_code {
@@ -1540,6 +1563,10 @@ impl Graph {
     }
 
     /// Attach an extensible named hot column, validating length and uniqueness per `(scope, name)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if the column name is empty/duplicate or its length does not match the graph.
     pub fn add_named_hot_col(&mut self, col: NamedHotCol) -> Result<(), String> {
         if col.name.trim().is_empty() {
             return Err("named hot column name must not be empty".to_string());
@@ -1687,7 +1714,7 @@ impl Graph {
             if w.is_nan() {
                 self.eff_base[is_fwd][t] + pen
             } else {
-                f64::from(w) + pen + (t as f64 + 1.0) * self.tie_break_eps
+                f64::from(w) + pen + (f64::from(code & TYPE_MASK) + 1.0) * self.tie_break_eps
             }
         }
     }
@@ -1733,6 +1760,10 @@ impl Graph {
             }
             CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
                 let r = byte_off.arcs(u);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "CSR arc offsets are validated <= usize::MAX at snapshot load"
+                )]
                 let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
                 for run in RowRuns::new(&data[r]) {
                     if run.code == want {
@@ -1776,6 +1807,10 @@ impl Graph {
             }
             CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
                 let r = byte_off.arcs(u);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "CSR arc offsets are validated <= usize::MAX at snapshot load"
+                )]
                 let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
                 for run in RowRuns::new(&data[r]) {
                     if !code_ok(run.code) {
@@ -1823,6 +1858,10 @@ impl Graph {
             }
             CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
                 let r = byte_off.arcs(u);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "CSR arc offsets are validated <= usize::MAX at snapshot load"
+                )]
                 let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
                 for run in RowRuns::new(&data[r]) {
                     if run.code == code {
@@ -1878,6 +1917,10 @@ impl Graph {
             }
             CsrStorage::Compressed { byte_off, data, arc_off, .. } => {
                 let r = byte_off.arcs(u);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "CSR arc offsets are validated <= usize::MAX at snapshot load"
+                )]
                 let arc_base = arc_off.as_ref().map_or(0, |ao| ao.get(u as usize) as usize);
                 for run in RowRuns::new(&data[r]) {
                     if run.code == code {
@@ -2516,7 +2559,7 @@ impl<'a, F: HopFilter> View<'a, F> {
             if w.is_nan() {
                 self.g.eff_base[orig_fwd][t] + pen
             } else {
-                f64::from(w) + pen + (t as f64 + 1.0) * self.g.tie_break_eps
+                f64::from(w) + pen + (f64::from(code & TYPE_MASK) + 1.0) * self.g.tie_break_eps
             }
         }
     }
@@ -2622,7 +2665,7 @@ impl<'a, F: HopFilter> View<'a, F> {
             0.0
         };
         match arc.weight {
-            Some(w) => f64::from(w) + pen + (t as f64 + 1.0) * self.g.tie_break_eps,
+            Some(w) => f64::from(w) + pen + (f64::from(arc.edge_type()) + 1.0) * self.g.tie_break_eps,
             None => self.g.eff_base[fwd][t] + pen,
         }
     }
@@ -2647,7 +2690,7 @@ impl<'a, F: HopFilter> View<'a, F> {
             0.0
         };
         match arc.weight {
-            Some(w) => f64::from(w) + pen + (t as f64 + 1.0) * self.g.tie_break_eps,
+            Some(w) => f64::from(w) + pen + (f64::from(arc.edge_type()) + 1.0) * self.g.tie_break_eps,
             None => self.g.eff_base[orig_fwd][t] + pen,
         }
     }
@@ -2727,6 +2770,7 @@ pub fn build_csr_with_hot_cols(
     }
     off.push(sum);
 
+    #[expect(clippy::cast_possible_truncation, reason = "in-memory CSR arc count fits in usize")]
     let total_arcs = sum as usize;
     let mut adj = vec![0u32; total_arcs];
     let mut etype = vec![0u8; total_arcs];
@@ -2739,11 +2783,13 @@ pub fn build_csr_with_hot_cols(
         if u == v {
             continue;
         }
+        #[expect(clippy::cast_possible_truncation, reason = "in-memory CSR scatter offset fits in usize")]
         let pu = cursor[u as usize] as usize;
         cursor[u as usize] += 1;
         adj[pu] = v;
         etype[pu] = arc_code(t, true);
 
+        #[expect(clippy::cast_possible_truncation, reason = "in-memory CSR scatter offset fits in usize")]
         let pv = cursor[v as usize] as usize;
         cursor[v as usize] += 1;
         adj[pv] = u;
@@ -2808,6 +2854,7 @@ pub fn build_csr_with_hot_cols(
 }
 
 #[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
+#[expect(clippy::cast_possible_truncation, reason = "in-memory CSR row offsets fit in usize")]
 fn sort_csr_rows(
     off: &[ArcId],
     adj: &mut [NodeId],
@@ -3018,6 +3065,7 @@ pub fn build_csr_with_named_hot_cols(
     }
     off.push(sum);
 
+    #[expect(clippy::cast_possible_truncation, reason = "in-memory CSR arc count fits in usize")]
     let total_arcs = sum as usize;
     let mut adj = vec![0u32; total_arcs];
     let mut etype = vec![0u8; total_arcs];
@@ -3040,11 +3088,13 @@ pub fn build_csr_with_named_hot_cols(
         if u == v {
             continue;
         }
+        #[expect(clippy::cast_possible_truncation, reason = "in-memory CSR scatter offset fits in usize")]
         let pu = cursor[u as usize] as usize;
         cursor[u as usize] += 1;
         adj[pu] = v;
         etype[pu] = arc_code(t, true);
 
+        #[expect(clippy::cast_possible_truncation, reason = "in-memory CSR scatter offset fits in usize")]
         let pv = cursor[v as usize] as usize;
         cursor[v as usize] += 1;
         adj[pv] = u;
@@ -3112,8 +3162,8 @@ pub fn build_csr_with_named_hot_cols(
     let mut tmp_f64: Vec<f64> = Vec::new();
 
     for u in 0..node_count {
-        let start = off[u] as usize;
-        let end = off[u + 1] as usize;
+        #[expect(clippy::cast_possible_truncation, reason = "in-memory CSR row offsets fit in usize")]
+        let (start, end) = (off[u] as usize, off[u + 1] as usize);
         let len = end - start;
         if len <= 1 {
             continue;
@@ -3327,9 +3377,9 @@ mod tests {
         assert_eq!(g.endpoint_pen_any_mask(), (1u64 << e_tgt) | (1u64 << e_both));
         assert!(g.has_penalties());
 
-        let p10 = (0.5 * 11.0f64.ln()) as f32;
-        let p5000 = (0.5 * 5001.0f64.ln()) as f32;
-        let p100 = (0.5 * 101.0f64.ln()) as f32;
+        #[expect(clippy::cast_possible_truncation, reason = "test checks exact f32 penalty representation")]
+        let (p10, p5000, p100) =
+            ((0.5 * 11.0f64.ln()) as f32, (0.5 * 5001.0f64.ln()) as f32, (0.5 * 101.0f64.ln()) as f32);
         assert_eq!(g.penalty_of_degree(10).to_bits(), p10.to_bits());
         assert_eq!(g.penalty_of_degree(5000).to_bits(), p5000.to_bits());
         assert_eq!(g.penalty_of_degree(100).to_bits(), p100.to_bits());

@@ -144,6 +144,11 @@ impl StorageMode {
         }
     }
 
+    /// Parse a storage mode string (`"ram"` or `"hybrid"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if `raw` is not a recognized storage mode.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "ram" => Ok(Self::Ram),
@@ -174,6 +179,11 @@ impl ReloadStrategy {
         }
     }
 
+    /// Parse a reload strategy string (`"double_buffer"` or `"evict_then_warm"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if `raw` is not a recognized reload strategy.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "double_buffer" => Ok(Self::DoubleBuffer),
@@ -825,6 +835,10 @@ impl GraphSlot {
     }
 
     /// Verify that `snap`'s hot CSR footprint fits inside this dataset's optional `max_hot_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::OutOfMemory` if `snap` exceeds `max_hot_bytes`.
     pub fn check_hot_quota(&self, snap: &Snapshot) -> io::Result<()> {
         check_dataset_hot_quota(&self.name, self.config.max_hot_bytes, snap)
     }
@@ -917,6 +931,10 @@ impl GraphSlot {
     /// Serializes writers via `delta_write_lock` while keeping `loaded` and `delta` `RwLock`s
     /// unlocked during `f` (node resolution + overlay clone/mutation) so concurrent readers
     /// never stall behind delta writes.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `f` without modifying the active delta overlay.
     pub fn update_delta<F, E>(&self, f: F) -> Result<DeltaStats, E>
     where
         F: FnOnce(&Snapshot, &mut DeltaOverlay) -> Result<(), E>,
@@ -1061,6 +1079,11 @@ impl State {
     /// memory plan in O(1) before mapping/faulting pages, open snapshots (honoring `trusted_open`),
     /// build configured profile accelerators, warm hot sections (`warm()` or `warm_hybrid()`),
     /// and initialize shared arenas & jobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if configuration is invalid, snapshots cannot be opened/verified,
+    /// or estimated memory usage exceeds configured/detected limits.
     pub fn load(mut config: Config) -> io::Result<Arc<Self>> {
         config.reserve_for_interactive();
         let graph_cfgs = config.effective_graphs();
@@ -1129,6 +1152,10 @@ impl State {
     }
 
     /// Build service state around a single already-loaded in-memory [`Snapshot`] (ideal for tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if dataset validation, memory planning, or job store initialization fails.
     pub fn from_snapshot(config: Config, snapshot: Snapshot, memory_limit: Option<u64>) -> io::Result<Arc<Self>> {
         let gc = GraphConfig {
             name: config.default_graph.clone(),
@@ -1146,6 +1173,11 @@ impl State {
     }
 
     /// Build service state around multiple already-loaded in-memory snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if configuration is invalid, memory planning exceeds `memory_limit`,
+    /// or job store initialization fails.
     #[expect(
         clippy::too_many_lines,
         reason = "multi-step routine kept inline for sequential readability and performance"
@@ -1473,6 +1505,10 @@ impl State {
     }
 
     /// Atomically apply a transactional delta mutation against the default dataset's snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `f` without modifying the active delta overlay.
     pub fn update_delta<F, E>(&self, f: F) -> Result<DeltaStats, E>
     where
         F: FnOnce(&Snapshot, &mut DeltaOverlay) -> Result<(), E>,
@@ -1522,12 +1558,20 @@ impl State {
 }
 
 /// Bind a TCP listener on `state.config.bind`.
+///
+/// # Errors
+///
+/// Returns an I/O error if binding the configured socket address fails.
 pub async fn bind(state: &State) -> io::Result<TcpListener> {
     TcpListener::bind(state.config.bind).await
 }
 
 /// Serve the HTTP API with graceful shutdown on Ctrl+C / SIGTERM, periodic job sweeping,
 /// and background `manifest.json` sync watchers.
+///
+/// # Errors
+///
+/// Returns an I/O error if the underlying Axum HTTP server fails.
 pub async fn serve(state: Arc<State>, listener: TcpListener) -> io::Result<()> {
     let app = handlers::router(Arc::clone(&state));
     let sweeper_handle = tokio::spawn(jobs::sweeper(Arc::clone(&state)));

@@ -939,6 +939,11 @@ fn rename_atomic(src: &Path, dst: &Path) -> io::Result<()> {
 ///
 /// Runs inside a detached Tokio task awaited via a oneshot channel so client disconnects cannot
 /// prematurely release the slot reload lock or leak `.sync-*` temporary files.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] if no manifest URL is configured, a reload is already in progress,
+/// fetching/verifying the artifact fails, or the reloaded snapshot violates memory limits.
 pub async fn sync_dataset(
     state: &Arc<State>,
     slot: &Arc<GraphSlot>,

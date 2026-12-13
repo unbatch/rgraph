@@ -65,6 +65,10 @@ enum NodeSectionSource {
 impl ExternalCsrBuilder {
     /// K-way merge all partitioned CSR runs and chunked attribute dictionaries and atomically stream
     /// the finalized `RGRAPH01` snapshot file to `out_path` from an in-memory [`NodeArena`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if schema validation, node count matching, merging, or file output fails.
     pub fn finish_to_file(
         self,
         out_path: &Path,
@@ -89,10 +93,14 @@ impl ExternalCsrBuilder {
 
         let mut key_pairs: Vec<(u64, NodeId)> = Vec::with_capacity(self.node_count);
         for i in 0..self.node_count {
-            let s = key_off[i] as usize;
-            let e = key_off[i + 1] as usize;
+            let s = usize::try_from(key_off[i])
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "key_off exceeds usize"))?;
+            let e = usize::try_from(key_off[i + 1])
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "key_off exceeds usize"))?;
             if e > s {
-                key_pairs.push((fnv1a_64(&key_blob[s..e]), i as NodeId));
+                let id = NodeId::try_from(i)
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "node_count exceeds u32::MAX"))?;
+                key_pairs.push((fnv1a_64(&key_blob[s..e]), id));
             }
         }
         key_pairs.sort_unstable();
@@ -128,6 +136,10 @@ impl ExternalCsrBuilder {
 
     /// K-way merge all partitioned CSR runs and stream the finalized `RGRAPH01` snapshot directly
     /// from disk-spilled [`FinalizedExternalNodes`] (zero in-RAM `NodeArena`, zero `labels: Vec<u8>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if schema validation, node count matching, merging, or file output fails.
     pub fn finish_external_to_file(
         self,
         out_path: &Path,
@@ -293,7 +305,12 @@ impl ExternalCsrBuilder {
                     for deg in node_degrees {
                         if let Some(ref mut ow) = off_w {
                             if use_u32_off {
-                                ow.write_bytes(&(arc_cursor as u32).to_le_bytes())?;
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    reason = "use_u32_off is enabled only when total_arcs <= u32::MAX"
+                                )]
+                                let off32 = arc_cursor as u32;
+                                ow.write_bytes(&off32.to_le_bytes())?;
                             } else {
                                 ow.write_bytes(&arc_cursor.to_le_bytes())?;
                             }
@@ -339,7 +356,12 @@ impl ExternalCsrBuilder {
                         comp_cursor += rbytes;
                         if let Some(ref mut ow) = off_w {
                             if use_u32_off {
-                                ow.write_bytes(&(arc_cursor as u32).to_le_bytes())?;
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    reason = "use_u32_off is enabled only when total_arcs <= u32::MAX"
+                                )]
+                                let off32 = arc_cursor as u32;
+                                ow.write_bytes(&off32.to_le_bytes())?;
                             } else {
                                 ow.write_bytes(&arc_cursor.to_le_bytes())?;
                             }
@@ -505,7 +527,12 @@ impl ExternalCsrBuilder {
         // Write sentinel final offsets off[node_count] == arc_cursor / comp_off[node_count] == comp_cursor.
         if let Some(ref mut ow) = off_w {
             if use_u32_off {
-                ow.write_bytes(&(arc_cursor as u32).to_le_bytes())?;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "use_u32_off is enabled only when total_arcs <= u32::MAX"
+                )]
+                let off32 = arc_cursor as u32;
+                ow.write_bytes(&off32.to_le_bytes())?;
             } else {
                 ow.write_bytes(&arc_cursor.to_le_bytes())?;
             }
@@ -598,10 +625,14 @@ impl ExternalCsrBuilder {
                     let mut out_buf = Vec::with_capacity(IO_BUF_BYTES / 2);
                     let mut rem = off_count;
                     while rem > 0 {
-                        let elems = rem.min((in_buf.len() / 8) as u64) as usize;
+                        let elems = usize::try_from(rem.min((in_buf.len() / 8) as u64)).unwrap_or(in_buf.len() / 8);
                         r.read_exact(&mut in_buf[..elems * 8])?;
                         out_buf.clear();
                         for &c in in_buf[..elems * 8].as_chunks::<8>().0 {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "narrowing branch runs only after verifying comp_cursor <= u32::MAX"
+                            )]
                             let v = u64::from_le_bytes(c) as u32;
                             out_buf.extend_from_slice(&v.to_le_bytes());
                         }
@@ -984,7 +1015,8 @@ impl ExternalCsrBuilder {
         snap_w.write_bytes_section(SectionKind::GraphStats, 1, graph_stats_bytes.len() as u64, &graph_stats_bytes)?;
 
         let provenance = Provenance {
-            node_count: self.node_count as u32,
+            node_count: u32::try_from(self.node_count)
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "node_count exceeds u32::MAX"))?,
             edge_count: arc_cursor / 2,
             created_at: Provenance::now_unix(),
             dataset,

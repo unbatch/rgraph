@@ -77,12 +77,18 @@ impl ChunkedStringDictBuilder {
     }
 
     /// Intern `s` into the current chunk, spilling to disk automatically if the chunk exceeds budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if chunk/string IDs overflow `u32` or flushing a dictionary run fails.
     pub fn intern(&mut self, s: &str) -> io::Result<ChunkedStrRef> {
-        let run_id = self.run_paths.len() as u32;
+        let run_id = u32::try_from(self.run_paths.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "dictionary spill run count exceeds u32::MAX"))?;
         if let Some(&local_id) = self.cur_map.get(s) {
             return Ok(ChunkedStrRef { run_id, local_id });
         }
-        let local_id = self.cur_map.len() as u32;
+        let local_id = u32::try_from(self.cur_map.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "dictionary chunk string count exceeds u32::MAX"))?;
         self.cur_map.insert(s.to_string(), local_id);
         self.cur_bytes += s.len() + std::mem::size_of::<String>() + 16;
         let ret = ChunkedStrRef { run_id, local_id };
@@ -105,7 +111,8 @@ impl ChunkedStringDictBuilder {
         self.cur_bytes = 0;
         pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-        let run_id_u32 = run_idx as u32;
+        let run_id_u32 = u32::try_from(run_idx)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "dictionary spill run index exceeds u32::MAX"))?;
         for (s, local_id) in pairs {
             write_dict_entry(&mut w, &s, run_id_u32, local_id)?;
         }
@@ -117,6 +124,10 @@ impl ChunkedStringDictBuilder {
 
     /// Merge all spilled chunks into globally deduplicated `blob_path` and `off_path` files
     /// using multi-pass bounded-fan-in merging (`<= MAX_MERGE_FANIN` open files at once).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reading spilled runs, merging, or writing output dictionary files fails.
     #[expect(
         clippy::too_many_lines,
         reason = "multi-step routine kept inline for sequential readability and performance"
@@ -155,7 +166,8 @@ impl ChunkedStringDictBuilder {
             off_w.write_bytes(&off_cursor.to_le_bytes())?;
             let mut remap_vec = vec![0u32; count];
             for (global_id, (local_id, s)) in entries.into_iter().enumerate() {
-                remap_vec[local_id as usize] = global_id as u32;
+                remap_vec[local_id as usize] = u32::try_from(global_id)
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "dictionary string count exceeds u32::MAX"))?;
                 blob_w.write_bytes(s.as_bytes())?;
                 off_cursor += s.len() as u64;
                 off_w.write_bytes(&off_cursor.to_le_bytes())?;
@@ -171,7 +183,8 @@ impl ChunkedStringDictBuilder {
                 off_bytes: off.byte_len,
                 off_checksum: off.checksum,
                 spill_runs: 0,
-                unique_count: count as u32,
+                unique_count: u32::try_from(count)
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "dictionary string count exceeds u32::MAX"))?,
                 remap: vec![remap_vec],
             });
         }
@@ -703,6 +716,10 @@ impl ExternalNodeAttrsBuilder {
 fn resolve_node_attr_row(dict: &FinishedStringDict, row: RawNodeAttrRow) -> ResolvedNodeAttrRow {
     let name_id = dict.resolve(row.name_ref);
     let val = if row.tag == ValueTag::String as u8 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "packed ChunkedStrRef stores run_id in high 32 bits and local_id in low 32 bits"
+        )]
         let r = ChunkedStrRef { run_id: (row.raw_val >> 32) as u32, local_id: row.raw_val as u32 };
         u64::from(dict.resolve(r))
     } else {
@@ -1103,6 +1120,10 @@ impl ExternalEdgeAttrsBuilder {
 fn resolve_edge_attr_row(dict: &FinishedStringDict, row: RawEdgeAttrRow) -> ResolvedEdgeAttrRow {
     let name_id = dict.resolve(row.name_ref);
     let val = if row.tag == ValueTag::String as u8 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "packed ChunkedStrRef stores run_id in high 32 bits and local_id in low 32 bits"
+        )]
         let r = ChunkedStrRef { run_id: (row.raw_val >> 32) as u32, local_id: row.raw_val as u32 };
         u64::from(dict.resolve(r))
     } else {

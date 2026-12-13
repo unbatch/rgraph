@@ -90,6 +90,10 @@ impl TemporalBounds {
     }
 
     /// Validate that `min_ts <= max_ts` and effective `min_gap <= max_gap`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if `min_ts > max_ts` or effective `min_gap > max_gap`.
     pub fn validate(&self) -> Result<(), String> {
         if let (Some(lo), Some(hi)) = (self.min_ts, self.max_ts)
             && lo > hi
@@ -255,6 +259,10 @@ impl HopTemplate {
     /// - Stages are separated by `,`.
     /// - Each stage is `<edge_types>[:<target_labels>]`.
     /// - Edge types or target labels may be `|`-separated names, or `*` (or omitted) for any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if the specification is empty, has empty stages, or references unknown schema names.
     pub fn parse(schema: &Schema, spec: &str) -> Result<Self, String> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
@@ -443,7 +451,7 @@ pub fn shortest_path<F: HopFilter>(
     let stats = SearchStats {
         settled: ystats.settled,
         relaxed: ystats.relaxed,
-        rounds: active_tmpl.map_or(max_hops, |t| t.len() as u8),
+        rounds: active_tmpl.map_or(max_hops, |t| u8::try_from(t.len()).unwrap_or(u8::MAX)),
         cancelled: ystats.cancelled,
         spilled_blocked: false,
         budget_exhausted: ystats.budget_exhausted,
@@ -1060,7 +1068,7 @@ fn temporal_yen_pareto<F: HopFilter, P: PathFilter + ?Sized>(
                 }
             }
             let rem_cap = (cost_cap - root_cost).max(0.0);
-            let rem_hops = max_hops.saturating_sub(i as u8);
+            let rem_hops = max_hops.saturating_sub(u8::try_from(i).unwrap_or(u8::MAX));
             if rem_hops == 0 {
                 continue;
             }
@@ -1206,7 +1214,7 @@ fn guided_astar_k_paths_with_cap<F: HopFilter, P: PathFilter + ?Sized>(
 ) -> (Vec<Ranked>, YenStats) {
     let mut stats = YenStats { spur_searches: 1, ..YenStats::default() };
     let mut accepted: Vec<Ranked> = Vec::new();
-    let exact_len = hop_template.map(|t| t.len() as u8);
+    let exact_len = hop_template.map(|t| u8::try_from(t.len()).unwrap_or(u8::MAX));
     let total_stages = exact_len.unwrap_or(max_hops) as usize;
     if total_stages == 0 {
         return (accepted, stats);

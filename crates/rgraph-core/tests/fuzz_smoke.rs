@@ -39,8 +39,17 @@ impl SplitMix64 {
 
     fn fill_bytes(&mut self, buf: &mut [u8]) {
         for b in buf {
-            *b = (self.next() >> 56) as u8;
+            *b = u8::try_from(self.next() >> 56).unwrap();
         }
+    }
+
+    fn next_index(&mut self, bound: usize) -> usize {
+        let bound_u64 = u64::try_from(bound).unwrap();
+        usize::try_from(self.next() % bound_u64).unwrap()
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        u32::try_from(self.next() & u64::from(u32::MAX)).unwrap()
     }
 }
 
@@ -52,32 +61,32 @@ fn mutate_bytes(seed_buf: &[u8], rng: &mut SplitMix64) -> Vec<u8> {
         match rng.next() % 5 {
             0 if !out.is_empty() => {
                 // Bit flip
-                let idx = (rng.next() as usize) % out.len();
+                let idx = rng.next_index(out.len());
                 out[idx] ^= 1u8 << (rng.next() % 8);
             }
             1 if !out.is_empty() => {
                 // Byte overwrite with interesting boundary values
-                let idx = (rng.next() as usize) % out.len();
-                out[idx] = INTERESTING[(rng.next() as usize) % INTERESTING.len()];
+                let idx = rng.next_index(out.len());
+                out[idx] = INTERESTING[rng.next_index(INTERESTING.len())];
             }
             2 if out.len() > 2 => {
                 // Truncate
-                let new_len = (rng.next() as usize) % out.len();
+                let new_len = rng.next_index(out.len());
                 out.truncate(new_len);
             }
             3 => {
                 // Insert random byte
-                let pos = if out.is_empty() { 0 } else { (rng.next() as usize) % out.len() };
-                out.insert(pos, (rng.next() & 0xff) as u8);
+                let pos = if out.is_empty() { 0 } else { rng.next_index(out.len()) };
+                out.insert(pos, u8::try_from(rng.next() & 0xff).unwrap());
             }
             _ if out.len() >= 8 => {
                 // Overwrite u32/u64 integer field with extreme value
-                let pos = (rng.next() as usize) % (out.len() - 4);
+                let pos = rng.next_index(out.len() - 4);
                 let val: u32 = match rng.next() % 4 {
                     0 => 0,
                     1 => u32::MAX,
                     2 => 0x7fff_ffff,
-                    _ => rng.next() as u32,
+                    _ => rng.next_u32(),
                 };
                 out[pos..pos + 4].copy_from_slice(&val.to_le_bytes());
             }
@@ -97,17 +106,17 @@ fn fuzz_pack_decode_input(data: &[u8]) {
     let _ = open_snapshot_from_bytes_with_options(Arc::clone(&shared), OpenOptions { verify: VerifyMode::HeaderOnly });
     if let Ok(snap) = open_snapshot_from_bytes(shared, true) {
         let n = snap.graph.node_count();
-        if n > 0 {
+        if let Ok(last) = n.checked_sub(1).ok_or(()).and_then(|v| u32::try_from(v).map_err(|_| ())) {
             let _ = snap.key_of(0);
             let _ = snap.name_of(0);
             let _ = snap.node_attrs.get_all(0);
             let _ = snap.resolve_ref("#0");
-            let _ = snap.graph.find_arc_exact(0, (n - 1) as u32, 0, true);
+            let _ = snap.graph.find_arc_exact(0, last, 0, true);
             if n <= 4_096 {
                 let view = snap.graph.view(snap.schema.all_edge_types_mask(), 1_000, Direction::Undirected);
                 let mut sc = Searcher::new(n);
-                let _ = sc.run_to(view, 0, (n - 1) as u32, 10.0, 3, Mask::default());
-                let _ = sc.path(view, (n - 1) as u32);
+                let _ = sc.run_to(view, 0, last, 10.0, 3, Mask::default());
+                let _ = sc.path(view, last);
             }
         }
     }
@@ -142,22 +151,24 @@ fn fuzz_search_oracle_input(data: &[u8]) {
     };
     let max_hops = (data[3] % 4) + 1;
     let cost_cap = f64::from((data[4] % 12) + 1);
-    let src = u32::from(data[5]) % (n as u32);
-    let dst = u32::from(data[6]) % (n as u32);
+    let n_u32 = u32::try_from(n).unwrap();
+    let et_count_u8 = u8::try_from(et_count).unwrap();
+    let src = u32::from(data[5]) % n_u32;
+    let dst = u32::from(data[6]) % n_u32;
 
     let mut schema = Schema::new(if data[7] & 1 != 0 { 0.25 } else { 0.0 });
     let lbl = schema.add_label("N", data[7] & 2 != 0).unwrap();
-    for i in 0..et_count {
-        let base = 0.5 + f64::from((data[7].wrapping_add(i as u8)) % 4) * 0.5;
+    for i in 0..et_count_u8 {
+        let base = 0.5 + f64::from(data[7].wrapping_add(i) % 4) * 0.5;
         let directed = (data[7] >> (i + 2)) & 1 != 0;
         schema.add_edge_type(format!("E{i}"), base, directed).unwrap();
     }
 
     let mut edges = Vec::new();
     for chunk in data[8..].as_chunks::<4>().0.iter().take(48) {
-        let u = u32::from(chunk[0]) % (n as u32);
-        let v = u32::from(chunk[1]) % (n as u32);
-        let et = chunk[2] % (et_count as u8);
+        let u = u32::from(chunk[0]) % n_u32;
+        let v = u32::from(chunk[1]) % n_u32;
+        let et = chunk[2] % et_count_u8;
         let w = if chunk[3] & 1 != 0 { Some(f32::from((chunk[3] >> 1) % 8 + 1) * 0.25) } else { None };
         edges.push((u, v, et, w));
     }
@@ -246,7 +257,7 @@ fn fuzz_smoke_pack_decode_on_mutated_valid_and_random_inputs() {
         fuzz_pack_decode_input(&mutated);
     }
     for _ in 0..40 {
-        let len = (rng.next() as usize) % 256;
+        let len = rng.next_index(256);
         let mut buf = vec![0u8; len];
         rng.fill_bytes(&mut buf);
         fuzz_pack_decode_input(&buf);
@@ -273,7 +284,7 @@ fn fuzz_smoke_ingest_csv_jsonl_on_mutated_inputs() {
         fuzz_ingest_input(&mutated);
     }
     for _ in 0..40 {
-        let len = (rng.next() as usize) % 256;
+        let len = rng.next_index(256);
         let mut buf = vec![0u8; len];
         rng.fill_bytes(&mut buf);
         fuzz_ingest_input(&buf);
@@ -284,7 +295,7 @@ fn fuzz_smoke_ingest_csv_jsonl_on_mutated_inputs() {
 fn fuzz_smoke_search_oracle_on_250_random_inputs() {
     let mut rng = SplitMix64::new(0xf00d_cafe_0003);
     for _ in 0..250 {
-        let len = 8 + ((rng.next() as usize) % 160);
+        let len = 8 + rng.next_index(160);
         let mut buf = vec![0u8; len];
         rng.fill_bytes(&mut buf);
         fuzz_search_oracle_input(&buf);

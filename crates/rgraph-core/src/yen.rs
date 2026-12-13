@@ -300,7 +300,7 @@ fn expand<F: HopFilter, P: PathFilter + ?Sized>(
         }
         let mask = Mask { banned_nodes, banned_first_hops, source_is_spur: i > 0 };
         let rem_cap = (eff_cap - root_cost).max(0.0);
-        let rem_hops = max_hops.saturating_sub(i as u8);
+        let rem_hops = max_hops.saturating_sub(u8::try_from(i).unwrap_or(u8::MAX));
         if rem_hops == 0 {
             continue;
         }
@@ -340,7 +340,7 @@ fn path_key(p: &Path) -> PathKey {
         for (i, &n) in p.nodes.iter().enumerate() {
             pairs[i] = (n, p.hops.get(i).map_or(u8::MAX, |h| arc_code(h.edge_type, h.forward)));
         }
-        PathKey::Inline { len: p.nodes.len() as u8, pairs }
+        PathKey::Inline { len: u8::try_from(p.nodes.len()).unwrap_or(8), pairs }
     } else {
         let mut out = Vec::with_capacity(p.nodes.len());
         for (i, &n) in p.nodes.iter().enumerate() {

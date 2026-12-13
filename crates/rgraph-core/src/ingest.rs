@@ -90,8 +90,8 @@ impl NodeArena {
     #[inline]
     fn key_bytes(&self, id: NodeId) -> &[u8] {
         let i = id as usize;
-        let s = self.key_off[i] as usize;
-        let e = self.key_off[i + 1] as usize;
+        #[expect(clippy::cast_possible_truncation, reason = "in-memory key_blob offsets fit in usize")]
+        let (s, e) = (self.key_off[i] as usize, self.key_off[i + 1] as usize);
         &self.key_blob[s..e]
     }
 
@@ -102,7 +102,7 @@ impl NodeArena {
         for &id in &self.slots {
             if id != ARENA_EMPTY {
                 let h = fnv1a_64(self.key_bytes(id));
-                let mut idx = (h as usize) & mask;
+                let mut idx = usize::try_from(h & (mask as u64)).unwrap_or(0);
                 while next[idx] != ARENA_EMPTY {
                     idx = (idx + 1) & mask;
                 }
@@ -114,6 +114,10 @@ impl NodeArena {
 
     /// Insert `(label, key, name)`. Returns `Ok(Some(id))` if newly inserted, or `Ok(None)` if
     /// `(label, key)` is already present in the arena.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidData` if the node count exceeds `u32::MAX - 1`.
     pub fn insert_if_absent(&mut self, label: LabelId, key: &str, name: &str) -> io::Result<Option<NodeId>> {
         if self.len() >= (ARENA_EMPTY as usize) {
             return Err(io::Error::new(ErrorKind::InvalidData, "node count exceeds u32::MAX - 1 limit"));
@@ -124,11 +128,12 @@ impl NodeArena {
         let kb = key.as_bytes();
         let h = fnv1a_64(kb);
         let mask = self.slots.len() - 1;
-        let mut idx = (h as usize) & mask;
+        let mut idx = usize::try_from(h & (mask as u64)).unwrap_or(0);
         loop {
             let cur = self.slots[idx];
             if cur == ARENA_EMPTY {
-                let id = self.labels.len() as NodeId;
+                let id = NodeId::try_from(self.labels.len())
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "node count exceeds u32::MAX - 1 limit"))?;
                 self.key_blob.extend_from_slice(kb);
                 self.key_off.push(self.key_blob.len() as u64);
                 if !name.is_empty() {
@@ -147,6 +152,11 @@ impl NodeArena {
         }
     }
 
+    /// Insert `(label, key, name)`, failing if `(label, key)` already exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidData` on duplicate `(label, key)` or node-count overflow.
     pub fn insert(&mut self, label: LabelId, key: &str, name: &str) -> io::Result<NodeId> {
         self.insert_if_absent(label, key, name)?
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, format!("duplicate node key '{key}'")))
@@ -156,7 +166,8 @@ impl NodeArena {
         if self.len() >= (ARENA_EMPTY as usize) {
             return Err(io::Error::new(ErrorKind::InvalidData, "node count exceeds u32::MAX - 1 limit"));
         }
-        let id = self.labels.len() as NodeId;
+        let id = NodeId::try_from(self.labels.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "node count exceeds u32::MAX - 1 limit"))?;
         self.key_blob.extend_from_slice(key.as_bytes());
         self.key_off.push(self.key_blob.len() as u64);
         if !name.is_empty() {
@@ -176,7 +187,7 @@ impl NodeArena {
         let kb = key.as_bytes();
         let h = fnv1a_64(kb);
         let mask = self.slots.len() - 1;
-        let mut idx = (h as usize) & mask;
+        let mut idx = usize::try_from(h & (mask as u64)).unwrap_or(0);
         loop {
             let cur = self.slots[idx];
             if cur == ARENA_EMPTY {
@@ -200,6 +211,11 @@ impl NodeArena {
         self.find(None, spec)
     }
 
+    /// Resolve `spec` in the arena or insert a new node under its prefix label or `default_label`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidData` if `spec` is empty, label resolution fails, or node count overflows.
     pub fn resolve_or_insert(
         &mut self,
         spec: &str,
@@ -342,10 +358,13 @@ impl NodeArena {
 
         let mut pairs: Vec<(u64, NodeId)> = Vec::with_capacity(node_count);
         for i in 0..node_count {
-            let s = self.key_off[i] as usize;
-            let e = self.key_off[i + 1] as usize;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "in-memory key_blob offsets and node IDs fit in usize/NodeId"
+            )]
+            let (s, e, id) = (self.key_off[i] as usize, self.key_off[i + 1] as usize, i as NodeId);
             if e > s {
-                pairs.push((fnv1a_64(&self.key_blob[s..e]), i as NodeId));
+                pairs.push((fnv1a_64(&self.key_blob[s..e]), id));
             }
         }
         pairs.sort_unstable();
@@ -358,6 +377,7 @@ impl NodeArena {
 
         let (name_blob, name_off) =
             if self.has_any_name { (self.name_blob, self.name_off) } else { (Vec::new(), Vec::new()) };
+        #[expect(clippy::cast_possible_truncation, reason = "NodeArena caps node_count below NodeId::MAX")]
         let provenance =
             Provenance { node_count: node_count as u32, edge_count, created_at: Provenance::now_unix(), dataset };
         Snapshot::from_regions(
@@ -455,6 +475,10 @@ pub(crate) fn coerce_attr_if_string(cfg: &CsvImportConfig, col_name: &str, av: &
 ///   [`crate::attrs::EdgeAttrs`].
 /// - Duplicate `(label, key)` pairs are rejected unless [`CsvImportConfig::dedup_nodes`] is set.
 /// - If `schema` is `None`, labels and edge types are inferred automatically from the files.
+///
+/// # Errors
+///
+/// Returns an I/O error if files cannot be opened or CSV records violate schema/format rules.
 pub fn import_csv(
     nodes_path: &Path,
     edges_path: &Path,
@@ -468,6 +492,10 @@ pub fn import_csv(
 
 /// Import a graph snapshot from `nodes.csv` on disk and an edge CSV stream from any [`BufRead`]
 /// (e.g. `stdin`).
+///
+/// # Errors
+///
+/// Returns an I/O error if reading inputs or parsing CSV records fails.
 pub fn import_csv_with_edges_reader<R: BufRead>(
     nodes_path: &Path,
     edges_reader: R,
@@ -481,6 +509,10 @@ pub fn import_csv_with_edges_reader<R: BufRead>(
 
 /// Import a graph snapshot from any node CSV [`BufRead`] stream and edge CSV [`BufRead`] stream
 /// (e.g., sharded/gzipped streams or `stdin`).
+///
+/// # Errors
+///
+/// Returns an I/O error if reading streams, parsing CSV records, or resolving nodes fails.
 #[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn import_csv_with_readers<RN: BufRead, RE: BufRead>(
     mut nodes_reader: RN,
@@ -561,7 +593,8 @@ pub fn import_csv_with_readers<RN: BufRead, RE: BufRead>(
                         format!("nodes.csv:{line_no}: invalid dense u32 id '{id_raw}': {e}"),
                     )
                 })?;
-                let expected = arena.len() as u32;
+                let expected = u32::try_from(arena.len())
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "node count exceeds u32::MAX"))?;
                 if parsed_id != expected {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
@@ -667,6 +700,10 @@ pub fn import_csv_with_readers<RN: BufRead, RE: BufRead>(
 /// Nodes are auto-discovered from `src` and `dst` columns on first sight. References formatted as
 /// `"Label:key"` (where `Label` exists in `schema`) adopt that label; bare keys use
 /// `cfg.default_label`.
+///
+/// # Errors
+///
+/// Returns an I/O error if `edges_path` cannot be read or CSV records are invalid.
 pub fn import_edges_only_csv(edges_path: &Path, schema: Option<Schema>, cfg: &CsvImportConfig) -> io::Result<Snapshot> {
     let file = File::open(edges_path)?;
     let reader = BufReader::with_capacity(1 << 18, file);
@@ -674,6 +711,10 @@ pub fn import_edges_only_csv(edges_path: &Path, schema: Option<Schema>, cfg: &Cs
 }
 
 /// Import a graph snapshot from an edge-list CSV stream from any [`BufRead`] (e.g. `stdin`).
+///
+/// # Errors
+///
+/// Returns an I/O error if reading the stream or parsing CSV records fails.
 pub fn import_edges_only_csv_reader<R: BufRead>(
     mut edges_reader: R,
     schema: Option<Schema>,
@@ -907,6 +948,10 @@ fn stream_csv_edges<R: BufRead>(
 }
 
 /// Import a graph snapshot from JSON Lines (`nodes.jsonl` and `edges.jsonl`).
+///
+/// # Errors
+///
+/// Returns an I/O error if files cannot be opened or JSONL records violate schema/format rules.
 pub fn import_jsonl(
     nodes_path: &Path,
     edges_path: &Path,
@@ -920,6 +965,10 @@ pub fn import_jsonl(
 
 /// Import a graph snapshot from `nodes.jsonl` on disk and an edge JSONL stream from any [`BufRead`]
 /// (e.g. `stdin`).
+///
+/// # Errors
+///
+/// Returns an I/O error if reading inputs or parsing JSONL records fails.
 pub fn import_jsonl_with_edges_reader<R: BufRead>(
     nodes_path: &Path,
     edges_reader: R,
@@ -932,6 +981,10 @@ pub fn import_jsonl_with_edges_reader<R: BufRead>(
 }
 
 /// Import a graph snapshot from any node JSONL [`BufRead`] stream and edge JSONL [`BufRead`] stream.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading streams, parsing JSONL objects, or resolving nodes fails.
 #[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn import_jsonl_with_readers<RN: BufRead, RE: BufRead>(
     nodes_reader: RN,
@@ -967,7 +1020,8 @@ pub fn import_jsonl_with_readers<RN: BufRead, RE: BufRead>(
                         format!("nodes.jsonl:{line_no}: invalid dense u32 id '{id_str}': {e}"),
                     )
                 })?;
-                let expected = arena.len() as u32;
+                let expected = u32::try_from(arena.len())
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "node count exceeds u32::MAX"))?;
                 if parsed_id != expected {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
@@ -1075,6 +1129,10 @@ pub fn import_jsonl_with_readers<RN: BufRead, RE: BufRead>(
 }
 
 /// Import a graph snapshot from an edge-list JSONL file alone (without a separate `nodes.jsonl`).
+///
+/// # Errors
+///
+/// Returns an I/O error if `edges_path` cannot be opened or JSONL records are invalid.
 pub fn import_edges_only_jsonl(
     edges_path: &Path,
     schema: Option<Schema>,
@@ -1086,6 +1144,10 @@ pub fn import_edges_only_jsonl(
 }
 
 /// Import a graph snapshot from an edge-list JSONL stream from any [`BufRead`] (e.g. `stdin`).
+///
+/// # Errors
+///
+/// Returns an I/O error if reading the stream or parsing JSONL records fails.
 pub fn import_edges_only_jsonl_reader<R: BufRead>(
     edges_reader: R,
     schema: Option<Schema>,
@@ -1242,6 +1304,10 @@ fn stream_jsonl_edges<R: BufRead>(
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("edges.jsonl:{line_no}: {e}")))?;
         let weight = match obj.get_f64("weight").or_else(|| obj.get_f64("cost")) {
             Some(w) => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "RGRAPH01 stores edge weights as IEEE-754 f32 with finiteness/positivity check"
+                )]
                 let w32 = w as f32;
                 if !w.is_finite() || w <= 0.0 || !w32.is_finite() || w32 <= 0.0 {
                     return Err(io::Error::new(
@@ -1321,6 +1387,10 @@ pub type RefreshEdges = (Vec<(NodeId, NodeId, EdgeTypeId, Option<f32>)>, EdgeAtt
 
 /// Load replacement edges for a subset of edge types (`refresh_mask`) against an existing
 /// [`Snapshot`] without rebuilding node lookup tables or touching unrelated edge types.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading `edges_path`, parsing records, or resolving node references fails.
 #[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn import_edges_for_refresh(
     base: &Snapshot,
@@ -1387,6 +1457,10 @@ pub fn import_edges_for_refresh(
             }
             let weight = match obj.get_f64("weight").or_else(|| obj.get_f64("cost")) {
                 Some(w) => {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "RGRAPH01 stores edge weights as IEEE-754 f32 with finiteness/positivity check"
+                    )]
                     let w32 = w as f32;
                     if !w.is_finite() || w <= 0.0 || !w32.is_finite() || w32 <= 0.0 {
                         return Err(io::Error::new(
@@ -1609,6 +1683,14 @@ pub fn default_synthetic_schema() -> Schema {
 
 /// Generate a realistic deterministic heterogeneous graph snapshot for testing & benchmarking.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "synthetic generator bounds node/edge/label counts to NodeId/EdgeTypeId/LabelId ranges"
+)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "synthetic generator degree target and risk-score sampling tolerates f64 rounding"
+)]
 pub fn generate_synthetic(cfg: &SynthConfig) -> Snapshot {
     let mut schema = cfg.schema.clone().unwrap_or_else(default_synthetic_schema);
     if schema.edge_types.is_empty() {
@@ -1724,6 +1806,10 @@ pub(crate) fn find_col(headers: &[String], aliases: &[&str]) -> Option<usize> {
 }
 
 /// Look up `name` in `schema`, or add it when `infer` is `true`.
+///
+/// # Errors
+///
+/// Returns `io::ErrorKind::InvalidData` if the label is undefined and `infer` is `false`, or adding fails.
 pub fn resolve_or_add_label(schema: &mut Schema, name: &str, infer: bool) -> io::Result<LabelId> {
     if let Some(id) = schema.label_by_name(name) {
         return Ok(id);
@@ -1736,6 +1822,10 @@ pub fn resolve_or_add_label(schema: &mut Schema, name: &str, infer: bool) -> io:
 }
 
 /// Look up edge type `name` in `schema`, or add it with `default_weight` when `infer` is `true`.
+///
+/// # Errors
+///
+/// Returns `io::ErrorKind::InvalidData` if the edge type is undefined and `infer` is `false`, or adding fails.
 pub fn resolve_or_add_edge_type(
     schema: &mut Schema,
     name: &str,
@@ -1753,6 +1843,10 @@ pub fn resolve_or_add_edge_type(
 }
 
 /// Ensure `schema` contains at least one default profile.
+///
+/// # Errors
+///
+/// Returns an I/O error if registering the default profile fails.
 pub fn ensure_default_profile(schema: &mut Schema) -> io::Result<()> {
     if schema.profiles.is_empty() {
         let p = schema.default_profile();
@@ -1946,7 +2040,14 @@ impl JsonObj {
             if k == key {
                 match v {
                     JsonVal::Attr(AttrValue::Float(f)) => Some(*f),
-                    JsonVal::Attr(AttrValue::Int(i)) => Some(*i as f64),
+                    JsonVal::Attr(AttrValue::Int(i)) => {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "JSON numeric helper widens i64 attribute values to f64"
+                        )]
+                        let v = *i as f64;
+                        Some(v)
+                    }
                     _ => None,
                 }
             } else {

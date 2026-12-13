@@ -50,6 +50,7 @@ pub(super) fn decode_graph_stats(bytes: &[u8]) -> io::Result<Option<f64>> {
     }
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "named hot column counts and names fit in u32 wire prefixes")]
 pub(super) fn encode_named_hot_cols(cols: &[NamedHotCol]) -> (Vec<u8>, Vec<u8>) {
     let mut manifest = Vec::new();
     let mut data = Vec::new();
@@ -136,6 +137,10 @@ pub(super) fn decode_hot_col_manifest(bytes: &[u8]) -> io::Result<Vec<DecodedHot
 
 /// Build the serialized `RGRAPH01` header + section directory bytes plus the 8-byte integrity
 /// checksum appended immediately after `dir_end`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "RGRAPH01 header sizes, section counts, and dataset names fit in u32/usize"
+)]
 pub(crate) fn encode_header_and_directory(
     header_flags: u32,
     provenance: &Provenance,
@@ -176,6 +181,11 @@ pub(crate) fn encode_header_and_directory(
 }
 
 /// Inspect an `RGRAPH01` snapshot from an in-memory byte slice.
+///
+/// # Errors
+///
+/// Returns `io::ErrorKind::InvalidData` if the snapshot header, directory, schema, or
+/// (when `verify_checksums` is true) section checksums/structure are invalid.
 pub fn inspect_snapshot_bytes(bytes: &[u8], verify_checksums: bool) -> io::Result<SnapshotInfo> {
     let file_bytes = bytes.len() as u64;
     if verify_checksums {
@@ -246,6 +256,10 @@ pub fn inspect_snapshot_bytes(bytes: &[u8], verify_checksums: bool) -> io::Resul
 ///
 /// When `verify_checksums` is `true`, verifies both section checksums (CRC32C or legacy FNV-1a)
 /// and full structural CSR, key/name index, label index, named hot column, and attribute integrity.
+///
+/// # Errors
+///
+/// Returns an I/O error if the file cannot be opened/mapped or fails header/checksum/structural validation.
 #[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn inspect_snapshot(path: impl AsRef<Path>, verify_checksums: bool) -> io::Result<SnapshotInfo> {
     let path = path.as_ref();
@@ -499,7 +513,7 @@ pub(super) fn parse_header(buf: &[u8]) -> io::Result<ParsedHeader> {
         .map_err(|_| bad("invalid UTF-8 in dataset header"))?
         .to_string();
 
-    let dir_start = align_up(ds_end as u64, 8) as usize;
+    let dir_start = usize::try_from(align_up(ds_end as u64, 8)).map_err(|_| bad("header alignment overflow"))?;
     let dir_bytes = section_count.checked_mul(DIR_ENTRY_BYTES).ok_or_else(|| bad("section count overflow"))?;
     let dir_end = dir_start.checked_add(dir_bytes).ok_or_else(|| bad("section directory overflow"))?;
     let meta_end = dir_end.checked_add(8).ok_or_else(|| bad("header checksum offset overflow"))?;

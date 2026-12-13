@@ -116,7 +116,9 @@ impl Snapshot {
             key_blob.extend_from_slice(k.as_bytes());
             key_off.push(key_blob.len() as u64);
             if !k.is_empty() {
-                pairs.push((fnv1a_64(k.as_bytes()), i as NodeId));
+                #[expect(clippy::cast_possible_truncation, reason = "graph node count fits in NodeId (u32)")]
+                let id = i as NodeId;
+                pairs.push((fnv1a_64(k.as_bytes()), id));
             }
         }
         pairs.sort_unstable();
@@ -187,22 +189,24 @@ impl Snapshot {
         let n = graph.node_count();
         assert_eq!(key_off.len(), n + 1, "key_off must have length node_count + 1");
         assert!(
-            key_off.last().copied().unwrap_or(0) as usize == key_blob.len(),
+            key_off.last().copied().unwrap_or(0) == key_blob.len() as u64,
             "key_off last offset must equal key_blob.len()"
         );
         assert!(
             (name_off.is_empty() && name_blob.is_empty())
-                || (name_off.len() == n + 1 && name_off.last().copied().unwrap_or(0) as usize == name_blob.len()),
+                || (name_off.len() == n + 1 && name_off.last().copied().unwrap_or(0) == name_blob.len() as u64),
             "name_off/name_blob must be both empty or cover every node"
         );
 
         let mut pairs: Vec<(u64, NodeId)> = Vec::with_capacity(n);
         for i in 0..n {
-            let lo = key_off[i] as usize;
-            let hi = key_off[i + 1] as usize;
+            let lo = usize::try_from(key_off[i]).unwrap_or(usize::MAX);
+            let hi = usize::try_from(key_off[i + 1]).unwrap_or(usize::MAX);
             assert!(lo <= hi && hi <= key_blob.len(), "key_off must be monotonic and in bounds");
             if lo < hi {
-                pairs.push((fnv1a_64(&key_blob[lo..hi]), i as NodeId));
+                #[expect(clippy::cast_possible_truncation, reason = "graph node count fits in NodeId (u32)")]
+                let id = i as NodeId;
+                pairs.push((fnv1a_64(&key_blob[lo..hi]), id));
             }
         }
         pairs.sort_unstable();
@@ -317,7 +321,9 @@ impl Snapshot {
         if !self.label_index.is_empty() {
             return self.label_index.label_count(label);
         }
-        self.graph.raw_label().iter().filter(|&&l| l == label).count() as u32
+        #[expect(clippy::cast_possible_truncation, reason = "graph node count fits in u32")]
+        let count = self.graph.raw_label().iter().filter(|&&l| l == label).count() as u32;
+        count
     }
 
     /// Zero-allocation ascending iterator over nodes with `label` when a compressed [`LabelIndex`]
@@ -514,6 +520,7 @@ impl Snapshot {
             if has_cancel && i.trailing_zeros() >= 12 && cancel.is_cancelled() {
                 break;
             }
+            #[expect(clippy::cast_possible_truncation, reason = "graph node count fits in NodeId (u32)")]
             let id = i as NodeId;
             if let Some(req) = label_filter
                 && self.graph.label(id) != req
@@ -645,6 +652,7 @@ impl Snapshot {
                     if has_cancel && i.trailing_zeros() >= 12 && cancel.is_cancelled() {
                         break;
                     }
+                    #[expect(clippy::cast_possible_truncation, reason = "graph node count fits in NodeId (u32)")]
                     let id = i as NodeId;
                     if let Some(req) = label_filter
                         && self.graph.label(id) != req
@@ -680,6 +688,7 @@ impl Snapshot {
                     if has_cancel && i.trailing_zeros() >= 12 && cancel.is_cancelled() {
                         break;
                     }
+                    #[expect(clippy::cast_possible_truncation, reason = "graph node count fits in NodeId (u32)")]
                     let id = i as NodeId;
                     if let Some(req) = label_filter
                         && self.graph.label(id) != req
@@ -978,8 +987,8 @@ mod tests {
 
         // Pre-cancelled token returns empty promptly.
         let cancelled = AtomicBool::new(true);
-        assert!(snap.search_nodes("acme", None, 10, CancelToken::from_flag(&cancelled)).is_empty());
-        assert!(snap.top_degree_nodes_with_cancel(None, 10, CancelToken::from_flag(&cancelled)).is_empty());
+        assert_eq!(snap.search_nodes("acme", None, 10, CancelToken::from_flag(&cancelled)), Vec::new());
+        assert_eq!(snap.top_degree_nodes_with_cancel(None, 10, CancelToken::from_flag(&cancelled)), Vec::new());
 
         // Global degree ranking returns highest-degree substring match (node 0, deg=3) even when limit=1
         // and exact/prefix matches (nodes 2, 1, 3) exist at lower degrees!

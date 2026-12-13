@@ -365,6 +365,10 @@ impl WasmSnapshot {
     /// Construct a [`WasmSnapshot`] directly from an in-memory `RGRAPH01` byte buffer.
     ///
     /// Callable on native targets (including unit tests) without invoking JS host imports.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the snapshot header, layout, or optional CRC32C checksum is invalid.
     pub fn from_shared_bytes(bytes: Arc<[u8]>, verify: bool) -> Result<Self, String> {
         let snap = open_snapshot_from_bytes(bytes, verify).map_err(|e| e.to_string())?;
         let searcher = RefCell::new(Searcher::new(snap.graph.node_count()));
@@ -372,6 +376,10 @@ impl WasmSnapshot {
     }
 
     /// Construct a [`WasmSnapshot`] directly from an owned `Vec<u8>` without duplicating the buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the snapshot header, layout, or optional CRC32C checksum is invalid.
     pub fn from_owned_bytes(bytes: Vec<u8>, verify: bool) -> Result<Self, String> {
         let snap = open_snapshot_from_vec(bytes, verify).map_err(|e| e.to_string())?;
         let searcher = RefCell::new(Searcher::new(snap.graph.node_count()));
@@ -702,6 +710,10 @@ fn to_js_err(msg: &str) -> JsError {
 impl WasmSnapshot {
     /// Load an `RGRAPH01` binary snapshot from a `Uint8Array`, taking ownership of
     /// the transferred buffer without allocating a second full-file copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if the snapshot bytes are malformed or fail optional verification.
     #[wasm_bindgen(js_name = fromBytes)]
     pub fn from_bytes(bytes: Vec<u8>, verify: bool) -> Result<Self, JsError> {
         Self::from_owned_bytes(bytes, verify).map_err(|e| to_js_err(&e))
@@ -744,6 +756,10 @@ impl WasmSnapshot {
 
     /// Transactionally apply a JSON [`DeltaMutation`] (`addEdges`, `deleteEdges`, `patchNodes`)
     /// to this snapshot's live in-memory [`DeltaOverlay`], returning updated delta stats JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `mutation_json` is invalid or violates snapshot/delta constraints.
     #[wasm_bindgen(js_name = applyDeltaJson, unchecked_return_type = "JsonString<DeltaStats>")]
     pub fn apply_delta_json(
         &self,
@@ -766,12 +782,20 @@ impl WasmSnapshot {
     }
 
     /// Return one node (with optional attributes, including live delta patches) as a JSON string.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `node_id` is out of range for this snapshot.
     #[wasm_bindgen(js_name = nodeJson, unchecked_return_type = "JsonString<Node>")]
     pub fn node_json(&self, node_id: u32, include_attrs: bool) -> Result<String, JsError> {
         self.node_json_inner(node_id, include_attrs).map_err(|e| to_js_err(&e))
     }
 
     /// Case-insensitive substring search over node keys and display names, returning a JSON array.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `label` is unknown in the snapshot schema.
     #[wasm_bindgen(js_name = searchNodesJson, unchecked_return_type = "JsonString<Node[]>")]
     pub fn search_nodes_json(
         &self,
@@ -786,6 +810,10 @@ impl WasmSnapshot {
     }
 
     /// Run a hop-constrained weighted shortest-path query (`source -> target`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if node IDs, profile, or query bounds are invalid.
     #[wasm_bindgen(js_name = pairJson, unchecked_return_type = "JsonString<PairResult>")]
     pub fn pair_json(
         &self,
@@ -803,6 +831,10 @@ impl WasmSnapshot {
     /// Run a weighted shortest-path query with a full JSON options object supporting
     /// `predicate`, `temporal`, `hopTemplate`, `direction`, `edgeTypes`, `allowedLabels`,
     /// `excludeLabels`, `hubThreshold`, and active [`DeltaOverlay`] mutations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `opts_json` cannot be parsed or query parameters are invalid.
     #[wasm_bindgen(js_name = pairWithOptsJson, unchecked_return_type = "JsonString<PairResult>")]
     pub fn pair_with_opts_json(
         &self,
@@ -816,6 +848,10 @@ impl WasmSnapshot {
     }
 
     /// Run Yen's `k`-shortest simple paths query (`source -> target`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if node IDs, `k`, profile, or query bounds are invalid.
     #[wasm_bindgen(js_name = yensJson, unchecked_return_type = "JsonString<YenResult>")]
     #[expect(clippy::too_many_arguments, reason = "wasm-bindgen JS API exposes flat positional arguments")]
     pub fn yens_json(
@@ -833,6 +869,10 @@ impl WasmSnapshot {
     }
 
     /// Run Yen's `k`-shortest simple paths query with a full JSON options object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `opts_json` cannot be parsed or query parameters are invalid.
     #[wasm_bindgen(js_name = yensWithOptsJson, unchecked_return_type = "JsonString<YenResult>")]
     pub fn yens_with_opts_json(
         &self,
@@ -847,6 +887,10 @@ impl WasmSnapshot {
     }
 
     /// Enumerate all minimum-hop shortest simple paths (`source -> target`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if node IDs, profile, or hop bounds are invalid.
     #[wasm_bindgen(js_name = shortestJson, unchecked_return_type = "JsonString<EnumerateResult>")]
     #[expect(clippy::too_many_arguments, reason = "wasm-bindgen JS API exposes flat positional arguments")]
     pub fn shortest_json(
@@ -864,6 +908,10 @@ impl WasmSnapshot {
     }
 
     /// Enumerate all minimum-hop shortest simple paths with a full JSON options object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `opts_json` cannot be parsed or query parameters are invalid.
     #[wasm_bindgen(js_name = shortestWithOptsJson, unchecked_return_type = "JsonString<EnumerateResult>")]
     pub fn shortest_with_opts_json(
         &self,
@@ -877,6 +925,10 @@ impl WasmSnapshot {
     }
 
     /// Enumerate simple paths within `[min_hops..=max_hops]` (`source -> target`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if node IDs, profile, or hop bounds are invalid.
     #[wasm_bindgen(js_name = patternJson, unchecked_return_type = "JsonString<EnumerateResult>")]
     #[expect(clippy::too_many_arguments, reason = "wasm-bindgen JS API exposes flat positional arguments")]
     pub fn pattern_json(
@@ -894,6 +946,10 @@ impl WasmSnapshot {
     }
 
     /// Enumerate simple paths within `[min_hops..=max_hops]` with a full JSON options object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `opts_json` cannot be parsed or query parameters are invalid.
     #[wasm_bindgen(js_name = patternWithOptsJson, unchecked_return_type = "JsonString<EnumerateResult>")]
     pub fn pattern_with_opts_json(
         &self,
@@ -907,6 +963,10 @@ impl WasmSnapshot {
     }
 
     /// Expand the deterministic `depth`-hop induced neighbourhood around `source`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `source` or `profile` is invalid.
     #[wasm_bindgen(js_name = expandJson, unchecked_return_type = "JsonString<Neighbourhood>")]
     pub fn expand_json(
         &self,
@@ -920,6 +980,10 @@ impl WasmSnapshot {
     }
 
     /// Expand the deterministic `depth`-hop induced neighbourhood with a full JSON options object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `opts_json` cannot be parsed or query parameters are invalid.
     #[wasm_bindgen(js_name = expandWithOptsJson, unchecked_return_type = "JsonString<Neighbourhood>")]
     pub fn expand_with_opts_json(
         &self,
@@ -934,6 +998,10 @@ impl WasmSnapshot {
     }
 
     /// Run bounded single-source shortest-path reachability from `source`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `source`, `profile`, or query bounds are invalid.
     #[wasm_bindgen(js_name = reachJson, unchecked_return_type = "JsonString<ReachResult>")]
     pub fn reach_json(
         &self,
@@ -949,6 +1017,10 @@ impl WasmSnapshot {
     }
 
     /// Run bounded single-source reachability with a full JSON options object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `opts_json` cannot be parsed or query parameters are invalid.
     #[wasm_bindgen(js_name = reachWithOptsJson, unchecked_return_type = "JsonString<ReachResult>")]
     pub fn reach_with_opts_json(
         &self,
@@ -961,6 +1033,10 @@ impl WasmSnapshot {
     }
 
     /// Discover bridge / meeting-point nodes reachable from multiple `seeds`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `seeds`, `profile`, or query bounds are invalid.
     #[wasm_bindgen(js_name = meetJson, unchecked_return_type = "JsonString<MeetResult>")]
     #[expect(clippy::too_many_arguments, reason = "wasm-bindgen JS API exposes flat positional arguments")]
     pub fn meet_json(
@@ -978,6 +1054,10 @@ impl WasmSnapshot {
     }
 
     /// Discover bridge / meeting-point nodes with a full JSON options object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `opts_json` cannot be parsed or query parameters are invalid.
     #[wasm_bindgen(js_name = meetWithOptsJson, unchecked_return_type = "JsonString<MeetResult>")]
     pub fn meet_with_opts_json(
         &self,
@@ -990,6 +1070,10 @@ impl WasmSnapshot {
     }
 
     /// Detect bounded simple cycles starting and ending at `seed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `seed`, `profile`, or hop/cost bounds are invalid.
     #[wasm_bindgen(js_name = cyclesJson, unchecked_return_type = "JsonString<CyclesResult>")]
     #[expect(clippy::too_many_arguments, reason = "wasm-bindgen JS API exposes flat positional arguments")]
     pub fn cycles_json(
@@ -1007,6 +1091,10 @@ impl WasmSnapshot {
     }
 
     /// Detect bounded simple cycles with a full JSON options object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `opts_json` cannot be parsed or query parameters are invalid.
     #[wasm_bindgen(js_name = cyclesWithOptsJson, unchecked_return_type = "JsonString<CyclesResult>")]
     pub fn cycles_with_opts_json(
         &self,
@@ -1019,6 +1107,10 @@ impl WasmSnapshot {
     }
 
     /// Compute Local Push Personalized `PageRank` around `seeds`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `seeds`, `profile`, `alpha`, or `eps` are invalid.
     #[wasm_bindgen(js_name = pprJson, unchecked_return_type = "JsonString<PprResult>")]
     pub fn ppr_json(
         &self,
@@ -1033,6 +1125,10 @@ impl WasmSnapshot {
     }
 
     /// Compute Local Push Personalized `PageRank` with a full JSON options object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `opts_json` cannot be parsed or query parameters are invalid.
     #[wasm_bindgen(js_name = pprWithOptsJson, unchecked_return_type = "JsonString<PprResult>")]
     pub fn ppr_with_opts_json(
         &self,
@@ -1045,12 +1141,20 @@ impl WasmSnapshot {
     }
 
     /// Compute weakly connected components summary.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `profile` is unknown in the snapshot schema.
     #[wasm_bindgen(js_name = componentsJson, unchecked_return_type = "JsonString<ComponentsResult>")]
     pub fn components_json(&self, top: u32, profile: Option<String>) -> Result<String, JsError> {
         self.components_json_inner(top, profile.as_deref()).map_err(|e| to_js_err(&e))
     }
 
     /// Compute weakly connected components summary with a full JSON options object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `opts_json` cannot be parsed or query parameters are invalid.
     #[wasm_bindgen(js_name = componentsWithOptsJson, unchecked_return_type = "JsonString<ComponentsResult>")]
     pub fn components_with_opts_json(
         &self,
