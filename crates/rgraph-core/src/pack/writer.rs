@@ -113,10 +113,8 @@ pub fn write_snapshot_to_vec_with_options(snapshot: &Snapshot, opts: PackOptions
 /// Describe one section whose payload is either an in-memory slice, a file on disk,
 /// a temporary sidecar file (unlinked immediately after appending), or a byte range inside an
 /// existing snapshot file, used to stream finalized snapshots with O(1) RAM.
-#[allow(dead_code)]
 pub(crate) enum StreamingSectionSource<'a> {
     Bytes(&'a [u8]),
-    File(&'a Path),
     TempFile(&'a Path),
     FileRange { path: &'a Path, offset: u64, byte_len: u64 },
 }
@@ -309,6 +307,10 @@ impl StreamingSnapshotWriter {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal streaming section emitter passes section metadata directly"
+    )]
     pub(crate) fn write_file_section(
         &mut self,
         kind: SectionKind,
@@ -323,7 +325,7 @@ impl StreamingSnapshotWriter {
         let mut copied = 0u64;
         {
             let mut src = File::open(path)?;
-            let w = self.w.as_mut().expect("writer active");
+            let w = self.w.as_mut().ok_or_else(|| io::Error::other("streaming snapshot writer already finished"))?;
             loop {
                 let n = src.read(&mut self.copy_buf)?;
                 if n == 0 {
@@ -378,9 +380,6 @@ impl StreamingSnapshotWriter {
                 });
                 Ok(())
             }
-            StreamingSectionSource::File(path) => {
-                self.write_file_section(sec.kind, sec.elem_size, sec.elem_len, sec.byte_len, sec.checksum, path, false)
-            }
             StreamingSectionSource::TempFile(path) => {
                 self.write_file_section(sec.kind, sec.elem_size, sec.elem_len, sec.byte_len, sec.checksum, path, true)
             }
@@ -400,7 +399,10 @@ impl StreamingSnapshotWriter {
                 if byte_len > 0 {
                     let mut src = File::open(path)?;
                     src.seek(SeekFrom::Start(src_off))?;
-                    let w = self.w.as_mut().expect("writer active");
+                    let w = self
+                        .w
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("streaming snapshot writer already finished"))?;
                     let mut rem = byte_len;
                     while rem > 0 {
                         let want = rem.min(self.copy_buf.len() as u64) as usize;
@@ -452,36 +454,19 @@ impl StreamingSnapshotWriter {
                 "finalized RGRAPH01 header exceeds reserved header region",
             ));
         }
-        let mut w = self.w.take().expect("writer active");
-        w.flush()?;
-        let mut file = w.into_inner().map_err(io::IntoInnerError::into_error)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&hdr_buf)?;
-        file.sync_all()?;
-        drop(file);
+        {
+            let mut w = self.w.take().ok_or_else(|| io::Error::other("streaming snapshot writer already finished"))?;
+            w.flush()?;
+            let mut file = w.into_inner().map_err(io::IntoInnerError::into_error)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&hdr_buf)?;
+            file.sync_all()?;
+        }
 
         fs::rename(&self.tmp_path, &self.out_path)?;
         self.committed = true;
         Ok(total_bytes)
     }
-}
-
-/// Atomically stream a complete `RGRAPH01` snapshot from pre-checksummed section sources
-/// (in-memory slices and/or spilled files on disk) to `out_path` using single-pass `seek(0)`
-/// header backfill and a bounded copy buffer.
-#[allow(dead_code)]
-pub(crate) fn write_streaming_snapshot(
-    out_path: &Path,
-    provenance: &Provenance,
-    sorted_csr: bool,
-    opts: PackOptions,
-    sections: &[StreamingSectionSpec<'_>],
-) -> io::Result<u64> {
-    let mut header_flags = if sorted_csr { COMPAT_FLAG_SORTED_CSR } else { 0u32 };
-    if opts.checksum == ChecksumAlgo::Crc32c {
-        header_flags |= COMPAT_FLAG_CHECKSUM_CRC32C;
-    }
-    write_streaming_snapshot_with_flags(out_path, provenance, header_flags, opts.checksum, sections)
 }
 
 fn write_streaming_snapshot_with_flags(
@@ -504,7 +489,7 @@ fn write_streaming_snapshot_with_flags(
     writer.finish(provenance)
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn write_snapshot_to_writer<W: Write>(snapshot: &Snapshot, w: &mut W, opts: PackOptions) -> io::Result<u64> {
     snapshot.schema.validate()?;
     let schema_bytes = snapshot.schema.to_bytes();
@@ -733,7 +718,7 @@ fn write_zeros<W: Write>(w: &mut W, mut count: usize) -> io::Result<()> {
 /// Incrementally replace edges of the edge types specified in `refresh_mask` while preserving
 /// the exact node set, node keys, display names, node attributes, and all untouched edge types.
 #[must_use]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn refresh_snapshot_edges(
     base: &Snapshot,
     refresh_mask: u64,
@@ -1139,7 +1124,7 @@ fn narrow_u64_offsets_to_u32_file(
 /// and `SectionKind::GraphStats` if absent, and applies the smart `CsrOff` rule (retaining
 /// `CsrOff` when `total_arcs <= u32::MAX` or any per-arc column is present, and otherwise
 /// omitting `CsrOff` in favor of `NodeDegree`).
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
     let src = src.as_ref();
     let dst = dst.as_ref();
@@ -1149,8 +1134,36 @@ pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> i
         fs::create_dir_all(parent)?;
     }
 
-    let mut src_file = File::open(src)?;
-    let (parsed, file_bytes) = read_snapshot_header_from_file(&mut src_file)?;
+    let (parsed, file_bytes, schema, has_per_arc_manifest) = {
+        let mut src_file = File::open(src)?;
+        let (parsed, file_bytes) = read_snapshot_header_from_file(&mut src_file)?;
+        let schema_entry =
+            parsed.sections.iter().copied().find(|e| e.kind == SectionKind::SchemaBlob).ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("missing required snapshot section {}", SectionKind::SchemaBlob.name()),
+                )
+            })?;
+        let schema_bytes = read_entry_bytes_from_file(&mut src_file, file_bytes, schema_entry)?;
+        let schema = Schema::from_bytes(&schema_bytes)?;
+        let already_compressed = (parsed.header_flags & INCOMPAT_FLAG_COMPRESSED_CSR) != 0;
+        let has_builtin_per_arc = parsed.sections.iter().any(|e| {
+            matches!(e.kind, SectionKind::CsrArcWeights | SectionKind::CsrArcTimestamps | SectionKind::CsrArcAmounts)
+                && e.elem_len > 0
+        });
+        let has_per_arc_manifest = if !already_compressed
+            && !has_builtin_per_arc
+            && let Some(me) =
+                parsed.sections.iter().copied().find(|e| e.kind == SectionKind::HotColManifest && e.elem_len > 0)
+        {
+            let manifest_bytes = read_entry_bytes_from_file(&mut src_file, file_bytes, me)?;
+            let decoded = decode_hot_col_manifest(&manifest_bytes)?;
+            decoded.iter().any(|d| d.meta.scope == HotColScope::Arc && d.meta.elem_len > 0)
+        } else {
+            false
+        };
+        (parsed, file_bytes, schema, has_per_arc_manifest)
+    };
     let algo = ChecksumAlgo::from_header_flags(parsed.header_flags);
     let find = |kind: SectionKind| -> io::Result<SectionEntry> {
         parsed.sections.iter().copied().find(|e| e.kind == kind).ok_or_else(|| {
@@ -1159,10 +1172,6 @@ pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> i
     };
     let find_opt =
         |kind: SectionKind| -> Option<SectionEntry> { parsed.sections.iter().copied().find(|e| e.kind == kind) };
-
-    let schema_entry = find(SectionKind::SchemaBlob)?;
-    let schema_bytes = read_entry_bytes_from_file(&mut src_file, file_bytes, schema_entry)?;
-    let schema = Schema::from_bytes(&schema_bytes)?;
     let node_count = u64::from(parsed.provenance.node_count);
 
     let already_compressed = (parsed.header_flags & INCOMPAT_FLAG_COMPRESSED_CSR) != 0;
@@ -1236,7 +1245,6 @@ pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> i
                 source: StreamingSectionSource::Bytes(gs),
             });
         }
-        drop(src_file);
         let _ = write_streaming_snapshot_with_flags(dst, &parsed.provenance, parsed.header_flags, algo, &specs)?;
         return Ok(());
     }
@@ -1257,17 +1265,10 @@ pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> i
     let total_arcs = adj_entry.elem_len;
 
     // Detect any per-arc column (weights, timestamps, amounts, or arc-scoped named hot cols).
-    let mut has_per_arc = find_opt(SectionKind::CsrArcWeights).is_some_and(|e| e.elem_len > 0)
+    let has_per_arc = find_opt(SectionKind::CsrArcWeights).is_some_and(|e| e.elem_len > 0)
         || find_opt(SectionKind::CsrArcTimestamps).is_some_and(|e| e.elem_len > 0)
-        || find_opt(SectionKind::CsrArcAmounts).is_some_and(|e| e.elem_len > 0);
-    if !has_per_arc
-        && let Some(me) = find_opt(SectionKind::HotColManifest)
-        && me.elem_len > 0
-    {
-        let manifest_bytes = read_entry_bytes_from_file(&mut src_file, file_bytes, me)?;
-        let decoded = decode_hot_col_manifest(&manifest_bytes)?;
-        has_per_arc = decoded.iter().any(|d| d.meta.scope == HotColScope::Arc && d.meta.elem_len > 0);
-    }
+        || find_opt(SectionKind::CsrArcAmounts).is_some_and(|e| e.elem_len > 0)
+        || has_per_arc_manifest;
 
     if !sorted_csr && has_per_arc {
         return Err(io::Error::new(
@@ -1399,7 +1400,6 @@ pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> i
     drop(off_r);
     drop(adj_r);
     drop(etype_r);
-    drop(src_file);
 
     let trim_penalty = schema.degree_penalty_alpha == 0.0;
     let empty_cksum = algo.hash(&[]);
@@ -1428,8 +1428,7 @@ pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> i
             }
             SectionKind::CsrEtype => {}
             SectionKind::CsrOff if !keep_csr_off => {}
-            SectionKind::NodeDegree if generated_degree.is_some() => {
-                let (deg_bytes, deg_cksum) = generated_degree.unwrap();
+            SectionKind::NodeDegree if let Some((deg_bytes, deg_cksum)) = generated_degree => {
                 specs.push(StreamingSectionSpec {
                     kind: SectionKind::NodeDegree,
                     elem_size: 4,
@@ -1512,7 +1511,7 @@ pub fn compress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> i
 /// Copies all non-CSR sections verbatim without re-hashing, emits `SectionKind::KeyRadixIndex`
 /// (when `node_count >= 1024`) and `SectionKind::GraphStats` if absent, and clears
 /// [`INCOMPAT_FLAG_COMPRESSED_CSR`].
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn decompress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
     let src = src.as_ref();
     let dst = dst.as_ref();
@@ -1522,8 +1521,20 @@ pub fn decompress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) ->
         fs::create_dir_all(parent)?;
     }
 
-    let mut src_file = File::open(src)?;
-    let (parsed, file_bytes) = read_snapshot_header_from_file(&mut src_file)?;
+    let (parsed, file_bytes, schema) = {
+        let mut src_file = File::open(src)?;
+        let (parsed, file_bytes) = read_snapshot_header_from_file(&mut src_file)?;
+        let schema_entry =
+            parsed.sections.iter().copied().find(|e| e.kind == SectionKind::SchemaBlob).ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("missing required snapshot section {}", SectionKind::SchemaBlob.name()),
+                )
+            })?;
+        let schema_bytes = read_entry_bytes_from_file(&mut src_file, file_bytes, schema_entry)?;
+        let schema = Schema::from_bytes(&schema_bytes)?;
+        (parsed, file_bytes, schema)
+    };
     let algo = ChecksumAlgo::from_header_flags(parsed.header_flags);
     let find = |kind: SectionKind| -> io::Result<SectionEntry> {
         parsed.sections.iter().copied().find(|e| e.kind == kind).ok_or_else(|| {
@@ -1532,10 +1543,6 @@ pub fn decompress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) ->
     };
     let find_opt =
         |kind: SectionKind| -> Option<SectionEntry> { parsed.sections.iter().copied().find(|e| e.kind == kind) };
-
-    let schema_entry = find(SectionKind::SchemaBlob)?;
-    let schema_bytes = read_entry_bytes_from_file(&mut src_file, file_bytes, schema_entry)?;
-    let schema = Schema::from_bytes(&schema_bytes)?;
     let max_et = schema.edge_types.len() as u8;
     let node_count = u64::from(parsed.provenance.node_count);
 
@@ -1606,7 +1613,6 @@ pub fn decompress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) ->
                 source: StreamingSectionSource::Bytes(gs),
             });
         }
-        drop(src_file);
         let _ = write_streaming_snapshot_with_flags(dst, &parsed.provenance, parsed.header_flags, algo, &specs)?;
         return Ok(());
     }
@@ -1753,7 +1759,6 @@ pub fn decompress_snapshot_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) ->
 
     drop(comp_off_r);
     drop(comp_data_r);
-    drop(src_file);
 
     let empty_cksum = algo.hash(&[]);
     let mut specs: Vec<StreamingSectionSpec<'_>> = Vec::with_capacity(parsed.sections.len() + 6);

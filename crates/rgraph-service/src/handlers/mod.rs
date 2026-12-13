@@ -195,7 +195,6 @@ pub(crate) struct Audit<'s> {
 }
 
 impl<'s> Audit<'s> {
-    #[allow(clippy::result_large_err)]
     pub(crate) fn begin(state: &'s State, headers: &HeaderMap, endpoint: Endpoint) -> Result<Self, Response> {
         let (client_name, admin, allowed_graphs) = authorize(state, headers, endpoint)?;
         Ok(Self { state, client_name, admin, allowed_graphs, endpoint, started: Instant::now(), fields: Map::new() })
@@ -277,7 +276,6 @@ impl<'s> Audit<'s> {
     }
 }
 
-#[allow(clippy::result_large_err)]
 fn authorize(
     state: &State,
     headers: &HeaderMap,

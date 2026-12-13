@@ -40,8 +40,10 @@ fn chunked_string_dict_spills_deduplicates_and_remaps_across_runs() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines, clippy::format_push_string)]
+#[expect(clippy::too_many_lines, reason = "integration test builds synthetic CSV/JSONL fixtures inline")]
 fn external_csv_and_jsonl_builders_match_in_memory_snapshots_under_forced_spilling() {
+    use std::fmt::Write as _;
+
     let dir = SpillDirGuard::create(&std::env::temp_dir()).expect("temp");
     let nodes_csv = dir.path().join("nodes.csv");
     let edges_csv = dir.path().join("edges.csv");
@@ -55,10 +57,11 @@ fn external_csv_and_jsonl_builders_match_in_memory_snapshots_under_forced_spilli
         let code = (i % 5) + 1;
         let score = (f64::from(i % 10) + 1.0) / 10.0;
         let country = if i % 2 == 0 { "US" } else { "DE" };
-        nc.push_str(&format!("k{i},{lbl},Name {i},{code},{score:.2},{country}\n"));
-        nj.push_str(&format!(
-            "{{\"key\":\"k{i}\",\"label\":\"{lbl}\",\"name\":\"Name {i}\",\"jurisdiction_code\":{code},\"risk_score\":{score:.2},\"country\":\"{country}\"}}\n"
-        ));
+        let _ = writeln!(nc, "k{i},{lbl},Name {i},{code},{score:.2},{country}");
+        let _ = writeln!(
+            nj,
+            "{{\"key\":\"k{i}\",\"label\":\"{lbl}\",\"name\":\"Name {i}\",\"jurisdiction_code\":{code},\"risk_score\":{score:.2},\"country\":\"{country}\"}}"
+        );
     }
     fs::write(&nodes_csv, nc).unwrap();
     fs::write(&nodes_jsonl, nj).unwrap();
@@ -71,19 +74,21 @@ fn external_csv_and_jsonl_builders_match_in_memory_snapshots_under_forced_spilli
         let ts = 1_700_000_000i64 + i64::from(i) * 100;
         let amt = 100.0 + f64::from(i) * 10.0;
         let note = format!("memo_{}", i % 15);
-        ec.push_str(&format!("k{i},k{},{et},{w:.2},{ts},{amt:.2},{note}\n", i + 1));
-        ej.push_str(&format!(
-            "{{\"src\":\"k{i}\",\"dst\":\"k{}\",\"type\":\"{et}\",\"weight\":{w:.2},\"timestamp\":{ts},\"amount\":{amt:.2},\"note\":\"{note}\"}}\n",
+        let _ = writeln!(ec, "k{i},k{},{et},{w:.2},{ts},{amt:.2},{note}", i + 1);
+        let _ = writeln!(
+            ej,
+            "{{\"src\":\"k{i}\",\"dst\":\"k{}\",\"type\":\"{et}\",\"weight\":{w:.2},\"timestamp\":{ts},\"amount\":{amt:.2},\"note\":\"{note}\"}}",
             i + 1
-        ));
+        );
         // Add cross edges so nodes have higher degree and multi-partition runs.
         let target = (i * 37 + 13) % 200;
         if target != i {
-            ec.push_str(&format!("k{i},k{target},WIRE,2.50,{ts},{amt:.2},cross_{}\n", i % 10));
-            ej.push_str(&format!(
-                "{{\"src\":\"k{i}\",\"dst\":\"k{target}\",\"type\":\"WIRE\",\"weight\":2.50,\"timestamp\":{ts},\"amount\":{amt:.2},\"note\":\"cross_{}\"}}\n",
+            let _ = writeln!(ec, "k{i},k{target},WIRE,2.50,{ts},{amt:.2},cross_{}", i % 10);
+            let _ = writeln!(
+                ej,
+                "{{\"src\":\"k{i}\",\"dst\":\"k{target}\",\"type\":\"WIRE\",\"weight\":2.50,\"timestamp\":{ts},\"amount\":{amt:.2},\"note\":\"cross_{}\"}}",
                 i % 10
-            ));
+            );
         }
     }
     // Include a self-loop to verify it is stripped identically.
@@ -163,7 +168,7 @@ fn external_csv_and_jsonl_builders_match_in_memory_snapshots_under_forced_spilli
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn multipass_bounded_fanin_merge_handles_over_64_runs_parallel_edges_and_empty_graph() {
     let dir = SpillDirGuard::create(&std::env::temp_dir()).expect("temp");
 
@@ -257,7 +262,7 @@ fn multipass_bounded_fanin_merge_handles_over_64_runs_parallel_edges_and_empty_g
     let mut saw_ts1 = false;
     let mut saw_ts2 = false;
     for arc in snap.graph.arcs(0) {
-        if snap.graph.arc_target(arc) == 1 && snap.graph.arc_forward(arc) {
+        if snap.graph.arc_target(arc) == Some(1) && snap.graph.arc_forward(arc) == Some(true) {
             match snap.graph.arc_timestamp(arc) {
                 Some(9_000_001) => saw_ts1 = true,
                 Some(9_000_002) => saw_ts2 = true,
@@ -315,7 +320,7 @@ fn external_build_emits_empty_penalty_graph_stats_and_key_radix() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn external_node_builder_dedup_label_key_fallback_dangling_and_edges_only_parity() {
     use crate::ingest::{import_edges_only_csv, import_edges_only_jsonl};
 
@@ -458,7 +463,6 @@ fn external_node_builder_dedup_label_key_fallback_dangling_and_edges_only_parity
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn external_csr_adaptive_promotion_parallel_merge_compressed_and_over_256_parts() {
     let dir = SpillDirGuard::create(&std::env::temp_dir()).expect("temp");
     let mut schema = Schema::new(0.25);
@@ -606,7 +610,6 @@ fn external_dense_u32_no_header_bypasses_hash_join_and_validates_bounds() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn external_csr_large_arcs_layout_omits_csr_off_emits_degree_and_u64_comp_off() {
     use crate::pack::{OpenOptions, VerifyMode, decompress_snapshot_file, open_snapshot_with_options};
 
@@ -669,7 +672,6 @@ fn external_csr_large_arcs_layout_omits_csr_off_emits_degree_and_u64_comp_off() 
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn external_node_builder_empty_key_dedup_duplicate_only_hot_cols_and_fallback_attr_order() {
     let dir = SpillDirGuard::create(&std::env::temp_dir()).expect("temp");
     let ext_cfg = ExternalBuildConfig::default()

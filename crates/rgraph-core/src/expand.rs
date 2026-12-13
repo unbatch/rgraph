@@ -57,7 +57,7 @@ pub fn neighbourhood<F: HopFilter>(gv: View<'_, F>, source: NodeId, depth: u8, n
 
 /// [`neighbourhood`] with cooperative cancellation via [`CancelToken`].
 #[must_use]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn neighbourhood_with_cancel<F: HopFilter>(
     gv: View<'_, F>,
     source: NodeId,
@@ -184,7 +184,7 @@ pub fn neighbourhood_with_cancel<F: HopFilter>(
 /// When the graph has sorted CSR rows (`is_sorted_csr() == true`) and `deg(u) > 4 * nodes.len()`,
 /// probes only allowed `(etype_code, v)` pairs via `O(log deg)` binary search instead of linearly
 /// scanning mega-hub adjacency lists.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn induced_edges<F: HopFilter>(
     gv: View<'_, F>,
     source: NodeId,

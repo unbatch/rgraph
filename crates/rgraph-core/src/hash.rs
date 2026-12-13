@@ -31,15 +31,13 @@ impl Hasher for FxHasher {
 
     #[inline]
     fn write(&mut self, mut bytes: &[u8]) {
-        while bytes.len() >= 8 {
-            let chunk: [u8; 8] = bytes[..8].try_into().unwrap();
-            self.add(u64::from_ne_bytes(chunk));
-            bytes = &bytes[8..];
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            self.add(u64::from_ne_bytes(*chunk));
+            bytes = rest;
         }
-        if bytes.len() >= 4 {
-            let chunk: [u8; 4] = bytes[..4].try_into().unwrap();
-            self.add(u64::from(u32::from_ne_bytes(chunk)));
-            bytes = &bytes[4..];
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+            self.add(u64::from(u32::from_ne_bytes(*chunk)));
+            bytes = rest;
         }
         for &b in bytes {
             self.add(u64::from(b));
@@ -154,7 +152,7 @@ pub fn crc32c_software(bytes: &[u8]) -> u32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
-unsafe fn crc32c_sse42_update(initial_crc: u32, bytes: &[u8]) -> u32 {
+fn crc32c_sse42_update(initial_crc: u32, bytes: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
 
     let mut crc = u64::from(!initial_crc);
@@ -172,7 +170,7 @@ unsafe fn crc32c_sse42_update(initial_crc: u32, bytes: &[u8]) -> u32 {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "crc")]
-unsafe fn crc32c_aarch64_update(initial_crc: u32, bytes: &[u8]) -> u32 {
+fn crc32c_aarch64_update(initial_crc: u32, bytes: &[u8]) -> u32 {
     use std::arch::aarch64::{__crc32cb, __crc32cd};
 
     let mut crc = !initial_crc;
@@ -273,7 +271,7 @@ mod tests {
 
     #[test]
     fn streaming_updates_match_one_shot_hashes() {
-        let data: Vec<u8> = (0..1027).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        let data: Vec<u8> = (0usize..1027).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
         let full_crc = crc32c(&data);
         let full_fnv = fnv1a_64(&data);
         for split in [0, 1, 7, 8, 9, 63, 64, 513, data.len()] {
@@ -350,5 +348,25 @@ mod tests {
             idx += 1;
         }
         assert_eq!(hw_crc, expected_large);
+    }
+
+    #[test]
+    fn fx_hasher_handles_all_tail_lengths() {
+        let data: Vec<u8> = (1u8..=25).collect();
+        let mut prev = None;
+        for len in 0..=24 {
+            let mut h1 = FxHasher::default();
+            h1.write(&data[..len]);
+            let mut h2 = FxHasher::default();
+            h2.write(&data[..len]);
+            let v = h1.finish();
+            assert_eq!(v, h2.finish());
+            if let Some(p) = prev
+                && len > 0
+            {
+                assert_ne!(v, p, "expected distinct hashes at len={len}");
+            }
+            prev = Some(v);
+        }
     }
 }

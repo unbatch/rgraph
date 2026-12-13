@@ -10,6 +10,7 @@
 
 use std::io::{self, ErrorKind};
 
+use crate::bin_read::{read_u16_le, read_u32_le, read_u64_le};
 use crate::graph::NodeId;
 use crate::region::Region;
 use crate::schema::LabelId;
@@ -154,11 +155,11 @@ impl LabelIndex {
         if bytes.len() < HEADER_BYTES {
             return Err(bad("truncated header"));
         }
-        let version = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let version = read_u32_le(&bytes, 0).ok_or_else(|| bad("truncated header"))?;
         if version != INDEX_VERSION {
             return Err(io::Error::new(ErrorKind::InvalidData, format!("label_index: unsupported version {version}")));
         }
-        let num_labels = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let num_labels = read_u32_le(&bytes, 4).ok_or_else(|| bad("truncated header"))? as usize;
         if num_labels > 256 {
             return Err(bad("num_labels exceeds 256"));
         }
@@ -169,10 +170,11 @@ impl LabelIndex {
 
         for l in 0..num_labels {
             let entry_base = HEADER_BYTES + l * LABEL_ENTRY_BYTES;
-            let expected_card = u32::from_le_bytes(bytes[entry_base..entry_base + 4].try_into().unwrap());
-            let num_chunks = u32::from_le_bytes(bytes[entry_base + 4..entry_base + 8].try_into().unwrap()) as usize;
+            let expected_card = read_u32_le(&bytes, entry_base).ok_or_else(|| bad("truncated label directory"))?;
+            let num_chunks =
+                read_u32_le(&bytes, entry_base + 4).ok_or_else(|| bad("truncated label directory"))? as usize;
             let chunks_off =
-                usize::try_from(u64::from_le_bytes(bytes[entry_base + 8..entry_base + 16].try_into().unwrap()))
+                usize::try_from(read_u64_le(&bytes, entry_base + 8).ok_or_else(|| bad("truncated label directory"))?)
                     .map_err(|_| bad("chunks_offset exceeds usize"))?;
 
             if num_chunks == 0 {
@@ -198,10 +200,10 @@ impl LabelIndex {
             let mut total_card = 0u64;
             for ci in 0..num_chunks {
                 let ch_base = chunks_off + ci * CHUNK_HEADER_BYTES;
-                let key = u16::from_le_bytes(bytes[ch_base..ch_base + 2].try_into().unwrap());
-                let kind = bytes[ch_base + 2];
-                let param = u16::from_le_bytes(bytes[ch_base + 4..ch_base + 6].try_into().unwrap());
-                let rel_off = u32::from_le_bytes(bytes[ch_base + 8..ch_base + 12].try_into().unwrap()) as usize;
+                let key = read_u16_le(&bytes, ch_base).ok_or_else(|| bad("truncated chunk header"))?;
+                let kind = *bytes.get(ch_base + 2).ok_or_else(|| bad("truncated chunk header"))?;
+                let param = read_u16_le(&bytes, ch_base + 4).ok_or_else(|| bad("truncated chunk header"))?;
+                let rel_off = read_u32_le(&bytes, ch_base + 8).ok_or_else(|| bad("truncated chunk header"))? as usize;
                 if let Some(pk) = prev_key
                     && key <= pk
                 {
@@ -251,11 +253,11 @@ impl LabelIndex {
         if bytes.len() < HEADER_BYTES {
             return Err(bad("truncated header"));
         }
-        let version = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let version = read_u32_le(&bytes, 0).ok_or_else(|| bad("truncated header"))?;
         if version != INDEX_VERSION {
             return Err(io::Error::new(ErrorKind::InvalidData, format!("label_index: unsupported version {version}")));
         }
-        let num_labels = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let num_labels = read_u32_le(&bytes, 4).ok_or_else(|| bad("truncated header"))? as usize;
         if num_labels > 256 {
             return Err(bad("num_labels exceeds 256"));
         }
@@ -265,7 +267,8 @@ impl LabelIndex {
         }
         for l in 0..num_labels {
             let entry_base = HEADER_BYTES + l * LABEL_ENTRY_BYTES;
-            let num_chunks = u32::from_le_bytes(bytes[entry_base + 4..entry_base + 8].try_into().unwrap()) as usize;
+            let num_chunks =
+                read_u32_le(&bytes, entry_base + 4).ok_or_else(|| bad("truncated label directory"))? as usize;
             if num_chunks == 0 {
                 continue;
             }
@@ -273,7 +276,7 @@ impl LabelIndex {
                 return Err(bad("num_chunks exceeds 65536"));
             }
             let chunks_off =
-                usize::try_from(u64::from_le_bytes(bytes[entry_base + 8..entry_base + 16].try_into().unwrap()))
+                usize::try_from(read_u64_le(&bytes, entry_base + 8).ok_or_else(|| bad("truncated label directory"))?)
                     .map_err(|_| bad("chunks_offset exceeds usize"))?;
             if chunks_off < dir_end || chunks_off > bytes.len() {
                 return Err(bad("chunks_offset out of bounds"));
@@ -332,10 +335,10 @@ impl LabelIndex {
         if l >= self.num_labels || self.bytes.is_empty() {
             return None;
         }
-        let base = HEADER_BYTES + l * LABEL_ENTRY_BYTES;
-        let card = u32::from_le_bytes(self.bytes[base..base + 4].try_into().unwrap());
-        let num_chunks = u32::from_le_bytes(self.bytes[base + 4..base + 8].try_into().unwrap()) as usize;
-        let chunks_off = u64::from_le_bytes(self.bytes[base + 8..base + 16].try_into().unwrap()) as usize;
+        let base = HEADER_BYTES.checked_add(l.checked_mul(LABEL_ENTRY_BYTES)?)?;
+        let card = read_u32_le(&self.bytes, base)?;
+        let num_chunks = read_u32_le(&self.bytes, base + 4)? as usize;
+        let chunks_off = usize::try_from(read_u64_le(&self.bytes, base + 8)?).ok()?;
         Some((card, num_chunks, chunks_off))
     }
 
@@ -367,8 +370,12 @@ impl LabelIndex {
         let mut found = None;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let ch_base = chunks_off + mid * CHUNK_HEADER_BYTES;
-            let k = u16::from_le_bytes(self.bytes[ch_base..ch_base + 2].try_into().unwrap());
+            let Some(ch_base) = mid.checked_mul(CHUNK_HEADER_BYTES).and_then(|off| chunks_off.checked_add(off)) else {
+                return false;
+            };
+            let Some(k) = read_u16_le(&self.bytes, ch_base) else {
+                return false;
+            };
             match k.cmp(&target_key) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
@@ -381,57 +388,19 @@ impl LabelIndex {
         let Some(ch_base) = found else {
             return false;
         };
-        let kind = self.bytes[ch_base + 2];
-        let param = u16::from_le_bytes(self.bytes[ch_base + 4..ch_base + 6].try_into().unwrap());
-        let rel_off = u32::from_le_bytes(self.bytes[ch_base + 8..ch_base + 12].try_into().unwrap()) as usize;
-        let data_start = chunks_off + rel_off;
-
-        match kind {
-            CONTAINER_ARRAY => {
-                let count = usize::from(param) + 1;
-                let slice = &self.bytes[data_start..data_start + count * 2];
-                let mut l = 0usize;
-                let mut r = count;
-                while l < r {
-                    let m = l + (r - l) / 2;
-                    let v = u16::from_le_bytes([slice[m * 2], slice[m * 2 + 1]]);
-                    match v.cmp(&target_lo) {
-                        std::cmp::Ordering::Less => l = m + 1,
-                        std::cmp::Ordering::Greater => r = m,
-                        std::cmp::Ordering::Equal => return true,
-                    }
-                }
-                false
-            }
-            CONTAINER_BITSET => {
-                let word_idx = (target_lo >> 6) as usize;
-                let bit = target_lo & 63;
-                let off = data_start + word_idx * 8;
-                let word = u64::from_le_bytes(self.bytes[off..off + 8].try_into().unwrap());
-                (word & (1u64 << bit)) != 0
-            }
-            CONTAINER_RUN => {
-                let num_runs = usize::from(param) + 1;
-                let slice = &self.bytes[data_start..data_start + num_runs * 4];
-                let mut l = 0usize;
-                let mut r = num_runs;
-                while l < r {
-                    let m = l + (r - l) / 2;
-                    let start = u16::from_le_bytes([slice[m * 4], slice[m * 4 + 1]]);
-                    let len_m1 = u16::from_le_bytes([slice[m * 4 + 2], slice[m * 4 + 3]]);
-                    let end = start.saturating_add(len_m1);
-                    if target_lo < start {
-                        r = m;
-                    } else if target_lo > end {
-                        l = m + 1;
-                    } else {
-                        return true;
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
+        let Some(&kind) = self.bytes.get(ch_base + 2) else {
+            return false;
+        };
+        let Some(param) = read_u16_le(&self.bytes, ch_base + 4) else {
+            return false;
+        };
+        let Some(rel_off) = read_u32_le(&self.bytes, ch_base + 8) else {
+            return false;
+        };
+        let Some(data_start) = chunks_off.checked_add(rel_off as usize) else {
+            return false;
+        };
+        container_contains(&self.bytes, kind, param, data_start, target_lo)
     }
 
     /// Zero-allocation streaming iterator over all [`NodeId`]s with `label` in ascending order.
@@ -599,7 +568,7 @@ impl StreamingLabelIndexBuilder {
 }
 
 fn encode_chunk(lows: &[u16]) -> EncodedChunk {
-    debug_assert!(!lows.is_empty());
+    debug_assert_ne!(lows, []);
     let card = lows.len();
 
     // Count contiguous runs in O(card).
@@ -649,6 +618,69 @@ fn encode_chunk(lows: &[u16]) -> EncodedChunk {
     }
 }
 
+fn container_contains(bytes: &[u8], kind: u8, param: u16, data_start: usize, target_lo: u16) -> bool {
+    match kind {
+        CONTAINER_ARRAY => {
+            let count = usize::from(param) + 1;
+            let Some(data_end) = count.checked_mul(2).and_then(|len| data_start.checked_add(len)) else {
+                return false;
+            };
+            let Some(slice) = bytes.get(data_start..data_end) else {
+                return false;
+            };
+            let mut l = 0usize;
+            let mut r = count;
+            while l < r {
+                let m = l + (r - l) / 2;
+                let v = u16::from_le_bytes([slice[m * 2], slice[m * 2 + 1]]);
+                match v.cmp(&target_lo) {
+                    std::cmp::Ordering::Less => l = m + 1,
+                    std::cmp::Ordering::Greater => r = m,
+                    std::cmp::Ordering::Equal => return true,
+                }
+            }
+            false
+        }
+        CONTAINER_BITSET => {
+            let word_idx = (target_lo >> 6) as usize;
+            let bit = target_lo & 63;
+            let Some(off) = data_start.checked_add(word_idx * 8) else {
+                return false;
+            };
+            let Some(word) = read_u64_le(bytes, off) else {
+                return false;
+            };
+            (word & (1u64 << bit)) != 0
+        }
+        CONTAINER_RUN => {
+            let num_runs = usize::from(param) + 1;
+            let Some(data_end) = num_runs.checked_mul(4).and_then(|len| data_start.checked_add(len)) else {
+                return false;
+            };
+            let Some(slice) = bytes.get(data_start..data_end) else {
+                return false;
+            };
+            let mut l = 0usize;
+            let mut r = num_runs;
+            while l < r {
+                let m = l + (r - l) / 2;
+                let start = u16::from_le_bytes([slice[m * 4], slice[m * 4 + 1]]);
+                let len_m1 = u16::from_le_bytes([slice[m * 4 + 2], slice[m * 4 + 3]]);
+                let end = start.saturating_add(len_m1);
+                if target_lo < start {
+                    r = m;
+                } else if target_lo > end {
+                    l = m + 1;
+                } else {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn verify_chunk_payload(kind: u8, param: u16, base_hi: u32, payload: &[u8], node_count: usize) -> io::Result<u32> {
     let bad = |msg: &str| io::Error::new(ErrorKind::InvalidData, format!("label_index: {msg}"));
     match kind {
@@ -673,7 +705,7 @@ fn verify_chunk_payload(kind: u8, param: u16, base_hi: u32, payload: &[u8], node
             let expected = u32::from(param) + 1;
             let mut pop = 0u32;
             for wi in 0..BITSET_WORDS {
-                let word = u64::from_le_bytes(payload[wi * 8..wi * 8 + 8].try_into().unwrap());
+                let word = read_u64_le(payload, wi * 8).ok_or_else(|| bad("truncated bitset container"))?;
                 if word != 0 {
                     pop += word.count_ones();
                     let highest_bit = word.ilog2();
@@ -752,31 +784,82 @@ impl LabelNodesIter<'_> {
             self.state = ChunkIterState::Done;
             return;
         }
-        let ch_base = self.chunks_off + self.chunk_idx * CHUNK_HEADER_BYTES;
+        let Some(ch_base) =
+            self.chunk_idx.checked_mul(CHUNK_HEADER_BYTES).and_then(|off| self.chunks_off.checked_add(off))
+        else {
+            self.state = ChunkIterState::Done;
+            return;
+        };
         self.chunk_idx += 1;
-        let key = u16::from_le_bytes(self.bytes[ch_base..ch_base + 2].try_into().unwrap());
-        let kind = self.bytes[ch_base + 2];
-        let param = u16::from_le_bytes(self.bytes[ch_base + 4..ch_base + 6].try_into().unwrap());
-        let rel_off = u32::from_le_bytes(self.bytes[ch_base + 8..ch_base + 12].try_into().unwrap()) as usize;
+        let Some(key) = read_u16_le(self.bytes, ch_base) else {
+            self.state = ChunkIterState::Done;
+            return;
+        };
+        let Some(&kind) = self.bytes.get(ch_base + 2) else {
+            self.state = ChunkIterState::Done;
+            return;
+        };
+        let Some(param) = read_u16_le(self.bytes, ch_base + 4) else {
+            self.state = ChunkIterState::Done;
+            return;
+        };
+        let Some(rel_off) = read_u32_le(self.bytes, ch_base + 8) else {
+            self.state = ChunkIterState::Done;
+            return;
+        };
         let base_hi = u32::from(key) << 16;
-        let data_start = self.chunks_off + rel_off;
+        let Some(data_start) = self.chunks_off.checked_add(rel_off as usize) else {
+            self.state = ChunkIterState::Done;
+            return;
+        };
 
         self.state = match kind {
-            CONTAINER_ARRAY => ChunkIterState::Array { base_hi, data_start, pos: 0, count: usize::from(param) + 1 },
+            CONTAINER_ARRAY => {
+                let count = usize::from(param) + 1;
+                let Some(data_end) = count.checked_mul(2).and_then(|len| data_start.checked_add(len)) else {
+                    self.state = ChunkIterState::Done;
+                    return;
+                };
+                if data_end > self.bytes.len() {
+                    ChunkIterState::Done
+                } else {
+                    ChunkIterState::Array { base_hi, data_start, pos: 0, count }
+                }
+            }
             CONTAINER_BITSET => {
-                let first_word = u64::from_le_bytes(self.bytes[data_start..data_start + 8].try_into().unwrap());
-                ChunkIterState::Bitset { base_hi, data_start, word_idx: 0, cur_word: first_word }
+                let Some(data_end) = data_start.checked_add(BITSET_BYTES) else {
+                    self.state = ChunkIterState::Done;
+                    return;
+                };
+                if data_end > self.bytes.len() {
+                    ChunkIterState::Done
+                } else if let Some(first_word) = read_u64_le(self.bytes, data_start) {
+                    ChunkIterState::Bitset { base_hi, data_start, word_idx: 0, cur_word: first_word }
+                } else {
+                    ChunkIterState::Done
+                }
             }
             CONTAINER_RUN => {
-                let start = u16::from_le_bytes([self.bytes[data_start], self.bytes[data_start + 1]]);
-                let len_m1 = u16::from_le_bytes([self.bytes[data_start + 2], self.bytes[data_start + 3]]);
-                ChunkIterState::Run {
-                    base_hi,
-                    data_start,
-                    run_idx: 0,
-                    num_runs: usize::from(param) + 1,
-                    cur_val: u32::from(start),
-                    cur_end: (u32::from(start) + u32::from(len_m1)).min(0xFFFF),
+                let num_runs = usize::from(param) + 1;
+                let Some(data_end) = num_runs.checked_mul(4).and_then(|len| data_start.checked_add(len)) else {
+                    self.state = ChunkIterState::Done;
+                    return;
+                };
+                if data_end > self.bytes.len() {
+                    ChunkIterState::Done
+                } else if let (Some(start), Some(len_m1)) =
+                    (read_u16_le(self.bytes, data_start), read_u16_le(self.bytes, data_start + 2))
+                {
+                    ChunkIterState::Run {
+                        base_hi,
+                        data_start,
+                        run_idx: 0,
+                        num_runs,
+                        cur_val: u32::from(start),
+                        cur_end: (u32::from(start) + u32::from(len_m1)).min(0xFFFF),
+                    }
+                } else {
+                    ChunkIterState::Done
                 }
             }
             _ => ChunkIterState::Done,
@@ -795,7 +878,10 @@ impl Iterator for LabelNodesIter<'_> {
                 ChunkIterState::Array { base_hi, data_start, pos, count } => {
                     if *pos < *count {
                         let off = *data_start + *pos * 2;
-                        let lo = u16::from_le_bytes([self.bytes[off], self.bytes[off + 1]]);
+                        let Some(lo) = read_u16_le(self.bytes, off) else {
+                            self.state = ChunkIterState::Done;
+                            return None;
+                        };
                         *pos += 1;
                         let nid = *base_hi | u32::from(lo);
                         if (nid as usize) < self.node_count {
@@ -813,7 +899,11 @@ impl Iterator for LabelNodesIter<'_> {
                             break;
                         }
                         let off = *data_start + *word_idx * 8;
-                        *cur_word = u64::from_le_bytes(self.bytes[off..off + 8].try_into().unwrap());
+                        let Some(next_word) = read_u64_le(self.bytes, off) else {
+                            self.state = ChunkIterState::Done;
+                            return None;
+                        };
+                        *cur_word = next_word;
                     }
                     if let ChunkIterState::Bitset { base_hi, word_idx, cur_word, .. } = &mut self.state
                         && *cur_word != 0
@@ -839,8 +929,12 @@ impl Iterator for LabelNodesIter<'_> {
                     *run_idx += 1;
                     if *run_idx < *num_runs {
                         let off = *data_start + *run_idx * 4;
-                        let start = u16::from_le_bytes([self.bytes[off], self.bytes[off + 1]]);
-                        let len_m1 = u16::from_le_bytes([self.bytes[off + 2], self.bytes[off + 3]]);
+                        let (Some(start), Some(len_m1)) =
+                            (read_u16_le(self.bytes, off), read_u16_le(self.bytes, off + 2))
+                        else {
+                            self.state = ChunkIterState::Done;
+                            return None;
+                        };
                         *cur_val = u32::from(start);
                         *cur_end = (u32::from(start) + u32::from(len_m1)).min(0xFFFF);
                     } else {
@@ -965,5 +1059,30 @@ mod tests {
 
         // Empty case.
         assert!(StreamingLabelIndexBuilder::new().finish().is_empty());
+    }
+
+    #[test]
+    fn header_only_corrupted_chunk_offsets_and_params_never_panic() {
+        let labels = vec![1u8; 100];
+        let idx = LabelIndex::build(&labels);
+        let base_raw = idx.as_bytes().to_vec();
+        let chunks_off = read_u64_le(&base_raw, 32).expect("chunks_off") as usize;
+
+        // 1. Out-of-bounds rel_off in chunk header.
+        let mut bad_rel = base_raw.clone();
+        bad_rel[chunks_off + 8..chunks_off + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let li = LabelIndex::from_region_header_only(bad_rel.into(), 100).expect("header-only open");
+        assert!(!li.contains(1, 0));
+        assert_eq!(li.iter_label(1).count(), 0);
+
+        // 2. Oversized param for Array / Run / Bitset containers exceeding buffer end.
+        for kind in [CONTAINER_ARRAY, CONTAINER_BITSET, CONTAINER_RUN] {
+            let mut bad_param = base_raw.clone();
+            bad_param[chunks_off + 2] = kind;
+            bad_param[chunks_off + 4..chunks_off + 6].copy_from_slice(&u16::MAX.to_le_bytes());
+            let li = LabelIndex::from_region_header_only(bad_param.into(), 100).expect("header-only open");
+            assert!(!li.contains(1, 0));
+            assert_eq!(li.iter_label(1).count(), 0);
+        }
     }
 }

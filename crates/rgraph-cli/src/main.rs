@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write as _};
 use std::path::{Path as FsPath, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -113,20 +114,20 @@ fn normalize_args(raw: Vec<String>) -> Vec<String> {
     out
 }
 
-fn main() {
+fn main() -> ExitCode {
     let args = normalize_args(std::env::args().skip(1).collect());
     if args.is_empty() {
         eprint!("{}", usage_text());
-        std::process::exit(2);
+        return ExitCode::from(2);
     }
     if matches!(args[0].as_str(), "-h" | "--help") {
         print!("{}", usage_text());
-        return;
+        return ExitCode::SUCCESS;
     }
     if args[0] == "help" {
         if args.len() == 1 {
             print!("{}", usage_text());
-            return;
+            return ExitCode::SUCCESS;
         }
         let help_arg = vec!["--help".to_string()];
         if let Err(err) = dispatch_subcommand(&args[1], &help_arg) {
@@ -136,27 +137,24 @@ fn main() {
                     CliError::Usage(m) | CliError::Runtime(m) => m,
                 }
             );
-            std::process::exit(2);
+            return ExitCode::from(2);
         }
-        return;
+        return ExitCode::SUCCESS;
     }
     if matches!(args[0].as_str(), "-V" | "--version") {
         println!("rgraph {} ({})", rgraph_core::VERSION, rgraph_core::GIT_SHA);
-        return;
+        return ExitCode::SUCCESS;
     }
 
-    let res = dispatch_subcommand(&args[0], &args[1..]);
-
-    if let Err(err) = res {
-        match err {
-            CliError::Usage(msg) => {
-                eprintln!("error: {msg}");
-                std::process::exit(2);
-            }
-            CliError::Runtime(msg) => {
-                eprintln!("error: {msg}");
-                std::process::exit(1);
-            }
+    match dispatch_subcommand(&args[0], &args[1..]) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(CliError::Usage(msg)) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(2)
+        }
+        Err(CliError::Runtime(msg)) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -361,7 +359,7 @@ fn parse_named_pred_range_f64(expr: &str, name: &str) -> CliResult<(Option<f64>,
     Ok((min, max))
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn parse_named_pred_shorthand(raw: &str) -> CliResult<NamedHotPredicateSpec> {
     let parts: Vec<&str> = raw.split(':').collect();
     let (scope_s, name_s, ty_s, expr_s) = match parts.as_slice() {
@@ -779,8 +777,9 @@ impl BufRead for ChainedShardReader {
         }
         loop {
             if let Some(ref mut shard) = self.active {
-                if !shard.fill_buf()?.is_empty() {
-                    return self.active.as_mut().unwrap().fill_buf();
+                let has_data = !shard.fill_buf()?.is_empty();
+                if has_data && let Some(ref mut shard) = self.active {
+                    return shard.fill_buf();
                 }
                 // Current shard hit EOF; close it and inject a synthetic newline if needed before next shard.
                 self.active = None;
@@ -993,7 +992,7 @@ fn parse_delimiter_arg(raw: &str) -> CliResult<u8> {
     Ok(b[0])
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cmd_import(args: &[String]) -> CliResult {
     const USAGE: &str = "USAGE: rgraph import [--nodes <file|dir> ...] --edges <file|dir|-> ... --out <file.rgraph> [--schema <schema.toml>] [--format csv|tsv|jsonl|parquet] [--delimiter CHAR] [--no-header] [--id-mode key|dense-u32] [--string-cols COL1,COL2] [--skip-dangling] [--dedup-nodes] [--checksum crc32c|fnv1a] [--compress-csr] [--external] [--threads N] [--spill-dir DIR] [--memory-budget-mb MB] [--partitions N] [--dataset NAME]\n  Note: --nodes and --edges are repeatable and accept directories (sorted lexicographically) and multi-member .gz files. Parquet input requires `--features parquet`.";
     if has_help(args) {
@@ -1598,7 +1597,7 @@ fn cmd_node(args: &[String]) -> CliResult {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cmd_find(args: &[String]) -> CliResult {
     const USAGE: &str = "USAGE: rgraph find <snapshot.rgraph> [query] [--label L] [--limit N] [--top-degree] [--attrs] [--trusted-open] [--verify] [--json]";
     if has_help(args) {
@@ -1712,7 +1711,6 @@ fn cmd_find(args: &[String]) -> CliResult {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 fn cmd_path(args: &[String]) -> CliResult {
     const USAGE: &str = "USAGE: rgraph path <snapshot.rgraph> <src> <dst> [--profile NAME] [--max-hops H] [--cost-cap C] [--direction undirected|outgoing|incoming|schema|schema_reverse] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--monotonic] [--min-gap G] [--max-gap G] [--hop-template \"TYPE:Label,...\"] [--attrs] [--trusted-open] [--verify] [--format text|json|dot|mermaid] [--json]\n  Note: --hop-template takes comma-separated hop stages `TYPE:Label` (use `*` as wildcard, e.g. \"OWNS:Account,WIRE:*\").";
     if has_help(args) {
@@ -1801,7 +1799,6 @@ fn cmd_path(args: &[String]) -> CliResult {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 fn cmd_yens(args: &[String]) -> CliResult {
     const USAGE: &str = "USAGE: rgraph yens <snapshot.rgraph> <src> <dst> [-k|--k K] [--profile NAME] [--max-hops H] [--cost-cap C] [--max-candidates M] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--monotonic] [--min-gap G] [--max-gap G] [--hop-template \"TYPE:Label,...\"] [--attrs] [--trusted-open] [--verify] [--format text|json|dot|mermaid] [--json]\n  Note: --hop-template takes comma-separated hop stages `TYPE:Label` (use `*` as wildcard, e.g. \"OWNS:Account,WIRE:*\").";
     if has_help(args) {
@@ -1900,7 +1897,6 @@ fn cmd_yens(args: &[String]) -> CliResult {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 fn cmd_enumerate(args: &[String], shortest_only: bool) -> CliResult {
     let cmd = if shortest_only { "shortest" } else { "pattern" };
     let usage = format!(
@@ -2058,7 +2054,7 @@ fn cmd_expand(args: &[String]) -> CliResult {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cmd_cross(args: &[String]) -> CliResult {
     const USAGE: &str = "USAGE: rgraph cross <snapshot.rgraph> --left <file|@file|-|a,b> --right <file|@file|-|c,d> [--out <pairs.csv>] [--threads N] [--profile NAME] [--max-hops H] [--cost-cap C] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--trusted-open] [--verify] [--json]";
     if has_help(args) {
@@ -2202,10 +2198,11 @@ fn cmd_cross(args: &[String]) -> CliResult {
             .collect();
         let mut all = Vec::new();
         for h in handles {
-            all.extend(h.join().expect("cross worker panicked"));
+            let part = h.join().map_err(|_| CliError::runtime("cross worker panicked"))?;
+            all.extend(part);
         }
-        all
-    });
+        Ok::<_, CliError>(all)
+    })?;
 
     per_source.sort_by_key(|(idx, _)| *idx);
     let matches: Vec<(String, String, Path)> = per_source.into_iter().flat_map(|(_, v)| v).collect();
@@ -2256,7 +2253,6 @@ fn cmd_cross(args: &[String]) -> CliResult {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 fn cmd_reach(args: &[String]) -> CliResult {
     const USAGE: &str = "USAGE: rgraph reach <snapshot.rgraph> <seed> [--max-hops H] [--cost-cap C] [--limit L] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--trusted-open] [--verify] [--json]";
     if has_help(args) {
@@ -2350,7 +2346,7 @@ fn cmd_reach(args: &[String]) -> CliResult {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cmd_meet(args: &[String]) -> CliResult {
     const USAGE: &str = "USAGE: rgraph meet <snapshot.rgraph> --seeds <file|@file|-|a,b,c> [--min-seeds M] [--limit L] [--max-hops H] [--cost-cap C] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--trusted-open] [--verify] [--json]";
     if has_help(args) {
@@ -2470,7 +2466,6 @@ fn cmd_meet(args: &[String]) -> CliResult {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 fn cmd_cycles(args: &[String]) -> CliResult {
     const USAGE: &str = "USAGE: rgraph cycles <snapshot.rgraph> <seed> [--min-hops A] [--max-hops B] [--cost-cap C] [--limit L] [--budget B] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--trusted-open] [--verify] [--format text|json|dot|mermaid] [--json]";
     if has_help(args) {
@@ -2550,7 +2545,7 @@ fn cmd_cycles(args: &[String]) -> CliResult {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cmd_ppr(args: &[String]) -> CliResult {
     const USAGE: &str = "USAGE: rgraph ppr <snapshot.rgraph> --seeds <file|@file|-|a,b> [--alpha 0.15] [--eps 1e-4] [--max-pushes 200000] [--limit 25] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--trusted-open] [--verify] [--json]";
     if has_help(args) {
@@ -2706,7 +2701,7 @@ fn cmd_components(args: &[String]) -> CliResult {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cmd_bench(args: &[String]) -> CliResult {
     const USAGE: &str = "USAGE: rgraph bench <snapshot.rgraph> [--queries N] [--profile NAME] [--max-hops H] [--cost-cap C] [-k|--k K] [--seed S] [--trusted-open] [--verify]";
     if has_help(args) {
@@ -2808,7 +2803,8 @@ fn cmd_bench(args: &[String]) -> CliResult {
         if xs.is_empty() {
             return 0.0;
         }
-        let idx = (((xs.len() - 1) as f64) * p).round() as usize;
+        #[expect(clippy::cast_sign_loss, reason = "percentile p is clamped to [0.0, 1.0]")]
+        let idx = (((xs.len() - 1) as f64) * p.clamp(0.0, 1.0)).round() as usize;
         xs[idx.min(xs.len() - 1)]
     };
 

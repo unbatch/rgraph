@@ -66,10 +66,10 @@ pub(super) fn verify_sections_parallel(map: &[u8], entries: &[SectionEntry], alg
 }
 
 pub(super) fn verify_dict_offsets(off: &[u64], blob_len: usize, label: &str) -> io::Result<()> {
-    if off.is_empty() {
+    let Some(&last) = off.last() else {
         return Ok(());
-    }
-    if off[0] != 0 || *off.last().unwrap() > blob_len as u64 {
+    };
+    if off[0] != 0 || last > blob_len as u64 {
         return Err(io::Error::new(ErrorKind::InvalidData, format!("{label}: offset bounds exceed blob length")));
     }
     for win in off.windows(2) {

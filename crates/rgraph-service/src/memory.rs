@@ -174,6 +174,7 @@ impl MemoryPlan {
     /// Full capacity-plan estimator honoring `dense_permits = 0`, explicit `sparse_max_cap`,
     /// per-arena `dense_arena_max_bytes`, and `hybrid_mode` OS page-cache headroom reservation.
     #[must_use]
+    #[expect(clippy::too_many_arguments, reason = "public capacity estimator takes explicit sizing parameters")]
     pub fn estimate_configured(
         hot_snapshot_bytes: u64,
         max_nodes: usize,

@@ -1,6 +1,8 @@
 //! Deterministic fuzz-smoke suite exercising the exact same decoder, ingest, and differential
 //! oracle logic as `fuzz/fuzz_targets/*.rs` across 250+ mutated inputs on stable Rust in CI.
 
+#![expect(clippy::unwrap_used, reason = "integration test helpers panic loudly on setup failures")]
+
 use std::io::Cursor;
 use std::sync::Arc;
 

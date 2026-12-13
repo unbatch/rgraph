@@ -17,6 +17,7 @@ __pycache__/
 .pytest_cache/
 *.pyc
 *.pyd
+*.pdb
 *.dll
 *.so
 *.dylib

@@ -437,7 +437,9 @@ fn seek_run_start(skip_table: &[u8], delta_payload: &[u8], target: NodeId) -> (u
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let off = mid * SKIP_ENTRY_BYTES;
-        let last_t = u32::from_le_bytes(skip_table[off..off + 4].try_into().unwrap());
+        let Some(last_t) = crate::bin_read::read_u32_le(skip_table, off) else {
+            return (0, 0, 0);
+        };
         if last_t < target {
             lo = mid + 1;
         } else {
@@ -448,8 +450,12 @@ fn seek_run_start(skip_table: &[u8], delta_payload: &[u8], target: NodeId) -> (u
         return (0, 0, 0);
     }
     let prev_off = (lo - 1) * SKIP_ENTRY_BYTES;
-    let prev_target = u32::from_le_bytes(skip_table[prev_off..prev_off + 4].try_into().unwrap());
-    let byte_pos = u32::from_le_bytes(skip_table[prev_off + 4..prev_off + 8].try_into().unwrap()) as usize;
+    let (Some(prev_target), Some(byte_pos_u32)) =
+        (crate::bin_read::read_u32_le(skip_table, prev_off), crate::bin_read::read_u32_le(skip_table, prev_off + 4))
+    else {
+        return (0, 0, 0);
+    };
+    let byte_pos = byte_pos_u32 as usize;
     if byte_pos > delta_payload.len() {
         return (0, 0, 0);
     }
@@ -597,8 +603,10 @@ pub(crate) fn validate_row(
             }
             if has_skip && ((g + 1) * 4) % SKIP_STRIDE == 0 {
                 let soff = skip_idx * SKIP_ENTRY_BYTES;
-                let s_target = u32::from_le_bytes(skip_table[soff..soff + 4].try_into().unwrap());
-                let rel_byte_off = u32::from_le_bytes(skip_table[soff + 4..soff + 8].try_into().unwrap()) as usize;
+                let s_target =
+                    crate::bin_read::read_u32_le(skip_table, soff).ok_or_else(|| bad("truncated skip table entry"))?;
+                let rel_byte_off = crate::bin_read::read_u32_le(skip_table, soff + 4)
+                    .ok_or_else(|| bad("truncated skip table entry"))? as usize;
                 if rel_byte_off > delta_payload.len() {
                     return Err(bad("skip table byte offset out of bounds"));
                 }

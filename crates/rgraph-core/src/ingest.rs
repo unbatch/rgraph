@@ -231,7 +231,7 @@ impl NodeArena {
         self.slots = Vec::new();
     }
 
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity, reason = "internal tuple/generic signature avoids one-off wrapper types")]
     pub(crate) fn into_raw_parts(
         mut self,
     ) -> (Vec<u8>, Vec<u64>, Vec<u8>, Vec<u64>, Vec<LabelId>, Option<Vec<u32>>, Option<Vec<f32>>) {
@@ -295,6 +295,10 @@ impl NodeArena {
     /// Build a [`Snapshot`] including optional edge-aligned hot timestamps/amounts and any node
     /// hot codes/scores recorded on this arena.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     pub fn build_snapshot_with_hot_cols(
         mut self,
         schema: Schema,
@@ -477,7 +481,7 @@ pub fn import_csv_with_edges_reader<R: BufRead>(
 
 /// Import a graph snapshot from any node CSV [`BufRead`] stream and edge CSV [`BufRead`] stream
 /// (e.g., sharded/gzipped streams or `stdin`).
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn import_csv_with_readers<RN: BufRead, RE: BufRead>(
     mut nodes_reader: RN,
     mut edges_reader: RE,
@@ -709,7 +713,11 @@ pub fn import_edges_only_csv_reader<R: BufRead>(
     ))
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
 fn stream_csv_edges<R: BufRead>(
     reader: &mut R,
     arena: &mut NodeArena,
@@ -924,7 +932,7 @@ pub fn import_jsonl_with_edges_reader<R: BufRead>(
 }
 
 /// Import a graph snapshot from any node JSONL [`BufRead`] stream and edge JSONL [`BufRead`] stream.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn import_jsonl_with_readers<RN: BufRead, RE: BufRead>(
     nodes_reader: RN,
     edges_reader: RE,
@@ -1117,7 +1125,11 @@ pub fn import_edges_only_jsonl_reader<R: BufRead>(
     ))
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
 fn stream_jsonl_edges<R: BufRead>(
     reader: R,
     arena: &mut NodeArena,
@@ -1309,7 +1321,7 @@ pub type RefreshEdges = (Vec<(NodeId, NodeId, EdgeTypeId, Option<f32>)>, EdgeAtt
 
 /// Load replacement edges for a subset of edge types (`refresh_mask`) against an existing
 /// [`Snapshot`] without rebuilding node lookup tables or touching unrelated edge types.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn import_edges_for_refresh(
     base: &Snapshot,
     edges_path: &Path,
@@ -1550,13 +1562,13 @@ pub fn default_synthetic_schema() -> Schema {
     let _ = s.add_label("Address", false);
     let _ = s.add_label("Device", false);
 
-    let e_knows = s.add_edge_type("KNOWS", 1.0, false).unwrap();
-    let e_owns = s.add_edge_type("OWNS", 1.5, true).unwrap();
-    let e_works = s.add_edge_type("WORKS_AT", 2.5, true).unwrap();
-    let e_transfer = s.add_edge_type_with_reverse("TRANSFERS_TO", 2.0, true, Some(3.5)).unwrap();
-    let e_account = s.add_edge_type("HAS_ACCOUNT", 1.2, true).unwrap();
-    let e_addr = s.add_edge_type("REGISTERED_AT", 4.0, true).unwrap();
-    let e_dev = s.add_edge_type("USES_DEVICE", 3.0, true).unwrap();
+    let e_knows = s.add_edge_type("KNOWS", 1.0, false).unwrap_or(0);
+    let e_owns = s.add_edge_type("OWNS", 1.5, true).unwrap_or(1);
+    let e_works = s.add_edge_type("WORKS_AT", 2.5, true).unwrap_or(2);
+    let e_transfer = s.add_edge_type_with_reverse("TRANSFERS_TO", 2.0, true, Some(3.5)).unwrap_or(3);
+    let e_account = s.add_edge_type("HAS_ACCOUNT", 1.2, true).unwrap_or(4);
+    let e_addr = s.add_edge_type("REGISTERED_AT", 4.0, true).unwrap_or(5);
+    let e_dev = s.add_edge_type("USES_DEVICE", 3.0, true).unwrap_or(6);
 
     let mut default_limits = BTreeMap::new();
     default_limits.insert(e_addr, 50);
@@ -1632,6 +1644,7 @@ pub fn generate_synthetic(cfg: &SynthConfig) -> Snapshot {
     }
 
     let max_reasonable = n.saturating_mul(1000).max(n);
+    #[expect(clippy::cast_sign_loss, reason = "value is clamped to >= 1.0 before cast")]
     let target_edges = (((n as f64 * avg_deg) / 2.0).round().max(1.0) as usize).min(max_reasonable);
     let mut edges: Vec<(NodeId, NodeId, EdgeTypeId, Option<f32>)> = Vec::with_capacity(target_edges);
     let mut edge_attrs = EdgeAttrsBuilder::new();
@@ -1839,10 +1852,11 @@ fn parse_csv_record(line: &str, delim: u8) -> io::Result<Vec<String>> {
                         closed = true;
                         break;
                     }
-                } else {
-                    let ch = line[i..].chars().next().unwrap();
+                } else if let Some(ch) = line[i..].chars().next() {
                     field.push(ch);
                     i += ch.len_utf8();
+                } else {
+                    break;
                 }
             }
             if !closed {
@@ -2070,10 +2084,11 @@ impl<'a> JsonCursor<'a> {
                         ));
                     }
                 }
-            } else {
-                let ch = self.s[self.pos..].chars().next().unwrap();
+            } else if let Some(ch) = self.s[self.pos..].chars().next() {
                 out.push(ch);
                 self.pos += ch.len_utf8();
+            } else {
+                break;
             }
         }
         Err(io::Error::new(ErrorKind::InvalidData, "unterminated JSON string"))

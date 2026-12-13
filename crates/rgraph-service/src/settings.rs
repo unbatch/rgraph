@@ -11,6 +11,7 @@ use super::{AuditSink, Client, Config, GraphConfig, ReloadStrategy, StorageMode,
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(clippy::struct_excessive_bools, reason = "TOML configuration schema exposes independent boolean switches")]
 struct RawConfig {
     snapshot: Option<PathBuf>,
     default_graph: Option<String>,
@@ -76,7 +77,7 @@ struct RawGraph {
     storage_mode: Option<StorageMode>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawClient {
     token: String,
@@ -87,6 +88,18 @@ struct RawClient {
     interactive: bool,
     #[serde(default)]
     allowed_graphs: Option<Vec<String>>,
+}
+
+impl std::fmt::Debug for RawClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawClient")
+            .field("token", &"[REDACTED]")
+            .field("admin", &self.admin)
+            .field("max_searches", &self.max_searches)
+            .field("interactive", &self.interactive)
+            .field("allowed_graphs", &self.allowed_graphs)
+            .finish()
+    }
 }
 
 fn normalize_accelerate_profiles(raw: Vec<String>, context: &str) -> Result<Vec<String>, String> {
@@ -105,7 +118,10 @@ fn normalize_accelerate_profiles(raw: Vec<String>, context: &str) -> Result<Vec<
 
 impl Config {
     /// Parse a strict `rgraphd.toml` configuration file.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
     pub fn from_toml(input: &str) -> Result<Self, String> {
         let raw: RawConfig = toml::from_str(input).map_err(|e| format!("invalid TOML config: {e}"))?;
 
@@ -249,7 +265,10 @@ impl Config {
                 if graphs.contains_key("default") {
                     "default".to_string()
                 } else {
-                    graphs.keys().next().cloned().expect("non-empty graphs")
+                    let Some(first) = graphs.keys().next() else {
+                        return Err("at least one graph dataset must be configured".to_string());
+                    };
+                    first.clone()
                 }
             }
         };
@@ -266,7 +285,9 @@ impl Config {
                 def_entry.sync_interval = Some(interval);
             }
         }
-        let default_gc = graphs.get(&default_graph).expect("default graph exists").clone();
+        let Some(default_gc) = graphs.get(&default_graph).cloned() else {
+            return Err(format!("default_graph '{default_graph}' does not match any configured dataset"));
+        };
 
         let mut cfg = Self::new(bind, default_gc.snapshot.clone(), clients);
         cfg.default_graph = default_graph;
@@ -724,5 +745,19 @@ batch_workers = 4
         assert!(
             Config::from_toml("snapshot = \"a.rgraph\"\nallow_anonymous = true\nreload_strategy = \"fast\"\n").is_err()
         );
+    }
+
+    #[test]
+    fn raw_client_debug_redacts_token() {
+        let client = RawClient {
+            token: "super-secret-bearer-token-12345".to_string(),
+            admin: true,
+            max_searches: Some(4),
+            interactive: false,
+            allowed_graphs: Some(vec!["default".to_string()]),
+        };
+        let rendered = format!("{client:?}");
+        assert!(!rendered.contains("super-secret-bearer-token-12345"), "token leaked in Debug: {rendered}");
+        assert!(rendered.contains("[REDACTED]"), "expected redacted marker in Debug: {rendered}");
     }
 }

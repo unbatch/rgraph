@@ -579,7 +579,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
     fn delta_overlay_matches_materialized_graph_across_all_algorithms() {
         use crate::analytics::{cycles, meet, ppr, reach};
         use crate::components;

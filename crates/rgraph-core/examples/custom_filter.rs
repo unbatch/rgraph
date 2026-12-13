@@ -55,15 +55,15 @@ impl PathFilter for MustIncludeTransfer {
     }
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut schema = Schema::new(0.5);
-    let person = schema.add_label("Person", false).expect("add Person");
-    let account = schema.add_label("Account", false).expect("add Account");
+    let person = schema.add_label("Person", false)?;
+    let account = schema.add_label("Account", false)?;
 
     // KNOWS is undirected (directed = false); OWNS and TRANSFERS_TO are directed (directed = true).
-    let knows = schema.add_edge_type("KNOWS", 1.0, false).expect("add KNOWS");
-    let owns = schema.add_edge_type("OWNS", 1.2, true).expect("add OWNS");
-    let transfers = schema.add_edge_type("TRANSFERS_TO", 2.0, true).expect("add TRANSFERS_TO");
+    let knows = schema.add_edge_type("KNOWS", 1.0, false)?;
+    let owns = schema.add_edge_type("OWNS", 1.2, true)?;
+    let transfers = schema.add_edge_type("TRANSFERS_TO", 2.0, true)?;
 
     // 0: Alice (Person), 1: Bob (Person), 2: AccA (Account), 3: AccB (Account), 4: Carol (Person)
     let labels = vec![person, person, account, account, person];
@@ -102,4 +102,5 @@ fn main() {
         println!("  [{}] cost={:.4}  #{} {}", i + 1, p.cost, p.nodes[0], chain.join(" "));
     }
     assert_eq!(paths.len(), 2, "expected both paths containing TRANSFERS_TO");
+    Ok(())
 }

@@ -35,12 +35,16 @@ impl DensePage {
 /// lazily allocated only when a query spills past sparse mode).
 ///
 /// Allocate one per worker thread / pool slot and reuse across queries.
+#[expect(clippy::struct_excessive_bools, reason = "arena tracks independent mode, spill, and history state flags")]
 pub struct Searcher {
     pub(super) n: usize,
     /// Directory mapping `page_idx = node >> 8` to an index in `page_pool` (`UNALLOC_PAGE` = absent).
     pub(super) page_dir: Vec<u32>,
     /// Allocated 256-node dense pages (`page_pool[0..dirty_pages.len()]` are active in the current search).
-    #[allow(clippy::vec_box)]
+    #[expect(
+        clippy::vec_box,
+        reason = "each DensePage is a large fixed-size array whose stable heap address avoids copies on Vec growth"
+    )]
     pub(super) page_pool: Vec<Box<DensePage>>,
     /// `page_idx` values dirtied in the current search (`dirty_pages[pool_idx] == page_idx`).
     pub(super) dirty_pages: Vec<u32>,

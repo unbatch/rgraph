@@ -460,7 +460,14 @@ impl PotTable {
     ///
     /// Returns `(valid, cancelled)`: when `valid == true`, `self.lower_bound(v)` is strictly
     /// admissible for every non-hub node `v`.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     fn build(
         &mut self,
         heap: &mut BinaryHeap<(MinDistF32, NodeId)>,
@@ -621,7 +628,7 @@ impl Default for AccelScratch {
 }
 
 impl AccelScratch {
-    /// Create a fresh reusable scratch arena.
+    /// Create a fresh reusable scratch arena without upfront heap allocation.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -629,9 +636,9 @@ impl AccelScratch {
             rev: SideTable::new(),
             pot: PotTable::new(),
             heap: BinaryHeap::new(),
-            cand_fwd: Vec::with_capacity(16),
-            cand_rev: Vec::with_capacity(16),
-            cand_nodes: Vec::with_capacity(16),
+            cand_fwd: Vec::new(),
+            cand_rev: Vec::new(),
+            cand_nodes: Vec::new(),
         }
     }
 
@@ -720,7 +727,6 @@ impl ProfileAccelerator {
     /// Estimate the resident RAM footprint (in bytes) of a [`ProfileAccelerator`] built with
     /// `filter`, using a zero-allocation counting pass over `g`.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn estimate_bytes_with_filter<F: HopFilter>(g: &Graph, profile: &Profile, filter: F, threads: usize) -> usize {
         let n = g.node_count();
         if n == 0 {
@@ -806,7 +812,10 @@ impl ProfileAccelerator {
                     let mut te = 0u64;
                     let mut ti = 0u64;
                     for h in handles {
-                        let (a, b, c) = h.join().expect("ProfileAccelerator estimator thread panicked");
+                        let (a, b, c) = match h.join() {
+                            Ok(v) => v,
+                            Err(payload) => std::panic::resume_unwind(payload),
+                        };
                         tn += a;
                         te += b;
                         ti += c;
@@ -863,10 +872,16 @@ impl ProfileAccelerator {
     /// Pass the same `filter` to [`Self::pair_with_filter_and_cancel`] and
     /// [`Self::cross_with_filter_and_cancel`] so exact path reconstruction enforces the identical
     /// arc predicate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the projected arc count overflows `usize` on 32-bit platforms.
     #[must_use]
     pub fn build_with_filter<F: HopFilter>(g: &Graph, profile: &Profile, filter: F, threads: usize) -> Self {
-        Self::build_internal(g, profile, filter, None, threads)
-            .expect("unbounded ProfileAccelerator build cannot exceed budget")
+        match Self::build_internal(g, profile, filter, None, threads) {
+            Some(accel) => accel,
+            None => unreachable!("unbounded ProfileAccelerator build cannot exceed budget"),
+        }
     }
 
     /// Attempt to build a profile accelerator only if its projected resident RAM footprint fits
@@ -885,7 +900,10 @@ impl ProfileAccelerator {
         Self::build_internal(g, profile, filter, Some(max_bytes), threads)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
     fn build_internal<F: HopFilter>(
         g: &Graph,
         profile: &Profile,
@@ -1032,7 +1050,13 @@ impl ProfileAccelerator {
                         handles.push(scope.spawn(move || count_chunk(s, e, h_chunk, c_chunk, e_chunk)));
                         node_start = node_end;
                     }
-                    handles.into_iter().map(|h| h.join().expect("ProfileAccelerator counter thread panicked")).sum()
+                    handles
+                        .into_iter()
+                        .map(|h| match h.join() {
+                            Ok(v) => v,
+                            Err(payload) => std::panic::resume_unwind(payload),
+                        })
+                        .sum()
                 })
             }
             #[cfg(target_family = "wasm")]
@@ -1179,7 +1203,10 @@ impl ProfileAccelerator {
                     node_start = node_end;
                 }
                 for h in handles {
-                    let (lm, lin) = h.join().expect("ProfileAccelerator builder thread panicked");
+                    let (lm, lin) = match h.join() {
+                        Ok(v) => v,
+                        Err(payload) => std::panic::resume_unwind(payload),
+                    };
                     min_weight = min_weight.min(lm);
                     for (k, mut vs) in lin {
                         exempt_in.entry(k).or_default().append(&mut vs);
@@ -1334,6 +1361,10 @@ impl ProfileAccelerator {
     }
 
     /// Find the cheapest hop-constrained path from `source` to `target` with cooperative cancellation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     pub fn pair_with_cancel(
         &self,
         base_graph: &Graph,
@@ -1349,7 +1380,10 @@ impl ProfileAccelerator {
 
     /// Find the cheapest hop-constrained path from `source` to `target` using the same static
     /// [`HopFilter`] that was supplied to [`Self::build_with_filter`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal call passes explicit algorithmic parameters without wrapper allocation"
+    )]
     pub fn pair_with_filter_and_cancel<F: HopFilter>(
         &self,
         base_graph: &Graph,
@@ -1459,7 +1493,11 @@ impl ProfileAccelerator {
     /// Hybrid bidirectional meet-in-the-middle search for undirected symmetric profiles,
     /// escalating to reverse-potential A* when frontier work exceeds [`HYBRID_ASTAR_THRESHOLD`]
     /// with at least 2 rounds remaining.
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "hot-path algorithm keeps state and parameters flat to avoid indirection"
+    )]
     fn pair_bidir<F: HopFilter>(
         &self,
         base_graph: &Graph,
@@ -1650,7 +1688,11 @@ impl ProfileAccelerator {
 
     /// Reverse-potential A* fallback on undirected symmetric [`ProfileAccelerator`], reusing
     /// `scratch.pot`, `scratch.heap`, and any incumbent `best_path` already found by `pair_bidir`.
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "hot-path algorithm keeps state and parameters flat to avoid indirection"
+    )]
     fn pair_astar<F: HopFilter>(
         &self,
         base_graph: &Graph,
@@ -1815,7 +1857,11 @@ impl ProfileAccelerator {
 
     /// Forward synchronous Bellman-Ford over the weight-sorted projection for directed or
     /// asymmetric profiles (`!self.bidirectional_eligible`).
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "hot-path algorithm keeps state and parameters flat to avoid indirection"
+    )]
     fn pair_forward<F: HopFilter>(
         &self,
         base_graph: &Graph,
@@ -1978,6 +2024,10 @@ impl ProfileAccelerator {
     /// `u in left`, `v in right`, `u != v`, `path.len() <= max_hops`, and `path.cost <= cost_cap`,
     /// deterministically ordered by `(u, v)`.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     pub fn cross_with_cancel(
         &self,
         base_graph: &Graph,
@@ -1998,7 +2048,11 @@ impl ProfileAccelerator {
     /// bidirectional-eligible and `|right| < |left|`, reversing returned paths back to
     /// `left -> right`.
     #[must_use]
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "hot-path algorithm keeps state and parameters flat to avoid indirection"
+    )]
     pub fn cross_with_filter_and_cancel<F: HopFilter>(
         &self,
         base_graph: &Graph,
@@ -2127,7 +2181,11 @@ impl ProfileAccelerator {
                         sources.chunks(chunk_len).map(|chunk| scope.spawn(move || run_chunk(chunk))).collect();
                     let mut merged = Vec::new();
                     for h in handles {
-                        merged.extend(h.join().expect("ProfileAccelerator cross worker panicked"));
+                        let chunk_hits = match h.join() {
+                            Ok(v) => v,
+                            Err(payload) => std::panic::resume_unwind(payload),
+                        };
+                        merged.extend(chunk_hits);
                     }
                     merged
                 })
@@ -2144,7 +2202,11 @@ impl ProfileAccelerator {
     }
 
     /// Execute one source row of [`Self::cross_with_filter_and_cancel`]. Returns `true` if cancelled.
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "hot-path algorithm keeps state and parameters flat to avoid indirection"
+    )]
     fn cross_from_source<F: HopFilter>(
         &self,
         base_graph: &Graph,
@@ -2894,5 +2956,14 @@ mod tests {
             .expect("exact budget should build directed exempt_in accelerator");
         assert!(!dir_acc.is_bidirectional_eligible());
         assert_eq!(dir_acc.resident_bytes(), dir_est);
+    }
+
+    #[test]
+    fn accel_scratch_default_does_not_allocate() {
+        let scratch = AccelScratch::default();
+        assert_eq!(scratch.cand_fwd.capacity(), 0);
+        assert_eq!(scratch.cand_rev.capacity(), 0);
+        assert_eq!(scratch.cand_nodes.capacity(), 0);
+        assert_eq!(scratch.heap.capacity(), 0);
     }
 }

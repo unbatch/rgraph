@@ -2,6 +2,12 @@
 //! and last-round pull-back), `yen::run`, `enumerate`, and `expand` across random directed,
 //! undirected, mixed `Direction::Schema`, asymmetric, fractional-weight, and parallel-edge graphs.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test helpers panic loudly on setup or invariant failures"
+)]
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rgraph_core::accel::{AccelScratch, ProfileAccelerator};
@@ -37,7 +43,10 @@ impl Rng {
 type PathSignature = (Vec<NodeId>, Vec<(EdgeTypeId, bool)>);
 type BrutePath = (f64, Vec<NodeId>, Vec<(EdgeTypeId, bool)>);
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal call passes explicit algorithmic parameters without wrapper allocation"
+)]
 fn brute_force_dfs(
     view: View<'_>,
     src: NodeId,
@@ -59,20 +68,20 @@ fn brute_force_dfs(
         return;
     }
     for arc in view.arcs(u) {
-        let v = view.arc_target(arc);
+        let v = view.arc_target(arc).expect("flat CSR");
         if visited[v as usize] {
             continue;
         }
         if !view.hop_allowed(u, v, arc, u_is_source, v == dst) {
             continue;
         }
-        let w = view.arc_weight(u, arc);
+        let w = view.arc_weight(u, arc).expect("flat CSR");
         let nc = cost + w;
         if nc > cost_cap + 1e-9 {
             continue;
         }
-        let et = view.arc_type(arc);
-        let fwd = view.arc_forward(arc);
+        let et = view.arc_type(arc).expect("flat CSR");
+        let fwd = view.arc_forward(arc).expect("flat CSR");
         nodes.push(v);
         hops.push((et, fwd));
         if v == dst {
@@ -289,7 +298,10 @@ fn out_of_bounds_node_ids_never_panic() {
     assert!(nb.nodes.is_empty());
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal call passes explicit algorithmic parameters without wrapper allocation"
+)]
 fn brute_force_cycles_dfs(
     view: View<'_>,
     seed: NodeId,
@@ -312,14 +324,14 @@ fn brute_force_cycles_dfs(
     }
     let u_is_source = u == seed && depth == 0;
     for arc in view.arcs(u) {
-        let v = view.arc_target(arc);
+        let v = view.arc_target(arc).expect("flat CSR");
         if v == u {
             continue;
         }
         let next_depth = depth + 1;
         let closing = v == seed;
-        let et = view.arc_type(arc);
-        let fwd = view.arc_forward(arc);
+        let et = view.arc_type(arc).expect("flat CSR");
+        let fwd = view.arc_forward(arc).expect("flat CSR");
         if closing {
             if next_depth < min_hops {
                 continue;
@@ -333,7 +345,7 @@ fn brute_force_cycles_dfs(
         } else if next_depth >= max_hops || visited[v as usize] {
             continue;
         }
-        let nc = cost + view.arc_weight(u, arc);
+        let nc = cost + view.arc_weight(u, arc).expect("flat CSR");
         if nc > cost_cap + 1e-9 {
             continue;
         }
@@ -381,7 +393,7 @@ fn brute_force_ppr(view: View<'_>, seeds: &[NodeId], alpha: f64) -> Vec<f64> {
             continue;
         }
         for arc in view.arcs(u) {
-            let v = view.arc_target(arc);
+            let v = view.arc_target(arc).expect("flat CSR");
             if v != u && view.hop_allowed(u, v, arc, is_seed, false) {
                 nbrs.push(v as usize);
             }
@@ -437,7 +449,7 @@ fn brute_force_ppr(view: View<'_>, seeds: &[NodeId], alpha: f64) -> Vec<f64> {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn randomized_analytics_oracle_matches_reach_meet_cycles_and_ppr() {
     let mut rng = Rng(0xA11A_171C_5EED);
     let dirs = [Direction::Undirected, Direction::Outgoing, Direction::Incoming, Direction::Schema];
@@ -697,7 +709,7 @@ fn ppr_does_not_stall_on_high_indegree_dangling_sink_blocked_hub_or_masked_edges
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn randomized_oracle_matches_with_allowed_labels_across_all_directions() {
     let mut rng = Rng(0x1ABE_1FA5_7001);
     let dirs = [Direction::Undirected, Direction::Outgoing, Direction::Incoming, Direction::Schema];
@@ -867,7 +879,10 @@ fn randomized_oracle_matches_with_allowed_labels_across_all_directions() {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal call passes explicit algorithmic parameters without wrapper allocation"
+)]
 fn brute_force_temporal_dfs(
     view: View<'_>,
     dst: NodeId,
@@ -896,7 +911,7 @@ fn brute_force_temporal_dfs(
     let g = view.graph();
     let stage = hop_template.filter(|t| !t.is_empty()).map(|t| t.stages[depth as usize]);
     for arc in view.arcs(u) {
-        let v = g.arc_target(arc);
+        let v = g.arc_target(arc).expect("flat CSR");
         if visited[v as usize] {
             continue;
         }
@@ -907,7 +922,7 @@ fn brute_force_temporal_dfs(
         {
             continue;
         }
-        let et = g.arc_type(arc);
+        let et = g.arc_type(arc).expect("flat CSR");
         if let Some(st) = stage
             && !st.allows(et, g.label(v))
         {
@@ -920,12 +935,12 @@ fn brute_force_temporal_dfs(
         if !view.hop_allowed(u, v, arc, u_is_source, v == dst) {
             continue;
         }
-        let w = view.arc_weight(u, arc);
+        let w = view.arc_weight(u, arc).expect("flat CSR");
         let nc = cost + w;
         if nc > cost_cap + 1e-9 {
             continue;
         }
-        let fwd = g.arc_forward(arc);
+        let fwd = g.arc_forward(arc).expect("flat CSR");
         nodes.push(v);
         hops.push((et, fwd));
         if v == dst {
@@ -1214,7 +1229,7 @@ fn randomized_differential_hop_template_oracle_matches_shortest_and_k_shortest()
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn randomized_delta_overlay_replacement_and_predicate_oracle() {
     use rgraph_core::delta::{DeltaEdge, DeltaOverlay};
     use rgraph_core::hot_cols::{EdgePredicate, MISSING_AMOUNT, UNSET_NODE_CODE, UNSET_NODE_SCORE};
@@ -1471,7 +1486,7 @@ fn randomized_delta_overlay_replacement_and_predicate_oracle() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn randomized_endpoint_penalty_hop_rules_potential_and_sorted_csr_oracle() {
     let mut rng = Rng(0xE1D9_0E17_CAFE_BABEu64);
     let dirs = [Direction::Undirected, Direction::Outgoing, Direction::Incoming, Direction::Schema];
@@ -1678,7 +1693,7 @@ fn randomized_endpoint_penalty_hop_rules_potential_and_sorted_csr_oracle() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn randomized_profile_accelerator_oracle() {
     let mut rng = Rng(0xACC3_1E8A_7026);
     let dirs =

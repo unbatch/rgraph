@@ -1,6 +1,13 @@
 //! End-to-end tests for the native MCP server over both Streamable HTTP (`POST /mcp`)
 //! and the standalone stdio binary (`rgraph-mcp`).
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test harness helpers panic on setup and assertion failures"
+)]
+
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -131,7 +138,7 @@ fn build_investigation_snapshots(dir: &std::path::Path) -> (std::path::PathBuf, 
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn mcp_http_protocol_all_tools_acls_and_error_codes() {
     let dir = std::env::temp_dir().join(format!("rgraph_mcp_http_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

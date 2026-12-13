@@ -6,7 +6,9 @@
 //! ```
 
 use std::io::{self, BufRead, Read, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use rgraph_service::mcp::{self, McpContext, McpLimits};
 use rgraph_service::{AuditSink, Config, GraphConfig, State, StorageMode, is_valid_graph_name};
@@ -89,7 +91,7 @@ fn parse_csv_profiles(raw: &str) -> Vec<String> {
     out
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn parse_args(args: &[String]) -> Result<McpCli, String> {
     let args = normalize_args(args);
     let mut snapshot: Option<PathBuf> = None;
@@ -199,7 +201,7 @@ fn parse_args(args: &[String]) -> Result<McpCli, String> {
         return Err(format!("missing --snapshot <file.rgraph> or --graph <name=file.rgraph>\n\n{USAGE}"));
     };
 
-    let mut cfg = Config::new("127.0.0.1:0".parse().unwrap(), default_snap.clone(), Vec::new());
+    let mut cfg = Config::new(SocketAddr::from(([127, 0, 0, 1], 0)), default_snap.clone(), Vec::new());
     cfg.allow_anonymous = true;
     cfg.audit = AuditSink::Discard;
     cfg.default_graph = default_name;
@@ -282,46 +284,11 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
     Ok(LineRead::Line(buf))
 }
 
-fn main() -> io::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("rgraph-mcp {} ({})\n\n{USAGE}", rgraph_core::VERSION, rgraph_core::GIT_SHA);
-        return Ok(());
-    }
-    if args.iter().any(|a| a == "-V" || a == "--version") {
-        println!("rgraph-mcp {} ({})", rgraph_core::VERSION, rgraph_core::GIT_SHA);
-        return Ok(());
-    }
-
-    let cli = match parse_args(&args) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(2);
-        }
-    };
-
-    let state = match State::load(cli.config) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("startup error: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    eprintln!(
-        "rgraph-mcp {} ready over stdio ({} dataset{}, max_nodes={}, max_paths={})",
-        rgraph_core::VERSION,
-        state.graphs().len(),
-        if state.graphs().len() == 1 { "" } else { "s" },
-        cli.limits.max_nodes,
-        cli.limits.max_paths
-    );
-
+fn run_stdio_loop(state: &std::sync::Arc<State>, limits: McpLimits) -> io::Result<()> {
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("rgraph-mcp").enable_all().build()?;
 
-    let ctx = McpContext::unrestricted(cli.limits);
+    let ctx = McpContext::unrestricted(limits);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = io::BufReader::new(stdin.lock());
@@ -344,7 +311,7 @@ fn main() -> io::Result<()> {
                 };
                 let end = buf.iter().rposition(|b| !b.is_ascii_whitespace()).map_or(s, |p| p + 1);
                 let trimmed = &buf[s..end];
-                if let Some(resp) = runtime.block_on(mcp::handle_jsonrpc_bytes(&state, &ctx, trimmed)) {
+                if let Some(resp) = runtime.block_on(mcp::handle_jsonrpc_bytes(state, &ctx, trimmed)) {
                     let encoded = serde_json::to_string(&resp)
                         .map_err(|e| io::Error::other(format!("failed to serialize JSON-RPC response: {e}")))?;
                     writer.write_all(encoded.as_bytes())?;
@@ -356,6 +323,51 @@ fn main() -> io::Result<()> {
     }
 
     Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("rgraph-mcp {} ({})\n\n{USAGE}", rgraph_core::VERSION, rgraph_core::GIT_SHA);
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("rgraph-mcp {} ({})", rgraph_core::VERSION, rgraph_core::GIT_SHA);
+        return ExitCode::SUCCESS;
+    }
+
+    let cli = match parse_args(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let state = match State::load(cli.config) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("startup error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    eprintln!(
+        "rgraph-mcp {} ready over stdio ({} dataset{}, max_nodes={}, max_paths={})",
+        rgraph_core::VERSION,
+        state.graphs().len(),
+        if state.graphs().len() == 1 { "" } else { "s" },
+        cli.limits.max_nodes,
+        cli.limits.max_paths
+    );
+
+    match run_stdio_loop(&state, cli.limits) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("io error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

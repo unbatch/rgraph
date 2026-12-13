@@ -29,6 +29,10 @@ const CAP_EPS: f64 = 1e-9;
 /// Work counters for one `k`-shortest-paths query.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public stats struct reports four independent termination/limit flags"
+)]
 pub struct YenStats {
     pub spur_searches: u32,
     pub candidates: u32,
@@ -68,6 +72,7 @@ enum PathKey {
 /// Compute up to `k` cheapest simple paths from `source` to `target`.
 ///
 /// The borrowed [`Searcher`] arena is overwritten with the labels of the last spur search.
+#[expect(clippy::too_many_arguments, reason = "public Yen k-shortest-paths API exposes explicit query bounds")]
 pub fn run<F: HopFilter, P: PathFilter + ?Sized>(
     sc: &mut Searcher,
     gv: View<'_, F>,
@@ -83,6 +88,10 @@ pub fn run<F: HopFilter, P: PathFilter + ?Sized>(
 }
 
 /// [`run`] with cooperative cancellation via [`CancelToken`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public Yen k-shortest-paths API exposes explicit query bounds and cancel token"
+)]
 pub fn run_with_cancel<F: HopFilter, P: PathFilter + ?Sized>(
     sc: &mut Searcher,
     gv: View<'_, F>,
@@ -110,7 +119,10 @@ pub fn run_with_cancel<F: HopFilter, P: PathFilter + ?Sized>(
     run_rooted(sc, gv, path_filter, source, target, k, cost_cap, max_hops, max_candidates, cancel)
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Yen driver threads explicit query bounds without wrapper allocation"
+)]
 fn run_rooted<F: HopFilter, P: PathFilter + ?Sized>(
     sc: &mut Searcher,
     gv: View<'_, F>,
@@ -234,6 +246,10 @@ fn effective_cap(pool: &[Deviation], need: usize, cost_cap: f64, scratch: &mut V
     (*nth + CAP_EPS).min(cost_cap)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Yen deviation expansion threads scratch buffers without wrapper allocation"
+)]
 fn expand<F: HopFilter, P: PathFilter + ?Sized>(
     sc: &mut Searcher,
     gv: View<'_, F>,

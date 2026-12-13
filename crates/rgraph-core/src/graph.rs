@@ -122,6 +122,10 @@ pub trait HopFilter: Copy + Sync {
 
     /// Return `true` if traversing a [`DeltaOverlay`] edge from `u` to `v` is allowed.
     #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     fn allow_delta_hop(
         &self,
         _graph: &Graph,
@@ -511,7 +515,10 @@ impl Graph {
     ///
     /// Validates array lengths, offset bounds, and schema edge-type limits so corrupted external
     /// containers return [`std::io::ErrorKind::InvalidData`] instead of panicking.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal call passes explicit algorithmic parameters without wrapper allocation"
+    )]
     pub fn from_u32_regions(
         schema: &Schema,
         off: Region<u32>,
@@ -607,6 +614,10 @@ impl Graph {
 
     /// Assemble a graph from adaptive [`CsrOff`] and heap or memory-mapped [`Region`]s.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     pub(crate) fn from_csr_parts(
         schema: &Schema,
         off: CsrOff,
@@ -638,6 +649,10 @@ impl Graph {
     /// Assemble a graph from adaptive [`CsrOff`] and heap or memory-mapped [`Region`]s,
     /// including optional CSR-aligned and node-aligned hot columns.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     pub(crate) fn from_csr_parts_with_hot_cols(
         schema: &Schema,
         off: CsrOff,
@@ -673,7 +688,14 @@ impl Graph {
     /// and an optional `precomputed_min_explicit_weight` (skipping the `arc_weights` scan on
     /// trusted `VerifyMode::HeaderOnly` loads).
     #[must_use]
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     pub(crate) fn from_storage_parts(
         schema: &Schema,
         csr: CsrStorage,
@@ -1344,48 +1366,40 @@ impl Graph {
         }
     }
 
+    /// Target node of flat-CSR `arc`, or `None` on compressed CSR or out-of-bounds `arc`.
     #[must_use]
     #[inline]
-    pub fn arc_target(&self, arc: usize) -> NodeId {
+    pub fn arc_target(&self, arc: usize) -> Option<NodeId> {
         match &self.csr {
-            CsrStorage::Flat { adj, .. } => adj[arc],
-            CsrStorage::Compressed { .. } => {
-                panic!("direct random arc_target indexing is only supported on flat CSR")
-            }
+            CsrStorage::Flat { adj, .. } => adj.get(arc).copied(),
+            CsrStorage::Compressed { .. } => None,
         }
     }
 
+    /// Edge type ID of flat-CSR `arc`, or `None` on compressed CSR or out-of-bounds `arc`.
     #[must_use]
     #[inline]
-    pub fn arc_type(&self, arc: usize) -> EdgeTypeId {
+    pub fn arc_type(&self, arc: usize) -> Option<EdgeTypeId> {
         match &self.csr {
-            CsrStorage::Flat { etype, .. } => etype[arc] & TYPE_MASK,
-            CsrStorage::Compressed { .. } => {
-                panic!("direct random arc_type indexing is only supported on flat CSR")
-            }
+            CsrStorage::Flat { etype, .. } => etype.get(arc).map(|&code| code & TYPE_MASK),
+            CsrStorage::Compressed { .. } => None,
         }
     }
 
+    /// Forward-direction flag of flat-CSR `arc`, or `None` on compressed CSR or out-of-bounds `arc`.
     #[must_use]
     #[inline]
-    pub fn arc_forward(&self, arc: usize) -> bool {
+    pub fn arc_forward(&self, arc: usize) -> Option<bool> {
         match &self.csr {
-            CsrStorage::Flat { etype, .. } => etype[arc] & FORWARD != 0,
-            CsrStorage::Compressed { .. } => {
-                panic!("direct random arc_forward indexing is only supported on flat CSR")
-            }
+            CsrStorage::Flat { etype, .. } => etype.get(arc).map(|&code| code & FORWARD != 0),
+            CsrStorage::Compressed { .. } => None,
         }
     }
 
     #[must_use]
     #[inline]
     pub fn arc_explicit_weight(&self, arc: usize) -> Option<f32> {
-        if self.arc_weights.is_empty() {
-            None
-        } else {
-            let w = self.arc_weights[arc];
-            if w.is_nan() { None } else { Some(w) }
-        }
+        self.arc_weights.get(arc).copied().filter(|w| !w.is_nan())
     }
 
     /// Returns `true` if the CSR-aligned `CsrArcTimestamps` column is present.
@@ -1416,50 +1430,40 @@ impl Graph {
         !self.node_hot_scores.is_empty()
     }
 
-    /// Hot CSR-aligned timestamp (`i64`) for `arc`, or `None` when absent or `MISSING_TIMESTAMP`.
+    /// Hot CSR-aligned timestamp (`i64`) for `arc`, or `None` when absent, `MISSING_TIMESTAMP`,
+    /// or out of bounds.
     #[must_use]
     #[inline]
     pub fn arc_timestamp(&self, arc: usize) -> Option<i64> {
-        if self.arc_timestamps.is_empty() {
-            None
-        } else {
-            let ts = self.arc_timestamps[arc];
-            if ts == MISSING_TIMESTAMP { None } else { Some(ts) }
-        }
+        self.arc_timestamps.get(arc).copied().filter(|&ts| ts != MISSING_TIMESTAMP)
     }
 
-    /// Hot CSR-aligned amount (`f64`) for `arc`, or `None` when absent or `NaN`.
+    /// Hot CSR-aligned amount (`f64`) for `arc`, or `None` when absent, `NaN`, or out of bounds.
     #[must_use]
     #[inline]
     pub fn arc_amount(&self, arc: usize) -> Option<f64> {
-        if self.arc_amounts.is_empty() {
-            None
-        } else {
-            let amt = self.arc_amounts[arc];
-            if amt.is_nan() { None } else { Some(amt) }
-        }
+        self.arc_amounts.get(arc).copied().filter(|amt| !amt.is_nan())
     }
 
-    /// Hot node-aligned category/jurisdiction code (`0` = unset).
+    /// Hot node-aligned category/jurisdiction code (`0` = unset or out of bounds).
     #[must_use]
     #[inline]
     pub fn node_hot_code(&self, v: NodeId) -> u32 {
-        if self.node_hot_codes.is_empty() { UNSET_NODE_CODE } else { self.node_hot_codes[v as usize] }
+        self.node_hot_codes.get(v as usize).copied().unwrap_or(UNSET_NODE_CODE)
     }
 
-    /// Hot node-aligned risk/hot score (`None` when absent or `NaN`).
+    /// Hot node-aligned risk/hot score (`None` when absent, `NaN`, or out of bounds).
     #[must_use]
     #[inline]
     pub fn node_hot_score(&self, v: NodeId) -> Option<f32> {
-        if self.node_hot_scores.is_empty() {
-            None
-        } else {
-            let s = self.node_hot_scores[v as usize];
-            if s.is_nan() { None } else { Some(s) }
-        }
+        self.node_hot_scores.get(v as usize).copied().filter(|s| !s.is_nan())
     }
 
     /// Attach or clear CSR-aligned arc timestamps (`arc_count` entries, or empty to clear).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `timestamps` is non-empty and its length does not equal `self.arc_count()`.
     pub fn set_arc_timestamps(&mut self, timestamps: Vec<i64>) {
         assert!(
             timestamps.is_empty() || timestamps.len() == self.arc_count(),
@@ -1469,6 +1473,10 @@ impl Graph {
     }
 
     /// Attach or clear CSR-aligned arc amounts (`arc_count` entries, or empty to clear).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `amounts` is non-empty and its length does not equal `self.arc_count()`.
     pub fn set_arc_amounts(&mut self, amounts: Vec<f64>) {
         assert!(
             amounts.is_empty() || amounts.len() == self.arc_count(),
@@ -1478,6 +1486,10 @@ impl Graph {
     }
 
     /// Attach or clear node-aligned hot codes (`node_count` entries, or empty to clear).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `codes` is non-empty and its length does not equal `self.node_count()`.
     pub fn set_node_hot_codes(&mut self, codes: Vec<u32>) {
         assert!(
             codes.is_empty() || codes.len() == self.node_count(),
@@ -1487,6 +1499,10 @@ impl Graph {
     }
 
     /// Attach or clear node-aligned hot scores (`node_count` entries, or empty to clear).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `scores` is non-empty and its length does not equal `self.node_count()`.
     pub fn set_node_hot_scores(&mut self, scores: Vec<f32>) {
         assert!(
             scores.is_empty() || scores.len() == self.node_count(),
@@ -1676,18 +1692,21 @@ impl Graph {
         }
     }
 
-    /// Effective traversal weight of `arc` starting from `u`.
+    /// Effective traversal weight of flat-CSR `arc` starting from `u`, or `None` on compressed CSR
+    /// or out-of-bounds `arc`.
     ///
     /// `weight(u -> v) = base + hop_penalty(u, v, t, is_fwd) + (edge_type + 1) * tie_break_eps`
     /// where `base` is the explicit per-arc weight if present, else the schema's base weight.
     #[must_use]
     #[inline]
-    pub fn arc_weight(&self, u: NodeId, arc: usize) -> f64 {
+    pub fn arc_weight(&self, u: NodeId, arc: usize) -> Option<f64> {
         match &self.csr {
-            CsrStorage::Flat { adj, etype, .. } => self.arc_weight_decoded(u, adj[arc], etype[arc], arc),
-            CsrStorage::Compressed { .. } => {
-                panic!("direct random arc_weight indexing is only supported on flat CSR")
+            CsrStorage::Flat { adj, etype, .. } => {
+                let &v = adj.get(arc)?;
+                let &code = etype.get(arc)?;
+                Some(self.arc_weight_decoded(u, v, code, arc))
             }
+            CsrStorage::Compressed { .. } => None,
         }
     }
 
@@ -1888,7 +1907,6 @@ impl Graph {
     }
 
     /// Raw node-aligned slices and arc weights for snapshot packing.
-    #[allow(clippy::type_complexity)]
     pub(crate) fn raw_node_and_weight_parts(&self) -> (&[f32], &[u32], &[u8], &[f32]) {
         (&self.arc_weights, &self.degree, &self.label, &self.penalty)
     }
@@ -1908,7 +1926,6 @@ impl Graph {
     }
 
     /// Raw optional hot-column slices for snapshot packing.
-    #[allow(clippy::type_complexity)]
     pub(crate) fn raw_hot_parts(&self) -> (&[i64], &[f64], &[u32], &[f32]) {
         (&self.arc_timestamps, &self.arc_amounts, &self.node_hot_codes, &self.node_hot_scores)
     }
@@ -2183,19 +2200,19 @@ impl<'a, F: HopFilter> View<'a, F> {
 
     #[must_use]
     #[inline]
-    pub fn arc_target(&self, arc: usize) -> NodeId {
+    pub fn arc_target(&self, arc: usize) -> Option<NodeId> {
         self.g.arc_target(arc)
     }
 
     #[must_use]
     #[inline]
-    pub fn arc_type(&self, arc: usize) -> EdgeTypeId {
+    pub fn arc_type(&self, arc: usize) -> Option<EdgeTypeId> {
         self.g.arc_type(arc)
     }
 
     #[must_use]
     #[inline]
-    pub fn arc_forward(&self, arc: usize) -> bool {
+    pub fn arc_forward(&self, arc: usize) -> Option<bool> {
         self.g.arc_forward(arc)
     }
 
@@ -2239,6 +2256,10 @@ impl<'a, F: HopFilter> View<'a, F> {
     /// `code_allowed` has already been verified by the caller (used inside tight search loops).
     #[must_use]
     #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     pub(crate) fn hop_rules_and_filter_allowed(
         &self,
         u: NodeId,
@@ -2295,12 +2316,17 @@ impl<'a, F: HopFilter> View<'a, F> {
 
     /// Enforce per-hop mass-context-node rules and custom [`HopFilter`] on a candidate hop `u -> v`.
     ///
+    /// Returns `false` on compressed CSR or out-of-bounds `arc`.
+    ///
     /// - `u_is_source`: `true` if `u` is the query source.
     /// - `v_is_terminal`: `true` if `v` may terminate the path.
     #[must_use]
     #[inline]
     pub fn hop_allowed(&self, u: NodeId, v: NodeId, arc: usize, u_is_source: bool, v_is_terminal: bool) -> bool {
-        self.hop_allowed_decoded(u, v, self.g.raw_etype()[arc], arc, u_is_source, v_is_terminal)
+        let Some(&code) = self.g.raw_etype().get(arc) else {
+            return false;
+        };
+        self.hop_allowed_decoded(u, v, code, arc, u_is_source, v_is_terminal)
     }
 
     /// Check whether node `v` passes label and node-level [`HopFilter`] predicates for weakly
@@ -2443,13 +2469,16 @@ impl<'a, F: HopFilter> View<'a, F> {
         u_is_source: bool,
         v_is_terminal: bool,
     ) -> bool {
-        self.hop_allowed_reverse_decoded(v, u, self.g.raw_etype()[arc_vu], arc_vu, u_is_source, v_is_terminal)
+        let Some(&code) = self.g.raw_etype().get(arc_vu) else {
+            return false;
+        };
+        self.hop_allowed_reverse_decoded(v, u, code, arc_vu, u_is_source, v_is_terminal)
     }
 
-    /// Effective weight of `arc` from `u`.
+    /// Effective weight of flat-CSR `arc` from `u`, or `None` on compressed CSR or out-of-bounds `arc`.
     #[must_use]
     #[inline]
-    pub fn arc_weight(&self, u: NodeId, arc: usize) -> f64 {
+    pub fn arc_weight(&self, u: NodeId, arc: usize) -> Option<f64> {
         self.g.arc_weight(u, arc)
     }
 
@@ -2493,11 +2522,14 @@ impl<'a, F: HopFilter> View<'a, F> {
     }
 
     /// Compute the weight of the **reverse** traversal (walking `v -> u` when stored arc is `u -> v`),
-    /// needed by reverse A* potential on directed/asymmetric graphs.
+    /// needed by reverse A* potential on directed/asymmetric graphs, or `None` on compressed CSR or
+    /// out-of-bounds `arc`.
     #[must_use]
     #[inline]
-    pub fn reverse_arc_weight(&self, u: NodeId, arc: usize) -> f64 {
-        self.reverse_arc_weight_decoded(u, self.g.raw_adj()[arc], self.g.raw_etype()[arc], arc)
+    pub fn reverse_arc_weight(&self, u: NodeId, arc: usize) -> Option<f64> {
+        let &v = self.g.raw_adj().get(arc)?;
+        let &code = self.g.raw_etype().get(arc)?;
+        Some(self.reverse_arc_weight_decoded(u, v, code, arc))
     }
 
     /// Check whether a [`DeltaArc`] leaving `u` is permitted by this view's edge mask, direction,
@@ -2635,8 +2667,20 @@ pub fn build_csr(
 
 /// Helper to build a CSR [`Graph`] with optional CSR-aligned edge timestamps/amounts and
 /// node-aligned hot codes/scores, keeping sorted CSR rows strictly aligned across all arc arrays.
+///
+/// # Panics
+///
+/// Panics if `labels.len() != node_count`, if any optional per-edge or per-node hot column length
+/// does not match `edges.len()` / `node_count`, or if any explicit edge weight is non-finite or `<= 0.0`.
 #[must_use]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "CSR construction keeps row counting, scatter, and lockstep column sorting together"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
 pub fn build_csr_with_hot_cols(
     schema: &Schema,
     node_count: usize,
@@ -2716,13 +2760,13 @@ pub fn build_csr_with_hot_cols(
             arc_weights[pu] = val;
             arc_weights[pv] = val;
         }
-        if has_any_ts {
-            let val = edge_timestamps.unwrap()[edge_idx];
+        if has_any_ts && let Some(ts) = edge_timestamps {
+            let val = ts[edge_idx];
             arc_timestamps[pu] = val;
             arc_timestamps[pv] = val;
         }
-        if has_any_amt {
-            let val = edge_amounts.unwrap()[edge_idx];
+        if has_any_amt && let Some(amts) = edge_amounts {
+            let val = amts[edge_idx];
             let clean = if val.is_finite() { val } else { MISSING_AMOUNT };
             arc_amounts[pu] = clean;
             arc_amounts[pv] = clean;
@@ -2763,7 +2807,7 @@ pub fn build_csr_with_hot_cols(
     )
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn sort_csr_rows(
     off: &[ArcId],
     adj: &mut [NodeId],
@@ -2894,8 +2938,22 @@ enum ArcColBuf {
 /// Build a CSR [`Graph`] with both standard hot columns and arbitrary extensible `RGRAPH01`
 /// named typed hot columns (node-aligned and/or edge/arc-aligned), keeping all arc-aligned
 /// named columns strictly permuted in lockstep with sorted CSR rows.
+///
+/// # Panics
+///
+/// Panics if `labels.len() != node_count`, if any optional or named column length does not match
+/// `edges.len()` / `node_count`, if any named column name is blank or duplicated, or if any
+/// explicit edge weight is non-finite or `<= 0.0`.
 #[must_use]
-#[allow(clippy::too_many_lines, clippy::similar_names)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "CSR construction keeps row counting, scatter, and lockstep sorting of standard and named columns together"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
 pub fn build_csr_with_named_hot_cols(
     schema: &Schema,
     node_count: usize,
@@ -2922,7 +2980,8 @@ pub fn build_csr_with_named_hot_cols(
             node_scores,
         );
         for col in named_node_cols {
-            g.add_named_hot_col(col).expect("valid named node hot column");
+            let res = g.add_named_hot_col(col);
+            assert!(res.is_ok(), "valid named node hot column: {res:?}");
         }
         return g;
     }
@@ -3002,13 +3061,13 @@ pub fn build_csr_with_named_hot_cols(
             arc_weights[pu] = val;
             arc_weights[pv] = val;
         }
-        if has_any_ts {
-            let val = edge_timestamps.unwrap()[edge_idx];
+        if has_any_ts && let Some(ts) = edge_timestamps {
+            let val = ts[edge_idx];
             arc_timestamps[pu] = val;
             arc_timestamps[pv] = val;
         }
-        if has_any_amt {
-            let val = edge_amounts.unwrap()[edge_idx];
+        if has_any_amt && let Some(amts) = edge_amounts {
+            let val = amts[edge_idx];
             let clean = if val.is_finite() { val } else { MISSING_AMOUNT };
             arc_amounts[pu] = clean;
             arc_amounts[pv] = clean;
@@ -3166,10 +3225,12 @@ pub fn build_csr_with_named_hot_cols(
             ArcColBuf::F32(name, v) => NamedHotCol { name, scope: HotColScope::Arc, data: HotColData::F32(v.into()) },
             ArcColBuf::F64(name, v) => NamedHotCol { name, scope: HotColScope::Arc, data: HotColData::F64(v.into()) },
         };
-        g.add_named_hot_col(named).expect("valid named arc hot column");
+        let res = g.add_named_hot_col(named);
+        assert!(res.is_ok(), "valid named arc hot column: {res:?}");
     }
     for col in named_node_cols {
-        g.add_named_hot_col(col).expect("valid named node hot column");
+        let res = g.add_named_hot_col(col);
+        assert!(res.is_ok(), "valid named node hot column: {res:?}");
     }
     g
 }
@@ -3211,7 +3272,7 @@ mod tests {
         // Verify `arcs_of_code` slices exact ranges and preserves explicit weights.
         let fwd_e0 = g.arcs_of_code(0, arc_code(e0, true));
         assert_eq!(fwd_e0.len(), 3);
-        let targets: Vec<NodeId> = fwd_e0.clone().map(|a| g.arc_target(a)).collect();
+        let targets: Vec<NodeId> = fwd_e0.clone().map(|a| g.arc_target(a).unwrap()).collect();
         assert_eq!(targets, vec![1, 2, 2]);
         assert_eq!(g.arc_explicit_weight(fwd_e0.start), None);
         let mut w_for_2 = vec![g.arc_explicit_weight(fwd_e0.start + 1), g.arc_explicit_weight(fwd_e0.start + 2)];
@@ -3220,7 +3281,7 @@ mod tests {
 
         let rev_e1 = g.arcs_of_code(0, arc_code(e1, false));
         assert_eq!(rev_e1.len(), 1);
-        assert_eq!(g.arc_target(rev_e1.start), 3);
+        assert_eq!(g.arc_target(rev_e1.start), Some(3));
         assert_eq!(g.arc_explicit_weight(rev_e1.start), Some(1.3));
 
         // Empty code returns empty range.
@@ -3276,34 +3337,37 @@ mod tests {
         // DEF (unpen -> unpen): penalty = 0.0
         let a_def_fwd = g.find_arc_exact(0, 1, e_def, true).unwrap();
         let a_def_rev = g.find_arc_exact(1, 0, e_def, false).unwrap();
-        assert!((g.arc_weight(0, a_def_fwd) - 1.0).abs() < 1e-9);
-        assert!((g.arc_weight(1, a_def_rev) - 1.0).abs() < 1e-9);
+        assert!((g.arc_weight(0, a_def_fwd).unwrap() - 1.0).abs() < 1e-9);
+        assert!((g.arc_weight(1, a_def_rev).unwrap() - 1.0).abs() < 1e-9);
 
         // TGT (0 -> 1, stored target is 1 with deg=5000): both directions incur p5000!
         let a_tgt_fwd = g.find_arc_exact(0, 1, e_tgt, true).unwrap();
         let a_tgt_rev = g.find_arc_exact(1, 0, e_tgt, false).unwrap();
         let view = g.view(schema.all_edge_types_mask(), 100_000, Direction::Undirected);
-        assert!((g.arc_weight(0, a_tgt_fwd) - (2.0 + f64::from(p5000))).abs() < 1e-6);
-        assert!((g.arc_weight(1, a_tgt_rev) - (2.0 + f64::from(p5000))).abs() < 1e-6);
-        assert!((view.reverse_arc_weight(0, a_tgt_fwd) - (2.0 + f64::from(p5000))).abs() < 1e-6);
-        assert!((view.reverse_arc_weight(1, a_tgt_rev) - (2.0 + f64::from(p5000))).abs() < 1e-6);
+        assert!((g.arc_weight(0, a_tgt_fwd).unwrap() - (2.0 + f64::from(p5000))).abs() < 1e-6);
+        assert!((g.arc_weight(1, a_tgt_rev).unwrap() - (2.0 + f64::from(p5000))).abs() < 1e-6);
+        assert!((view.reverse_arc_weight(0, a_tgt_fwd).unwrap() - (2.0 + f64::from(p5000))).abs() < 1e-6);
+        assert!((view.reverse_arc_weight(1, a_tgt_rev).unwrap() - (2.0 + f64::from(p5000))).abs() < 1e-6);
 
         // TGT (1 -> 2, stored target is 2 [pen_lbl, deg=100], source 1 is unpen [deg=5000]):
         // Only stored target (2) is penalized, NOT source (1)!
         let second_tgt_fwd = g.find_arc_exact(1, 2, e_tgt, true).unwrap();
         let second_tgt_rev = g.find_arc_exact(2, 1, e_tgt, false).unwrap();
-        assert!((g.arc_weight(1, second_tgt_fwd) - (2.0 + f64::from(p100))).abs() < 1e-6);
-        assert!((g.arc_weight(2, second_tgt_rev) - (2.0 + f64::from(p100))).abs() < 1e-6);
+        assert!((g.arc_weight(1, second_tgt_fwd).unwrap() - (2.0 + f64::from(p100))).abs() < 1e-6);
+        assert!((g.arc_weight(2, second_tgt_rev).unwrap() - (2.0 + f64::from(p100))).abs() < 1e-6);
 
         // BOTH (0 -> 1): max(p10, p5000) = p5000.
         let a_both_fwd = g.find_arc_exact(0, 1, e_both, true).unwrap();
         let a_both_rev = g.find_arc_exact(1, 0, e_both, false).unwrap();
-        assert!((g.arc_weight(0, a_both_fwd) - (3.0 + f64::from(p5000))).abs() < 1e-6);
-        assert!((g.arc_weight(1, a_both_rev) - (3.0 + f64::from(p5000))).abs() < 1e-6);
+        assert!((g.arc_weight(0, a_both_fwd).unwrap() - (3.0 + f64::from(p5000))).abs() < 1e-6);
+        assert!((g.arc_weight(1, a_both_rev).unwrap() - (3.0 + f64::from(p5000))).abs() < 1e-6);
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
     fn from_u32_regions_zero_copy_and_validation() {
         let mut schema = Schema::new(0.5);
         let l = schema.add_label("N", false).unwrap();
@@ -3455,5 +3519,60 @@ mod tests {
         let asym_view = g.view(s.all_edge_types_mask(), 100, Direction::Undirected).with_filter(AsymBlockPair(0, 1));
         assert!(!asym_view.is_reversible());
         assert!(!asym_view.hop_allowed_reverse(1, 0, arc_10, true, false));
+    }
+
+    #[test]
+    fn random_arc_accessors_return_none_on_compressed_and_oob() {
+        let mut s = Schema::new(0.0);
+        let l = s.add_label("N", false).unwrap();
+        let e = s.add_edge_type("E", 1.0, false).unwrap();
+        let flat = build_csr(&s, 2, vec![l; 2], &[(0, 1, e, None)], None);
+        assert_eq!(flat.arc_target(0), Some(1));
+        assert_eq!(flat.arc_type(0), Some(e));
+        assert_eq!(flat.arc_forward(0), Some(true));
+        assert!(flat.arc_weight(0, 0).is_some());
+        assert_eq!(flat.arc_target(99), None);
+        assert_eq!(flat.arc_type(99), None);
+        assert_eq!(flat.arc_forward(99), None);
+        assert_eq!(flat.arc_weight(0, 99), None);
+
+        let flat_view = flat.view(s.all_edge_types_mask(), 100, Direction::Undirected);
+        assert!(flat_view.reverse_arc_weight(0, 0).is_some());
+        assert_eq!(flat_view.reverse_arc_weight(0, 99), None);
+        assert!(!flat_view.hop_allowed(0, 1, 99, true, true));
+        assert!(!flat_view.hop_allowed_reverse(1, 0, 99, true, true));
+        assert_eq!(flat.arc_explicit_weight(99), None);
+        assert_eq!(flat.arc_timestamp(99), None);
+        assert_eq!(flat.arc_amount(99), None);
+        assert_eq!(flat.node_hot_code(99), UNSET_NODE_CODE);
+        assert_eq!(flat.node_hot_score(99), None);
+
+        let comp = Graph::from_storage_parts(
+            &s,
+            CsrStorage::Compressed {
+                byte_off: CsrOff::from_u64_vec(vec![0, 0, 0]),
+                data: Region::default(),
+                arc_off: None,
+                arc_count: 0,
+            },
+            Region::default(),
+            Region::default(),
+            Region::default(),
+            Region::default(),
+            vec![l; 2].into(),
+            Region::default(),
+            Region::default(),
+            Region::default(),
+            true,
+            None,
+        );
+        let comp_view = comp.view(s.all_edge_types_mask(), 100, Direction::Undirected);
+        assert_eq!(comp.arc_target(0), None);
+        assert_eq!(comp.arc_type(0), None);
+        assert_eq!(comp.arc_forward(0), None);
+        assert_eq!(comp.arc_weight(0, 0), None);
+        assert_eq!(comp_view.reverse_arc_weight(0, 0), None);
+        assert!(!comp_view.hop_allowed(0, 1, 0, true, true));
+        assert!(!comp_view.hop_allowed_reverse(1, 0, 0, true, true));
     }
 }

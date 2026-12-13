@@ -369,6 +369,10 @@ fn cmp_paths(a: &Path, b: &Path) -> Ordering {
 
 /// Find the exact cheapest hop-constrained simple path from `source` to `target` satisfying
 /// optional [`TemporalBounds`] and optional [`HopTemplate`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
 pub fn shortest_path<F: HopFilter>(
     gv: View<'_, F>,
     source: NodeId,
@@ -449,6 +453,10 @@ pub fn shortest_path<F: HopFilter>(
 
 /// Find up to `k` cheapest simple paths from `source` to `target` satisfying optional
 /// [`TemporalBounds`], optional [`HopTemplate`], and [`PathFilter`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
 pub fn k_shortest_paths<F: HopFilter, P: PathFilter + ?Sized>(
     gv: View<'_, F>,
     path_filter: &P,
@@ -524,6 +532,10 @@ fn can_use_pareto_dp(temporal: TemporalBounds, hop_template: Option<&HopTemplate
 /// Collect legal outgoing transitions `(v, edge_type, forward, weight, ts)` from `u`,
 /// honoring `View` rules, `HopFilter`, optional `HopStage`, and `TemporalBounds`.
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
 fn for_each_edge<F: HopFilter>(
     gv: View<'_, F>,
     u: NodeId,
@@ -610,7 +622,10 @@ fn pareto_insert(frontier: &mut Vec<(f64, i64, u32)>, cost: f64, ts_key: i64, la
 
 /// Exact Pareto-minimal `(cost, last_ts)` Bellman-Ford over `(node, round)` for monotonic /
 /// non-negative `min_gap` temporal shortest paths.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal call passes explicit algorithmic parameters without wrapper allocation"
+)]
 fn pareto_shortest_path_masked<F: HopFilter>(
     gv: View<'_, F>,
     source: NodeId,
@@ -640,7 +655,11 @@ fn pareto_shortest_path_masked<F: HopFilter>(
     )
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "hot-path algorithm keeps state and parameters flat to avoid indirection"
+)]
 fn pareto_shortest_path_masked_with_cap<F: HopFilter>(
     gv: View<'_, F>,
     source: NodeId,
@@ -930,7 +949,11 @@ fn pop_cheapest_dev(pool: &mut Vec<TemporalDeviation>) -> TemporalDeviation {
 }
 
 /// Chronological Yen's `k`-shortest simple paths backed by Pareto-minimal `(cost, last_ts)` spur searches.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
 fn temporal_yen_pareto<F: HopFilter, P: PathFilter + ?Sized>(
     gv: View<'_, F>,
     path_filter: &P,
@@ -1129,7 +1152,10 @@ type StageEdge = (NodeId, EdgeTypeId, bool, f64, Option<i64>);
 
 /// Exact forward/backward stage-DAG lower bound + best-first A* simple-path extraction for
 /// `max_gap` temporal windows, negative gaps, and [`HopTemplate`] queries.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal call passes explicit algorithmic parameters without wrapper allocation"
+)]
 fn guided_astar_k_paths<F: HopFilter, P: PathFilter + ?Sized>(
     gv: View<'_, F>,
     path_filter: &P,
@@ -1159,7 +1185,11 @@ fn guided_astar_k_paths<F: HopFilter, P: PathFilter + ?Sized>(
     )
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "hot-path algorithm keeps state and parameters flat to avoid indirection"
+)]
 fn guided_astar_k_paths_with_cap<F: HopFilter, P: PathFilter + ?Sized>(
     gv: View<'_, F>,
     path_filter: &P,

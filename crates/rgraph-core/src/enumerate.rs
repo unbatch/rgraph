@@ -303,7 +303,11 @@ pub fn enumerate_with_cancel<F: HopFilter, P: PathFilter + ?Sized>(
     out
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
 fn run_shortest<F: HopFilter, P: PathFilter + ?Sized>(
     gv: View<'_, F>,
     path_filter: &P,
@@ -466,7 +470,11 @@ impl Ord for DagState {
 
 /// Build an acyclic layered graph of states `(node, step)` for paths of exact length `len`
 /// and extract simple paths in non-decreasing cost order via best-first search over the DAG.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
 fn enumerate_exact_length<F: HopFilter, P: PathFilter + ?Sized>(
     gv: View<'_, F>,
     path_filter: &P,
@@ -653,7 +661,9 @@ fn enumerate_exact_length<F: HopFilter, P: PathFilter + ?Sized>(
             }
             continue;
         }
-        let u = *st.nodes.last().unwrap();
+        let Some(&u) = st.nodes.last() else {
+            continue;
+        };
         let Some(edges) = adj_layer[step].get(&u) else {
             continue;
         };
@@ -740,7 +750,10 @@ fn build_target_adj<F: HopFilter>(
     Some(map)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal call passes explicit algorithmic parameters without wrapper allocation"
+)]
 fn run_pattern<F: HopFilter, P: PathFilter + ?Sized>(
     gv: View<'_, F>,
     path_filter: &P,
@@ -811,7 +824,11 @@ fn run_pattern<F: HopFilter, P: PathFilter + ?Sized>(
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "hot-path algorithm keeps state and parameters flat to avoid indirection"
+)]
 fn dfs_pattern<F: HopFilter, P: PathFilter + ?Sized>(
     gv: View<'_, F>,
     path_filter: &P,
@@ -829,7 +846,9 @@ fn dfs_pattern<F: HopFilter, P: PathFilter + ?Sized>(
     out: &mut Enumerated,
 ) {
     let depth = hops.len() as u8;
-    let u = *nodes.last().unwrap();
+    let Some(&u) = nodes.last() else {
+        return;
+    };
     if depth >= max_hops {
         return;
     }

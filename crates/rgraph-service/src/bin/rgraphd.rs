@@ -7,6 +7,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Duration;
 
 use rgraph_service::{Config, GraphConfig, ReloadStrategy, State, StorageMode, bind, is_valid_graph_name, serve};
@@ -103,7 +104,7 @@ fn configure() -> Result<Config, String> {
     configure_from(&args, |key| std::env::var(key).ok())
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn configure_from<F>(args: &[String], env: F) -> Result<Config, String>
 where
     F: Fn(&str) -> Option<String>,
@@ -302,7 +303,7 @@ where
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         Config::from_toml(&text).map_err(|e| format!("{}: {e}", path.display()))?
     } else {
-        let bind_addr = bind_override.unwrap_or_else(|| "127.0.0.1:8080".parse().unwrap());
+        let bind_addr = bind_override.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8080)));
         let (default_name, default_snap) = if let Some(ref snap) = snapshot_override {
             ("default".to_string(), snap.clone())
         } else if let Some((first_name, first_path)) = cli_graphs.first() {
@@ -471,22 +472,22 @@ where
     Ok(cfg)
 }
 
-fn main() -> std::io::Result<()> {
+fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
         println!("rgraphd {} ({})\n\n{USAGE}", rgraph_core::VERSION, rgraph_core::GIT_SHA);
-        return Ok(());
+        return ExitCode::SUCCESS;
     }
     if raw_args.iter().any(|a| a == "-V" || a == "--version") {
         println!("rgraphd {} ({})", rgraph_core::VERSION, rgraph_core::GIT_SHA);
-        return Ok(());
+        return ExitCode::SUCCESS;
     }
 
     let config = match configure() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {e}");
-            std::process::exit(2);
+            return ExitCode::from(2);
         }
     };
 
@@ -495,22 +496,29 @@ fn main() -> std::io::Result<()> {
         .saturating_add(config.effective_dense_permits())
         .saturating_mul(2)
         .saturating_add(8);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(blocking_threads)
         .thread_name("rgraphd")
         .enable_all()
-        .build()?;
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("runtime error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let state = match State::load(config) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("startup error: {e}");
-            std::process::exit(1);
+            return ExitCode::FAILURE;
         }
     };
 
-    runtime.block_on(async move {
+    let res = runtime.block_on(async move {
         let listener = bind(&state).await?;
         let addr = listener.local_addr()?;
         let graph_count = state.graphs().len();
@@ -525,7 +533,14 @@ fn main() -> std::io::Result<()> {
             state.arenas.dense_total()
         );
         serve(state, listener).await
-    })
+    });
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("server error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

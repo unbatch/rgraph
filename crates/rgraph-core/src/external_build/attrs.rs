@@ -117,7 +117,10 @@ impl ChunkedStringDictBuilder {
 
     /// Merge all spilled chunks into globally deduplicated `blob_path` and `off_path` files
     /// using multi-pass bounded-fan-in merging (`<= MAX_MERGE_FANIN` open files at once).
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
     pub fn finish(
         mut self,
         blob_path: PathBuf,
@@ -278,9 +281,12 @@ fn read_dict_entry<R: Read>(r: &mut R) -> io::Result<Option<(String, u32, u32)>>
         }
         read += n;
     }
-    let len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
-    let orig_run = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-    let orig_local = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    let len = crate::bin_read::read_u32_le(&hdr, 0)
+        .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "truncated dict spill run"))? as usize;
+    let orig_run = crate::bin_read::read_u32_le(&hdr, 4)
+        .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "truncated dict spill run"))?;
+    let orig_local = crate::bin_read::read_u32_le(&hdr, 8)
+        .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "truncated dict spill run"))?;
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
     let s = String::from_utf8(buf).map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid UTF-8 in dict run"))?;
@@ -394,12 +400,13 @@ impl ResolvedNodeAttrRow {
             }
             read += n;
         }
+        let eof = || io::Error::new(ErrorKind::UnexpectedEof, "truncated node attr run");
         Ok(Some(Self {
-            node: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
-            name_id: u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+            node: crate::bin_read::read_u32_le(&buf, 0).ok_or_else(eof)?,
+            name_id: crate::bin_read::read_u32_le(&buf, 4).ok_or_else(eof)?,
             tag: buf[8],
-            val: u64::from_le_bytes(buf[9..17].try_into().unwrap()),
-            seq: u64::from_le_bytes(buf[17..25].try_into().unwrap()),
+            val: crate::bin_read::read_u64_le(&buf, 9).ok_or_else(eof)?,
+            seq: crate::bin_read::read_u64_le(&buf, 17).ok_or_else(eof)?,
         }))
     }
 }
@@ -445,7 +452,7 @@ impl ExternalNodeAttrsBuilder {
                 let r = self.dict.intern(s)?;
                 (ValueTag::String as u8, (u64::from(r.run_id) << 32) | u64::from(r.local_id))
             }
-            AttrValue::Int(i) => (ValueTag::Int as u8, *i as u64),
+            AttrValue::Int(i) => (ValueTag::Int as u8, i.cast_unsigned()),
             AttrValue::Float(f) => (ValueTag::Float as u8, f.to_bits()),
             AttrValue::Bool(b) => (ValueTag::Bool as u8, u64::from(*b)),
         };
@@ -480,7 +487,11 @@ impl ExternalNodeAttrsBuilder {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::type_complexity,
+        reason = "external sort-merge routine keeps staged section types inline"
+    )]
     pub(super) fn finish(
         mut self,
         algo: ChecksumAlgo,
@@ -515,7 +526,8 @@ impl ExternalNodeAttrsBuilder {
                 if got != rec.len() {
                     return Err(io::Error::new(ErrorKind::UnexpectedEof, "truncated raw node attr run"));
                 }
-                let raw_node = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+                let eof = || io::Error::new(ErrorKind::UnexpectedEof, "truncated raw node attr run");
+                let raw_node = crate::bin_read::read_u32_le(&rec, 0).ok_or_else(eof)?;
                 let mapped_node = match node_remap {
                     Some(map) => match map.remap(raw_node) {
                         Some(nid) => nid,
@@ -526,12 +538,12 @@ impl ExternalNodeAttrsBuilder {
                 let raw = RawNodeAttrRow {
                     node: mapped_node,
                     name_ref: ChunkedStrRef {
-                        run_id: u32::from_le_bytes(rec[4..8].try_into().unwrap()),
-                        local_id: u32::from_le_bytes(rec[8..12].try_into().unwrap()),
+                        run_id: crate::bin_read::read_u32_le(&rec, 4).ok_or_else(eof)?,
+                        local_id: crate::bin_read::read_u32_le(&rec, 8).ok_or_else(eof)?,
                     },
                     tag: rec[12],
-                    raw_val: u64::from_le_bytes(rec[13..21].try_into().unwrap()),
-                    seq: u64::from_le_bytes(rec[21..29].try_into().unwrap()),
+                    raw_val: crate::bin_read::read_u64_le(&rec, 13).ok_or_else(eof)?,
+                    seq: crate::bin_read::read_u64_le(&rec, 21).ok_or_else(eof)?,
                 };
                 chunk.push(resolve_node_attr_row(&dict, raw));
             }
@@ -699,7 +711,7 @@ fn resolve_node_attr_row(dict: &FinishedStringDict, row: RawNodeAttrRow) -> Reso
     ResolvedNodeAttrRow { node: row.node, name_id, tag: row.tag, val, seq: row.seq }
 }
 
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity, reason = "internal tuple/generic signature avoids one-off wrapper types")]
 fn merge_node_attr_run_batch(batch: &[PathBuf], out_path: &Path) -> io::Result<()> {
     let mut readers: Vec<BufReader<File>> = Vec::with_capacity(batch.len());
     let mut heap: BinaryHeap<Reverse<(NodeId, u32, u64, usize, u8, u64)>> = BinaryHeap::with_capacity(batch.len());
@@ -777,13 +789,14 @@ impl ResolvedEdgeAttrRow {
             }
             read += n;
         }
+        let eof = || io::Error::new(ErrorKind::UnexpectedEof, "truncated edge attr run");
         Ok(Some(Self {
-            pair: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            pair: crate::bin_read::read_u64_le(&buf, 0).ok_or_else(eof)?,
             etype: buf[8],
-            name_id: u32::from_le_bytes(buf[9..13].try_into().unwrap()),
+            name_id: crate::bin_read::read_u32_le(&buf, 9).ok_or_else(eof)?,
             tag: buf[13],
-            val: u64::from_le_bytes(buf[14..22].try_into().unwrap()),
-            seq: u64::from_le_bytes(buf[22..30].try_into().unwrap()),
+            val: crate::bin_read::read_u64_le(&buf, 14).ok_or_else(eof)?,
+            seq: crate::bin_read::read_u64_le(&buf, 22).ok_or_else(eof)?,
         }))
     }
 }
@@ -850,7 +863,7 @@ impl ExternalEdgeAttrsBuilder {
                 let r = self.dict.intern(s)?;
                 (ValueTag::String as u8, (u64::from(r.run_id) << 32) | u64::from(r.local_id))
             }
-            AttrValue::Int(i) => (ValueTag::Int as u8, *i as u64),
+            AttrValue::Int(i) => (ValueTag::Int as u8, i.cast_unsigned()),
             AttrValue::Float(f) => (ValueTag::Float as u8, f.to_bits()),
             AttrValue::Bool(b) => (ValueTag::Bool as u8, u64::from(*b)),
         };
@@ -887,7 +900,11 @@ impl ExternalEdgeAttrsBuilder {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::type_complexity,
+        reason = "external sort-merge routine keeps staged section types inline"
+    )]
     pub(super) fn finish(mut self, algo: ChecksumAlgo) -> io::Result<FinishedEdgeAttrs> {
         let mut dict = self.dict.finish(self.work_dir.join("ea_dict.blob"), self.work_dir.join("ea_dict.off"), algo)?;
 
@@ -919,16 +936,17 @@ impl ExternalEdgeAttrsBuilder {
                 if got != rec.len() {
                     return Err(io::Error::new(ErrorKind::UnexpectedEof, "truncated raw edge attr run"));
                 }
+                let eof = || io::Error::new(ErrorKind::UnexpectedEof, "truncated raw edge attr run");
                 let raw = RawEdgeAttrRow {
-                    pair: u64::from_le_bytes(rec[0..8].try_into().unwrap()),
+                    pair: crate::bin_read::read_u64_le(&rec, 0).ok_or_else(eof)?,
                     etype: rec[8],
                     name_ref: ChunkedStrRef {
-                        run_id: u32::from_le_bytes(rec[9..13].try_into().unwrap()),
-                        local_id: u32::from_le_bytes(rec[13..17].try_into().unwrap()),
+                        run_id: crate::bin_read::read_u32_le(&rec, 9).ok_or_else(eof)?,
+                        local_id: crate::bin_read::read_u32_le(&rec, 13).ok_or_else(eof)?,
                     },
                     tag: rec[17],
-                    raw_val: u64::from_le_bytes(rec[18..26].try_into().unwrap()),
-                    seq: u64::from_le_bytes(rec[26..34].try_into().unwrap()),
+                    raw_val: crate::bin_read::read_u64_le(&rec, 18).ok_or_else(eof)?,
+                    seq: crate::bin_read::read_u64_le(&rec, 26).ok_or_else(eof)?,
                 };
                 chunk.push(resolve_edge_attr_row(&dict, raw));
             }
@@ -1093,7 +1111,7 @@ fn resolve_edge_attr_row(dict: &FinishedStringDict, row: RawEdgeAttrRow) -> Reso
     ResolvedEdgeAttrRow { pair: row.pair, etype: row.etype, name_id, tag: row.tag, val, seq: row.seq }
 }
 
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity, reason = "internal tuple/generic signature avoids one-off wrapper types")]
 fn merge_edge_attr_run_batch(batch: &[PathBuf], out_path: &Path) -> io::Result<()> {
     let mut readers: Vec<BufReader<File>> = Vec::with_capacity(batch.len());
     let mut heap: BinaryHeap<Reverse<(u64, u8, u32, u64, usize, u8, u64)>> = BinaryHeap::with_capacity(batch.len());

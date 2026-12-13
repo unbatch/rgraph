@@ -167,7 +167,7 @@ pub(super) async fn reload_graph(
     reload_impl(state, headers, Some(dataset), body).await
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn reload_impl(
     state: Arc<State>,
     headers: HeaderMap,

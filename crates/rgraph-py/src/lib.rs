@@ -33,7 +33,7 @@ const MAX_POOLED_SEARCHERS: usize = 8;
 /// [`Searcher::release`] and returning it on drop (even across panics).
 struct SearcherLease {
     pool: Arc<Mutex<Vec<Searcher>>>,
-    searcher: Option<Searcher>,
+    searcher: Searcher,
 }
 
 impl SearcherLease {
@@ -43,22 +43,21 @@ impl SearcherLease {
         if let Some(cap) = max_dense_bytes {
             searcher.set_max_dense_bytes(cap);
         }
-        Self { pool, searcher: Some(searcher) }
+        Self { pool, searcher }
     }
 
-    fn as_mut(&mut self) -> &mut Searcher {
-        self.searcher.as_mut().expect("searcher present until drop")
+    const fn as_mut(&mut self) -> &mut Searcher {
+        &mut self.searcher
     }
 }
 
 impl Drop for SearcherLease {
     fn drop(&mut self) {
-        if let Some(mut sc) = self.searcher.take() {
-            sc.release();
-            let mut guard = self.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() < MAX_POOLED_SEARCHERS {
-                guard.push(sc);
-            }
+        let mut sc = std::mem::replace(&mut self.searcher, Searcher::new(0));
+        sc.release();
+        let mut guard = self.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < MAX_POOLED_SEARCHERS {
+            guard.push(sc);
         }
     }
 }
@@ -120,7 +119,7 @@ impl NativeSnapshot {
 }
 
 #[pymethods]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "PyO3 Python constructor mirrors the full keyword-argument surface")]
 impl NativeSnapshot {
     #[staticmethod]
     #[pyo3(signature = (path, verify = false, verify_mode = "structural", max_dense_bytes = None))]
@@ -175,7 +174,11 @@ impl NativeSnapshot {
         node_codes = None,
         node_scores = None,
     ))]
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "PyO3 snapshot builder unpacks all Python keyword arguments into CSR parts in one boundary function"
+    )]
     fn build_from_columns(
         py: Python<'_>,
         node_keys: Vec<String>,
@@ -274,7 +277,7 @@ impl NativeSnapshot {
                         et_map.insert(et_name.clone(), created);
                         created
                     };
-                    let w = match edge_weights.as_ref().and_then(|ws| ws[i]) {
+                    let weight = match edge_weights.as_ref().and_then(|ws| ws[i]) {
                         None => None,
                         Some(val) if val.is_nan() => None,
                         Some(val) if val.is_finite() && val > 0.0 => Some(val),
@@ -282,7 +285,7 @@ impl NativeSnapshot {
                             return Err(format!("edge {i}: weight must be finite and > 0.0, got {val}"));
                         }
                     };
-                    edges.push((u, v, et, w));
+                    edges.push((u, v, et, weight));
                 }
 
                 let graph = build_csr_with_hot_cols(
@@ -868,7 +871,10 @@ impl NativeSnapshot {
 }
 
 #[pymodule]
-#[allow(clippy::used_underscore_items)]
+#[expect(
+    clippy::used_underscore_items,
+    reason = "PyO3 native extension module is named `_rgraph` by Python package convention"
+)]
 fn _rgraph(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", rgraph_core::VERSION)?;
     m.add_class::<NativeSnapshot>()?;

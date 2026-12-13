@@ -40,6 +40,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p rgraph-core --no-default-features --all-targets -- -D warnings
       - run: cargo clippy --locked -p rgraph-cli --features parquet --all-targets -- -D warnings
       - env:
           PYO3_NO_PYTHON: "1"
@@ -112,10 +113,29 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100
         with:
+          components: clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --locked --target wasm32-unknown-unknown -p rgraph-wasm
+      - run: cargo clippy --locked --target wasm32-unknown-unknown -p rgraph-wasm -- -D warnings
       - run: cargo test --locked -p rgraph-wasm
+
+  miri:
+    name: Miri (unsafe soundness)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo miri setup
+      - env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: |
+          cargo miri test --locked -p rgraph-core --no-default-features --lib region
+          cargo miri test --locked -p rgraph-core --no-default-features --lib hash::tests::crc32c_matches_rfc3720_test_vectors
+          cargo miri test --locked -p rgraph-core --no-default-features --lib hash::tests::fx_hasher_handles_all_tail_lengths
+          cargo miri test --locked -p rgraph-ffi --lib ffi_v04_parity_predicate_temporal_hop_template_and_delta_overlay
+          cargo miri test --locked -p rgraph-ffi --lib ffi_in_memory_all_exports_null_and_misaligned_safety
 
   test-go:
     name: Test Go Bindings (${{ matrix.os }})

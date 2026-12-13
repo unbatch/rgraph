@@ -8,6 +8,10 @@ use crate::graph::{CancelToken, CsrStorage, FORWARD, Graph, HopFilter, HopRules,
 use crate::schema::{EdgeTypeId, MAX_EDGE_TYPES};
 
 /// Read-only context hoisted once per search for [`Searcher::relax_row_fast`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "hoisted search loop feature flags avoid repeated branch checks per arc"
+)]
 struct FastSearchCtx<'a, S: BuildHasher> {
     g: &'a Graph,
     eff_base: &'a [[f64; MAX_EDGE_TYPES]; 2],
@@ -68,6 +72,10 @@ impl Searcher {
     }
 
     /// [`Self::run_towards`] with an optional reverse [`Potential`] and [`CancelToken`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     pub fn run_towards_with_cancel<F: HopFilter, S: BuildHasher>(
         &mut self,
         gv: View<'_, F>,
@@ -105,6 +113,10 @@ impl Searcher {
     }
 
     /// [`Self::run_to`] with an optional reverse [`Potential`] and [`CancelToken`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     pub fn run_to_with_cancel<F: HopFilter>(
         &mut self,
         gv: View<'_, F>,
@@ -129,7 +141,14 @@ impl Searcher {
         )
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     fn pull_back_terminal<F: HopFilter>(
         &self,
         gv: View<'_, F>,
@@ -386,7 +405,11 @@ impl Searcher {
     ///
     /// Handles `pair`, `pair + A*`, profiled `HopRules`, `EndpointPenalty`, `cross`, and Yen's
     /// initial pass with compile-time dense/sparse dispatch and sorted-CSR code-range slicing.
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "hot-path algorithm keeps state and parameters flat to avoid indirection"
+    )]
     fn relax_row_fast<const BOUNDED: bool, const DENSE: bool, S: BuildHasher>(
         &mut self,
         ctx: &FastSearchCtx<'_, S>,
@@ -411,7 +434,6 @@ impl Searcher {
         let endpoint_pen_both_mask = ctx.endpoint_pen_both_mask;
         let endpoint_pen_any_mask = ctx.endpoint_pen_any_mask;
         let rules = ctx.rules;
-        let has_rules = rules.is_some();
         let limited_mask = rules.map_or(0, |r| r.limited_mask);
         let exempt_endpoints = rules.is_some_and(|r| r.exempt_endpoints);
         let terminals = ctx.terminals;
@@ -454,8 +476,14 @@ impl Searcher {
                     if du + (base_w + f64::from(u_eff)) >= reject_ge {
                         continue;
                     }
-                    let type_limited = has_rules && is_fwd != 0 && (limited_mask & bit) != 0;
-                    let lim = if type_limited { rules.unwrap().limit[t] } else { u32::MAX };
+                    let (type_limited, lim) = if is_fwd != 0
+                        && (limited_mask & bit) != 0
+                        && let Some(r) = rules
+                    {
+                        (true, r.limit[t])
+                    } else {
+                        (false, u32::MAX)
+                    };
 
                     for &v in &adj[sub.start..sub.end] {
                         if has_cancel {
@@ -573,9 +601,12 @@ impl Searcher {
                 if nc >= reject_ge {
                     continue;
                 }
-                if has_rules && is_fwd != 0 && (limited_mask & bit) != 0 {
+                if is_fwd != 0
+                    && (limited_mask & bit) != 0
+                    && let Some(r) = rules
+                {
                     let v_deg = if v_deg_cached == u32::MAX { g.degree(v) } else { v_deg_cached };
-                    if v_deg > rules.unwrap().limit[t] {
+                    if v_deg > r.limit[t] {
                         if exempt_endpoints && terminals.may_end(v) {
                             if !BOUNDED {
                                 row_relaxed += 1;
@@ -622,7 +653,11 @@ impl Searcher {
 
     /// Fast specialized row relaxation for compressed CSR: skips non-matching `(etype, dir)` runs
     /// in `O(1)` and decodes matching runs into L1-resident `[NodeId; 64]` stack batches.
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "hot-path algorithm keeps state and parameters flat to avoid indirection"
+    )]
     fn relax_row_fast_compressed<const BOUNDED: bool, const DENSE: bool, S: BuildHasher>(
         &mut self,
         ctx: &FastSearchCtx<'_, S>,
@@ -644,7 +679,6 @@ impl Searcher {
         let endpoint_pen_both_mask = ctx.endpoint_pen_both_mask;
         let endpoint_pen_any_mask = ctx.endpoint_pen_any_mask;
         let rules = ctx.rules;
-        let has_rules = rules.is_some();
         let limited_mask = rules.map_or(0, |r| r.limited_mask);
         let exempt_endpoints = rules.is_some_and(|r| r.exempt_endpoints);
         let terminals = ctx.terminals;
@@ -679,8 +713,14 @@ impl Searcher {
             if du + (base_w + f64::from(u_eff)) >= reject_ge {
                 continue;
             }
-            let type_limited = has_rules && is_fwd != 0 && (limited_mask & bit) != 0;
-            let lim = if type_limited { rules.unwrap().limit[t] } else { u32::MAX };
+            let (type_limited, lim) = if is_fwd != 0
+                && (limited_mask & bit) != 0
+                && let Some(r) = rules
+            {
+                (true, r.limit[t])
+            } else {
+                (false, u32::MAX)
+            };
 
             csr_codec::decode_run_batches(run.delta_payload, run.run_len, |batch, _| {
                 for &v in batch {
@@ -763,7 +803,14 @@ impl Searcher {
         stats.relaxed += row_relaxed;
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     fn search<const BOUNDED: bool, F: HopFilter, S: BuildHasher>(
         &mut self,
         gv: View<'_, F>,

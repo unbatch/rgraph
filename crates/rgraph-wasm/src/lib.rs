@@ -514,6 +514,7 @@ impl WasmSnapshot {
         self.pair_with_spec(source, target, &spec)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "WASM query helper mirrors flat JS ABI parameters")]
     fn yens_json_inner(
         &self,
         source: NodeId,
@@ -534,6 +535,7 @@ impl WasmSnapshot {
         self.yens_with_spec(source, target, k, &spec)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "WASM query helper mirrors flat JS ABI parameters")]
     fn shortest_json_inner(
         &self,
         source: NodeId,
@@ -555,6 +557,7 @@ impl WasmSnapshot {
         self.enumerate_with_spec(source, target, true, &spec)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "WASM query helper mirrors flat JS ABI parameters")]
     fn pattern_json_inner(
         &self,
         source: NodeId,
@@ -608,6 +611,7 @@ impl WasmSnapshot {
         self.reach_with_spec(source, &spec)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "WASM query helper mirrors flat JS ABI parameters")]
     fn meet_json_inner(
         &self,
         seeds: &[NodeId],
@@ -630,6 +634,7 @@ impl WasmSnapshot {
         self.meet_with_spec(seeds, &spec)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "WASM query helper mirrors flat JS ABI parameters")]
     fn cycles_json_inner(
         &self,
         seed: NodeId,
@@ -690,7 +695,10 @@ fn to_js_err(msg: &str) -> JsError {
 }
 
 #[wasm_bindgen]
-#[allow(clippy::needless_pass_by_value)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "wasm_bindgen JS ABI requires owned Vec<u8>/String parameters across the boundary"
+)]
 impl WasmSnapshot {
     /// Load an `RGRAPH01` binary snapshot from a `Uint8Array`, taking ownership of
     /// the transferred buffer without allocating a second full-file copy.
@@ -809,6 +817,7 @@ impl WasmSnapshot {
 
     /// Run Yen's `k`-shortest simple paths query (`source -> target`).
     #[wasm_bindgen(js_name = yensJson, unchecked_return_type = "JsonString<YenResult>")]
+    #[expect(clippy::too_many_arguments, reason = "wasm-bindgen JS API exposes flat positional arguments")]
     pub fn yens_json(
         &self,
         source: u32,
@@ -839,6 +848,7 @@ impl WasmSnapshot {
 
     /// Enumerate all minimum-hop shortest simple paths (`source -> target`).
     #[wasm_bindgen(js_name = shortestJson, unchecked_return_type = "JsonString<EnumerateResult>")]
+    #[expect(clippy::too_many_arguments, reason = "wasm-bindgen JS API exposes flat positional arguments")]
     pub fn shortest_json(
         &self,
         source: u32,
@@ -868,6 +878,7 @@ impl WasmSnapshot {
 
     /// Enumerate simple paths within `[min_hops..=max_hops]` (`source -> target`).
     #[wasm_bindgen(js_name = patternJson, unchecked_return_type = "JsonString<EnumerateResult>")]
+    #[expect(clippy::too_many_arguments, reason = "wasm-bindgen JS API exposes flat positional arguments")]
     pub fn pattern_json(
         &self,
         source: u32,
@@ -951,6 +962,7 @@ impl WasmSnapshot {
 
     /// Discover bridge / meeting-point nodes reachable from multiple `seeds`.
     #[wasm_bindgen(js_name = meetJson, unchecked_return_type = "JsonString<MeetResult>")]
+    #[expect(clippy::too_many_arguments, reason = "wasm-bindgen JS API exposes flat positional arguments")]
     pub fn meet_json(
         &self,
         seeds: &[u32],
@@ -979,6 +991,7 @@ impl WasmSnapshot {
 
     /// Detect bounded simple cycles starting and ending at `seed`.
     #[wasm_bindgen(js_name = cyclesJson, unchecked_return_type = "JsonString<CyclesResult>")]
+    #[expect(clippy::too_many_arguments, reason = "wasm-bindgen JS API exposes flat positional arguments")]
     pub fn cycles_json(
         &self,
         seed: u32,

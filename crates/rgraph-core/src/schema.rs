@@ -564,7 +564,10 @@ impl Schema {
     /// exempt_endpoints = true
     /// mass_limits = { OWNS = 10 }
     /// ```
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
     pub fn from_toml_str(input: &str) -> io::Result<Self> {
         enum Section {
             Root,
@@ -1049,15 +1052,27 @@ fn read_u8(buf: &mut &[u8]) -> io::Result<u8> {
 }
 
 fn read_u32(buf: &mut &[u8]) -> io::Result<u32> {
-    Ok(u32::from_le_bytes(read_exact(buf, 4)?.try_into().unwrap()))
+    let (&chunk, rest) = buf
+        .split_first_chunk::<4>()
+        .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "truncated schema blob"))?;
+    *buf = rest;
+    Ok(u32::from_le_bytes(chunk))
 }
 
 fn read_u64(buf: &mut &[u8]) -> io::Result<u64> {
-    Ok(u64::from_le_bytes(read_exact(buf, 8)?.try_into().unwrap()))
+    let (&chunk, rest) = buf
+        .split_first_chunk::<8>()
+        .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "truncated schema blob"))?;
+    *buf = rest;
+    Ok(u64::from_le_bytes(chunk))
 }
 
 fn read_f64(buf: &mut &[u8]) -> io::Result<f64> {
-    Ok(f64::from_le_bytes(read_exact(buf, 8)?.try_into().unwrap()))
+    let (&chunk, rest) = buf
+        .split_first_chunk::<8>()
+        .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "truncated schema blob"))?;
+    *buf = rest;
+    Ok(f64::from_le_bytes(chunk))
 }
 
 fn read_str(buf: &mut &[u8]) -> io::Result<String> {

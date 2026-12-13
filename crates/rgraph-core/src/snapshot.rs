@@ -89,6 +89,11 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Construct a snapshot from owned vectors (used by importers, generators, and tests).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `keys.len() != graph.node_count()`, or if `names` is non-empty and
+    /// `names.len() != graph.node_count()`.
     #[must_use]
     pub fn from_parts(
         schema: Schema,
@@ -158,7 +163,16 @@ impl Snapshot {
     /// of millions of nodes). `key_off` must have length `graph.node_count() + 1` with monotonic
     /// offsets ending at `key_blob.len()`; `name_off` must either be empty (with empty `name_blob`)
     /// or also have length `graph.node_count() + 1`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key_off` or `name_off` lengths, monotonicity, or final offsets do not match
+    /// `graph.node_count()` and their corresponding byte blobs.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     pub fn from_blobs(
         schema: Schema,
         provenance: Provenance,
@@ -216,6 +230,10 @@ impl Snapshot {
     }
 
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+    )]
     pub(crate) fn from_regions(
         schema: Schema,
         provenance: Provenance,
@@ -291,7 +309,10 @@ impl Snapshot {
 
     /// Exact number of nodes having `label` (`O(1)` when `RGRAPH01` `LabelIndex` is present).
     #[must_use]
-    #[allow(clippy::naive_bytecount)]
+    #[expect(
+        clippy::naive_bytecount,
+        reason = "fallback scan when LabelIndex is absent in zero-dependency rgraph-core"
+    )]
     pub fn label_node_count(&self, label: LabelId) -> u32 {
         if !self.label_index.is_empty() {
             return self.label_index.label_count(label);
@@ -542,7 +563,10 @@ impl Snapshot {
         self.search_nodes_ordered(query, label_filter, limit, true, cancel)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
     fn search_nodes_ordered(
         &self,
         query: &str,
@@ -836,12 +860,12 @@ impl Snapshot {
         self.key_radix.clone()
     }
 
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity, reason = "internal tuple/generic signature avoids one-off wrapper types")]
     pub(crate) fn raw_key_and_name_parts(&self) -> (&[u8], &[u64], &[u64], &[NodeId], &[u8], &[u64]) {
         (&self.key_blob, &self.key_off, &self.key_hashes, &self.key_nodes, &self.name_blob, &self.name_off)
     }
 
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity, reason = "internal tuple/generic signature avoids one-off wrapper types")]
     pub(crate) fn clone_key_and_name_regions(
         &self,
     ) -> (Region<u8>, Region<u64>, Region<u64>, Region<NodeId>, Region<u8>, Region<u64>) {

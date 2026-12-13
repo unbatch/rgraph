@@ -34,7 +34,7 @@ const MAX_PPR_PUSHES: usize = 500_000;
 
 /// Return the MCP `tools/list` schema definitions for all 8 `GraphRAG` investigation tools.
 #[must_use]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn tool_definitions(limits: McpLimits) -> Vec<Value> {
     let max_nodes = limits.max_nodes.max(1);
     let max_paths = limits.max_paths.max(1);
@@ -570,7 +570,7 @@ struct ShortestPathArgs {
     common: CommonFilterArgs,
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn tool_shortest_path(state: &Arc<State>, ctx: &McpContext, args: Value) -> Result<Value, DispatchErr> {
     let req: ShortestPathArgs = parse_args(args)?;
     let slot = resolve_slot(state, ctx, req.common.dataset.as_deref())?;
@@ -939,7 +939,7 @@ struct KShortestPathsArgs {
     common: CommonFilterArgs,
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn tool_k_shortest_paths(state: &Arc<State>, ctx: &McpContext, args: Value) -> Result<Value, DispatchErr> {
     let req: KShortestPathsArgs = parse_args(args)?;
     let slot = resolve_slot(state, ctx, req.common.dataset.as_deref())?;
@@ -1179,7 +1179,7 @@ enum MeetPhase1 {
     Spilled(Vec<rgraph_core::graph::NodeId>),
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn tool_common_bridges(state: &Arc<State>, ctx: &McpContext, args: Value) -> Result<Value, DispatchErr> {
     let req: CommonBridgesArgs = parse_args(args)?;
     let slot = resolve_slot(state, ctx, req.common.dataset.as_deref())?;
@@ -1627,7 +1627,7 @@ struct PprNeighborhoodArgs {
     common: CommonFilterArgs,
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn tool_ppr_neighborhood(state: &Arc<State>, ctx: &McpContext, args: Value) -> Result<Value, DispatchErr> {
     let req: PprNeighborhoodArgs = parse_args(args)?;
     let slot = resolve_slot(state, ctx, req.common.dataset.as_deref())?;

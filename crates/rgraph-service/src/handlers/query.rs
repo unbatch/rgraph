@@ -324,7 +324,7 @@ pub(super) async fn components_handler_graph(
     components_handler_impl(state, headers, Some(dataset), raw_query).await
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn components_handler_impl(
     state: Arc<State>,
     headers: HeaderMap,
@@ -513,7 +513,7 @@ pub(super) async fn pair_graph(
     pair_impl(state, headers, Some(dataset), body).await
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn pair_impl(
     state: Arc<State>,
     headers: HeaderMap,
@@ -783,7 +783,7 @@ pub(super) async fn yens_graph(
     yens_impl(state, headers, Some(dataset), body).await
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn yens_impl(
     state: Arc<State>,
     headers: HeaderMap,
@@ -1239,7 +1239,7 @@ pub(super) async fn reach_handler_graph(
     reach_handler_impl(state, headers, Some(dataset), body).await
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn reach_handler_impl(
     state: Arc<State>,
     headers: HeaderMap,
@@ -1421,7 +1421,7 @@ pub(super) async fn meet_handler_graph(
     meet_handler_impl(state, headers, Some(dataset), body).await
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn meet_handler_impl(
     state: Arc<State>,
     headers: HeaderMap,
@@ -1663,7 +1663,7 @@ pub(super) async fn cycles_handler_graph(
     cycles_handler_impl(state, headers, Some(dataset), body).await
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn cycles_handler_impl(
     state: Arc<State>,
     headers: HeaderMap,
@@ -1796,7 +1796,7 @@ pub(super) async fn ppr_handler_graph(
     ppr_handler_impl(state, headers, Some(dataset), body).await
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn ppr_handler_impl(
     state: Arc<State>,
     headers: HeaderMap,

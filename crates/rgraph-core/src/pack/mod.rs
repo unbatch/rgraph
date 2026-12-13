@@ -37,16 +37,12 @@ use crate::schema::Schema;
 use crate::snapshot::Provenance;
 
 pub(crate) use header::encode_graph_stats;
-#[allow(unused_imports)]
-pub(crate) use header::encode_header_and_directory;
 pub use header::{inspect_snapshot, inspect_snapshot_bytes};
 pub use reader::{
     open_snapshot, open_snapshot_from_bytes, open_snapshot_from_bytes_with_options, open_snapshot_from_vec,
     open_snapshot_from_vec_with_options, open_snapshot_verified, open_snapshot_with_options,
 };
 pub(crate) use writer::StreamingSnapshotWriter;
-#[allow(unused_imports)]
-pub(crate) use writer::{InlineSectionWriter, StreamingSectionSource, StreamingSectionSpec, write_streaming_snapshot};
 pub use writer::{
     compress_snapshot_file, decompress_snapshot_file, refresh_snapshot_edges, write_snapshot, write_snapshot_to_vec,
     write_snapshot_to_vec_with_checksum, write_snapshot_to_vec_with_options, write_snapshot_with_checksum,

@@ -35,18 +35,21 @@ use rgraph_core::snapshot::Snapshot;
 
 const BATCH_SIZE: usize = 65_536;
 
-fn timestamp_cell_as_secs(col: &dyn Array, row: usize, unit: TimeUnit) -> i64 {
+fn downcast_col<T: 'static>(col: &dyn Array) -> io::Result<&T> {
+    col.as_any().downcast_ref::<T>().ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("unexpected Parquet array representation for {:?}", col.data_type()),
+        )
+    })
+}
+
+fn timestamp_cell_as_secs(col: &dyn Array, row: usize, unit: TimeUnit) -> io::Result<i64> {
     match unit {
-        TimeUnit::Second => col.as_any().downcast_ref::<TimestampSecondArray>().unwrap().value(row),
-        TimeUnit::Millisecond => {
-            col.as_any().downcast_ref::<TimestampMillisecondArray>().unwrap().value(row).div_euclid(1_000)
-        }
-        TimeUnit::Microsecond => {
-            col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row).div_euclid(1_000_000)
-        }
-        TimeUnit::Nanosecond => {
-            col.as_any().downcast_ref::<TimestampNanosecondArray>().unwrap().value(row).div_euclid(1_000_000_000)
-        }
+        TimeUnit::Second => Ok(downcast_col::<TimestampSecondArray>(col)?.value(row)),
+        TimeUnit::Millisecond => Ok(downcast_col::<TimestampMillisecondArray>(col)?.value(row).div_euclid(1_000)),
+        TimeUnit::Microsecond => Ok(downcast_col::<TimestampMicrosecondArray>(col)?.value(row).div_euclid(1_000_000)),
+        TimeUnit::Nanosecond => Ok(downcast_col::<TimestampNanosecondArray>(col)?.value(row).div_euclid(1_000_000_000)),
     }
 }
 
@@ -99,80 +102,39 @@ fn cell_as_string(col: &dyn Array, row: usize) -> io::Result<Option<String>> {
     }
     match col.data_type() {
         DataType::Null => Ok(None),
-        DataType::Utf8 => {
-            let a = col.as_any().downcast_ref::<StringArray>().unwrap();
-            Ok(Some(a.value(row).to_string()))
-        }
-        DataType::LargeUtf8 => {
-            let a = col.as_any().downcast_ref::<LargeStringArray>().unwrap();
-            Ok(Some(a.value(row).to_string()))
-        }
-        DataType::Utf8View => {
-            let a = col.as_any().downcast_ref::<StringViewArray>().unwrap();
-            Ok(Some(a.value(row).to_string()))
-        }
-        DataType::Int64 => {
-            let a = col.as_any().downcast_ref::<Int64Array>().unwrap();
-            Ok(Some(a.value(row).to_string()))
-        }
-        DataType::Int32 => {
-            let a = col.as_any().downcast_ref::<Int32Array>().unwrap();
-            Ok(Some(a.value(row).to_string()))
-        }
-        DataType::Int16 => {
-            let a = col.as_any().downcast_ref::<Int16Array>().unwrap();
-            Ok(Some(a.value(row).to_string()))
-        }
-        DataType::Int8 => {
-            let a = col.as_any().downcast_ref::<Int8Array>().unwrap();
-            Ok(Some(a.value(row).to_string()))
-        }
-        DataType::UInt64 => {
-            let a = col.as_any().downcast_ref::<UInt64Array>().unwrap();
-            Ok(Some(a.value(row).to_string()))
-        }
-        DataType::UInt32 => {
-            let a = col.as_any().downcast_ref::<UInt32Array>().unwrap();
-            Ok(Some(a.value(row).to_string()))
-        }
-        DataType::UInt16 => {
-            let a = col.as_any().downcast_ref::<UInt16Array>().unwrap();
-            Ok(Some(a.value(row).to_string()))
-        }
-        DataType::UInt8 => {
-            let a = col.as_any().downcast_ref::<UInt8Array>().unwrap();
-            Ok(Some(a.value(row).to_string()))
-        }
-        DataType::Float64 => {
-            let a = col.as_any().downcast_ref::<Float64Array>().unwrap();
-            Ok(Some(a.value(row).to_string()))
-        }
-        DataType::Float32 => {
-            let a = col.as_any().downcast_ref::<Float32Array>().unwrap();
-            Ok(Some(a.value(row).to_string()))
-        }
-        DataType::Float16 => {
-            let a = col.as_any().downcast_ref::<Float16Array>().unwrap();
-            Ok(Some(a.value(row).to_f64().to_string()))
-        }
+        DataType::Utf8 => Ok(Some(downcast_col::<StringArray>(col)?.value(row).to_string())),
+        DataType::LargeUtf8 => Ok(Some(downcast_col::<LargeStringArray>(col)?.value(row).to_string())),
+        DataType::Utf8View => Ok(Some(downcast_col::<StringViewArray>(col)?.value(row).to_string())),
+        DataType::Int64 => Ok(Some(downcast_col::<Int64Array>(col)?.value(row).to_string())),
+        DataType::Int32 => Ok(Some(downcast_col::<Int32Array>(col)?.value(row).to_string())),
+        DataType::Int16 => Ok(Some(downcast_col::<Int16Array>(col)?.value(row).to_string())),
+        DataType::Int8 => Ok(Some(downcast_col::<Int8Array>(col)?.value(row).to_string())),
+        DataType::UInt64 => Ok(Some(downcast_col::<UInt64Array>(col)?.value(row).to_string())),
+        DataType::UInt32 => Ok(Some(downcast_col::<UInt32Array>(col)?.value(row).to_string())),
+        DataType::UInt16 => Ok(Some(downcast_col::<UInt16Array>(col)?.value(row).to_string())),
+        DataType::UInt8 => Ok(Some(downcast_col::<UInt8Array>(col)?.value(row).to_string())),
+        DataType::Float64 => Ok(Some(downcast_col::<Float64Array>(col)?.value(row).to_string())),
+        DataType::Float32 => Ok(Some(downcast_col::<Float32Array>(col)?.value(row).to_string())),
+        DataType::Float16 => Ok(Some(downcast_col::<Float16Array>(col)?.value(row).to_f64().to_string())),
         DataType::Decimal128(_, scale) => {
-            let a = col.as_any().downcast_ref::<Decimal128Array>().unwrap();
-            Ok(Some(decimal128_to_f64(a.value(row), *scale).to_string()))
+            let raw = downcast_col::<Decimal128Array>(col)?.value(row);
+            Ok(Some(decimal128_to_f64(raw, *scale).to_string()))
         }
-        DataType::Boolean => {
-            let a = col.as_any().downcast_ref::<BooleanArray>().unwrap();
-            Ok(Some(if a.value(row) { "true".to_string() } else { "false".to_string() }))
-        }
+        DataType::Boolean => Ok(Some(if downcast_col::<BooleanArray>(col)?.value(row) {
+            "true".to_string()
+        } else {
+            "false".to_string()
+        })),
         DataType::Date32 => {
-            let days = i64::from(col.as_any().downcast_ref::<Date32Array>().unwrap().value(row));
+            let days = i64::from(downcast_col::<Date32Array>(col)?.value(row));
             Ok(Some((days * 86_400).to_string()))
         }
         DataType::Date64 => {
-            let ms = col.as_any().downcast_ref::<Date64Array>().unwrap().value(row);
+            let ms = downcast_col::<Date64Array>(col)?.value(row);
             Ok(Some(ms.div_euclid(1_000).to_string()))
         }
         DataType::Timestamp(unit, _) => {
-            let secs = timestamp_cell_as_secs(col, row, *unit);
+            let secs = timestamp_cell_as_secs(col, row, *unit)?;
             Ok(Some(secs.to_string()))
         }
         DataType::Dictionary(key_dt, _) => match key_dt.as_ref() {
@@ -199,21 +161,21 @@ fn cell_as_f64(col: &dyn Array, row: usize) -> io::Result<Option<f64>> {
     }
     match col.data_type() {
         DataType::Null => Ok(None),
-        DataType::Float64 => Ok(Some(col.as_any().downcast_ref::<Float64Array>().unwrap().value(row))),
-        DataType::Float32 => Ok(Some(f64::from(col.as_any().downcast_ref::<Float32Array>().unwrap().value(row)))),
-        DataType::Float16 => Ok(Some(col.as_any().downcast_ref::<Float16Array>().unwrap().value(row).to_f64())),
+        DataType::Float64 => Ok(Some(downcast_col::<Float64Array>(col)?.value(row))),
+        DataType::Float32 => Ok(Some(f64::from(downcast_col::<Float32Array>(col)?.value(row)))),
+        DataType::Float16 => Ok(Some(downcast_col::<Float16Array>(col)?.value(row).to_f64())),
         DataType::Decimal128(_, scale) => {
-            let raw = col.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row);
+            let raw = downcast_col::<Decimal128Array>(col)?.value(row);
             Ok(Some(decimal128_to_f64(raw, *scale)))
         }
-        DataType::Int64 => Ok(Some(col.as_any().downcast_ref::<Int64Array>().unwrap().value(row) as f64)),
-        DataType::Int32 => Ok(Some(f64::from(col.as_any().downcast_ref::<Int32Array>().unwrap().value(row)))),
-        DataType::Int16 => Ok(Some(f64::from(col.as_any().downcast_ref::<Int16Array>().unwrap().value(row)))),
-        DataType::Int8 => Ok(Some(f64::from(col.as_any().downcast_ref::<Int8Array>().unwrap().value(row)))),
-        DataType::UInt64 => Ok(Some(col.as_any().downcast_ref::<UInt64Array>().unwrap().value(row) as f64)),
-        DataType::UInt32 => Ok(Some(f64::from(col.as_any().downcast_ref::<UInt32Array>().unwrap().value(row)))),
-        DataType::UInt16 => Ok(Some(f64::from(col.as_any().downcast_ref::<UInt16Array>().unwrap().value(row)))),
-        DataType::UInt8 => Ok(Some(f64::from(col.as_any().downcast_ref::<UInt8Array>().unwrap().value(row)))),
+        DataType::Int64 => Ok(Some(downcast_col::<Int64Array>(col)?.value(row) as f64)),
+        DataType::Int32 => Ok(Some(f64::from(downcast_col::<Int32Array>(col)?.value(row)))),
+        DataType::Int16 => Ok(Some(f64::from(downcast_col::<Int16Array>(col)?.value(row)))),
+        DataType::Int8 => Ok(Some(f64::from(downcast_col::<Int8Array>(col)?.value(row)))),
+        DataType::UInt64 => Ok(Some(downcast_col::<UInt64Array>(col)?.value(row) as f64)),
+        DataType::UInt32 => Ok(Some(f64::from(downcast_col::<UInt32Array>(col)?.value(row)))),
+        DataType::UInt16 => Ok(Some(f64::from(downcast_col::<UInt16Array>(col)?.value(row)))),
+        DataType::UInt8 => Ok(Some(f64::from(downcast_col::<UInt8Array>(col)?.value(row)))),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Dictionary(_, _) => {
             let Some(s) = cell_as_string(col, row)? else {
                 return Ok(None);
@@ -247,69 +209,57 @@ fn cell_as_attr(col: &dyn Array, row: usize, force_str: bool) -> io::Result<Opti
     match col.data_type() {
         DataType::Null => Ok(None),
         DataType::Utf8 => {
-            let v = col.as_any().downcast_ref::<StringArray>().unwrap().value(row).trim();
+            let v = downcast_col::<StringArray>(col)?.value(row).trim();
             Ok((!v.is_empty()).then(|| AttrValue::String(v.to_string())))
         }
         DataType::LargeUtf8 => {
-            let v = col.as_any().downcast_ref::<LargeStringArray>().unwrap().value(row).trim();
+            let v = downcast_col::<LargeStringArray>(col)?.value(row).trim();
             Ok((!v.is_empty()).then(|| AttrValue::String(v.to_string())))
         }
         DataType::Utf8View => {
-            let v = col.as_any().downcast_ref::<StringViewArray>().unwrap().value(row).trim();
+            let v = downcast_col::<StringViewArray>(col)?.value(row).trim();
             Ok((!v.is_empty()).then(|| AttrValue::String(v.to_string())))
         }
-        DataType::Int64 => Ok(Some(AttrValue::Int(col.as_any().downcast_ref::<Int64Array>().unwrap().value(row)))),
-        DataType::Int32 => {
-            Ok(Some(AttrValue::Int(i64::from(col.as_any().downcast_ref::<Int32Array>().unwrap().value(row)))))
-        }
-        DataType::Int16 => {
-            Ok(Some(AttrValue::Int(i64::from(col.as_any().downcast_ref::<Int16Array>().unwrap().value(row)))))
-        }
-        DataType::Int8 => {
-            Ok(Some(AttrValue::Int(i64::from(col.as_any().downcast_ref::<Int8Array>().unwrap().value(row)))))
-        }
+        DataType::Int64 => Ok(Some(AttrValue::Int(downcast_col::<Int64Array>(col)?.value(row)))),
+        DataType::Int32 => Ok(Some(AttrValue::Int(i64::from(downcast_col::<Int32Array>(col)?.value(row))))),
+        DataType::Int16 => Ok(Some(AttrValue::Int(i64::from(downcast_col::<Int16Array>(col)?.value(row))))),
+        DataType::Int8 => Ok(Some(AttrValue::Int(i64::from(downcast_col::<Int8Array>(col)?.value(row))))),
         DataType::UInt64 => {
-            let v = col.as_any().downcast_ref::<UInt64Array>().unwrap().value(row);
+            let v = downcast_col::<UInt64Array>(col)?.value(row);
             match i64::try_from(v) {
                 Ok(i) => Ok(Some(AttrValue::Int(i))),
                 Err(_) => Ok(Some(AttrValue::String(v.to_string()))),
             }
         }
-        DataType::UInt32 => {
-            Ok(Some(AttrValue::Int(i64::from(col.as_any().downcast_ref::<UInt32Array>().unwrap().value(row)))))
-        }
-        DataType::UInt16 => {
-            Ok(Some(AttrValue::Int(i64::from(col.as_any().downcast_ref::<UInt16Array>().unwrap().value(row)))))
-        }
-        DataType::UInt8 => {
-            Ok(Some(AttrValue::Int(i64::from(col.as_any().downcast_ref::<UInt8Array>().unwrap().value(row)))))
-        }
+        DataType::UInt32 => Ok(Some(AttrValue::Int(i64::from(downcast_col::<UInt32Array>(col)?.value(row))))),
+        DataType::UInt16 => Ok(Some(AttrValue::Int(i64::from(downcast_col::<UInt16Array>(col)?.value(row))))),
+        DataType::UInt8 => Ok(Some(AttrValue::Int(i64::from(downcast_col::<UInt8Array>(col)?.value(row))))),
         DataType::Float64 => {
-            let v = col.as_any().downcast_ref::<Float64Array>().unwrap().value(row);
+            let v = downcast_col::<Float64Array>(col)?.value(row);
             Ok(v.is_finite().then_some(AttrValue::Float(v)))
         }
         DataType::Float32 => {
-            let v = f64::from(col.as_any().downcast_ref::<Float32Array>().unwrap().value(row));
+            let v = f64::from(downcast_col::<Float32Array>(col)?.value(row));
             Ok(v.is_finite().then_some(AttrValue::Float(v)))
         }
         DataType::Float16 => {
-            let v = col.as_any().downcast_ref::<Float16Array>().unwrap().value(row).to_f64();
+            let v = downcast_col::<Float16Array>(col)?.value(row).to_f64();
             Ok(v.is_finite().then_some(AttrValue::Float(v)))
         }
         DataType::Decimal128(_, scale) => {
-            let v = decimal128_to_f64(col.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row), *scale);
+            let v = decimal128_to_f64(downcast_col::<Decimal128Array>(col)?.value(row), *scale);
             Ok(v.is_finite().then_some(AttrValue::Float(v)))
         }
-        DataType::Boolean => Ok(Some(AttrValue::Bool(col.as_any().downcast_ref::<BooleanArray>().unwrap().value(row)))),
+        DataType::Boolean => Ok(Some(AttrValue::Bool(downcast_col::<BooleanArray>(col)?.value(row)))),
         DataType::Date32 => {
-            let days = i64::from(col.as_any().downcast_ref::<Date32Array>().unwrap().value(row));
+            let days = i64::from(downcast_col::<Date32Array>(col)?.value(row));
             Ok(Some(AttrValue::Int(days * 86_400)))
         }
         DataType::Date64 => {
-            let ms = col.as_any().downcast_ref::<Date64Array>().unwrap().value(row);
+            let ms = downcast_col::<Date64Array>(col)?.value(row);
             Ok(Some(AttrValue::Int(ms.div_euclid(1_000))))
         }
-        DataType::Timestamp(unit, _) => Ok(Some(AttrValue::Int(timestamp_cell_as_secs(col, row, *unit)))),
+        DataType::Timestamp(unit, _) => Ok(Some(AttrValue::Int(timestamp_cell_as_secs(col, row, *unit)?))),
         DataType::Dictionary(key_dt, _) => match key_dt.as_ref() {
             DataType::Int8 => dict_cell_as_attr::<Int8Type>(col, row, force_str),
             DataType::Int16 => dict_cell_as_attr::<Int16Type>(col, row, force_str),
@@ -345,7 +295,7 @@ fn open_parquet_batches(
 }
 
 /// Stream `nodes.parquet` and `edges.parquet` directly into a [`Snapshot`].
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn import_parquet(
     nodes_path: &Path,
     edges_path: &Path,
@@ -472,7 +422,7 @@ pub fn import_parquet(
 
 /// Stream `nodes.parquet` and `edges.parquet` through the disk-spilling [`ExternalCsrBuilder`],
 /// writing the finalized snapshot atomically to `out_path`.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn external_import_parquet(
     nodes_path: &Path,
     edges_path: &Path,
@@ -726,7 +676,11 @@ pub fn import_edges_only_parquet(
     ))
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "streaming Parquet edge importer mutates output buffers inline without wrapper allocation"
+)]
 fn stream_parquet_edges(
     edges_path: &Path,
     arena: &mut NodeArena,

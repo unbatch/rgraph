@@ -225,6 +225,10 @@ impl GraphConfig {
 
 /// Full runtime configuration for `rgraphd`.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "runtime server config exposes independent feature/security switches"
+)]
 pub struct Config {
     pub bind: SocketAddr,
     pub snapshot: PathBuf,
@@ -486,7 +490,7 @@ pub struct Loaded {
 /// Automatically trims and returns the scratch arena to the pool on drop (capped at pool capacity).
 #[derive(Debug)]
 pub struct AccelScratchLease {
-    scratch: Option<AccelScratch>,
+    scratch: AccelScratch,
     pool: Arc<Mutex<Vec<AccelScratch>>>,
     cap: usize,
 }
@@ -495,24 +499,23 @@ impl Deref for AccelScratchLease {
     type Target = AccelScratch;
 
     fn deref(&self) -> &Self::Target {
-        self.scratch.as_ref().expect("accel scratch lease active")
+        &self.scratch
     }
 }
 
 impl DerefMut for AccelScratchLease {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.scratch.as_mut().expect("accel scratch lease active")
+        &mut self.scratch
     }
 }
 
 impl Drop for AccelScratchLease {
     fn drop(&mut self) {
-        if let Some(mut s) = self.scratch.take() {
-            s.release();
-            let mut guard = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.len() < self.cap {
-                guard.push(s);
-            }
+        let mut s = std::mem::take(&mut self.scratch);
+        s.release();
+        let mut guard = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.len() < self.cap {
+            guard.push(s);
         }
     }
 }
@@ -604,7 +607,10 @@ pub(crate) fn build_accelerators(
 /// Return `true` iff this query can be transparently served by a pre-materialized
 /// [`ProfileAccelerator`] with exact parity against Tier 0.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal call passes explicit algorithmic parameters without wrapper allocation"
+)]
 pub(crate) fn can_use_accelerator(
     loaded: &Loaded,
     delta: &DeltaOverlay,
@@ -634,7 +640,10 @@ pub(crate) fn can_use_accelerator(
 
 /// Return the matching pre-materialized [`ProfileAccelerator`] when [`can_use_accelerator`] holds.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal call passes explicit algorithmic parameters without wrapper allocation"
+)]
 pub(crate) fn select_accelerator(
     loaded: &Loaded,
     delta: &DeltaOverlay,
@@ -667,7 +676,10 @@ pub(crate) fn select_accelerator(
 
 /// Construct a [`View`] via the shared [`ResolvedQuery::view`] facade.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal call passes explicit algorithmic parameters without wrapper allocation"
+)]
 pub(crate) fn build_resolved_view<'a>(
     snap: &'a Snapshot,
     delta: &'a DeltaOverlay,
@@ -1036,6 +1048,7 @@ pub struct State {
     pub metrics: Metrics,
     pub memory_limit: Option<u64>,
     pub default_graph: String,
+    default_slot: Arc<GraphSlot>,
     graphs: BTreeMap<String, Arc<GraphSlot>>,
     pub(crate) reload_mem_lock: tokio::sync::Mutex<()>,
     components_reserved_bytes: Arc<AtomicUsize>,
@@ -1133,7 +1146,10 @@ impl State {
     }
 
     /// Build service state around multiple already-loaded in-memory snapshots.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
     pub fn from_snapshots(
         mut config: Config,
         snapshots: Vec<(GraphConfig, Snapshot)>,
@@ -1200,10 +1216,12 @@ impl State {
             graphs.insert(name, GraphSlot::new(gc, loaded));
         }
 
-        let default_graph = if graphs.contains_key(&config.default_graph) {
-            config.default_graph.clone()
+        let (default_graph, default_slot) = if let Some(slot) = graphs.get(&config.default_graph) {
+            (config.default_graph.clone(), Arc::clone(slot))
+        } else if let Some((name, slot)) = graphs.iter().next() {
+            (name.clone(), Arc::clone(slot))
         } else {
-            graphs.keys().next().cloned().expect("non-empty graphs")
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no graph snapshots configured"));
         };
 
         let sparse_permits = config.effective_sparse_permits();
@@ -1243,6 +1261,7 @@ impl State {
             metrics: Metrics::new(),
             memory_limit,
             default_graph,
+            default_slot,
             graphs,
             reload_mem_lock: tokio::sync::Mutex::new(()),
             components_reserved_bytes: Arc::new(AtomicUsize::new(0)),
@@ -1260,13 +1279,13 @@ impl State {
             guard.pop()
         }
         .unwrap_or_default();
-        AccelScratchLease { scratch: Some(scratch), pool: Arc::clone(&self.accel_pool), cap: self.accel_pool_cap }
+        AccelScratchLease { scratch, pool: Arc::clone(&self.accel_pool), cap: self.accel_pool_cap }
     }
 
     /// Return the default dataset slot.
     #[must_use]
     pub fn default_slot(&self) -> &Arc<GraphSlot> {
-        self.graphs.get(&self.default_graph).expect("default graph slot present")
+        &self.default_slot
     }
 
     /// Look up a named dataset slot.

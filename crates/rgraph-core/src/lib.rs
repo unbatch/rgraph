@@ -12,8 +12,8 @@
 //! use rgraph_core::yen;
 //!
 //! let mut schema = Schema::new(0.5);
-//! let person = schema.add_label("Person", false).unwrap();
-//! let knows = schema.add_edge_type("KNOWS", 1.0, false).unwrap();
+//! let person = schema.add_label("Person", false)?;
+//! let knows = schema.add_edge_type("KNOWS", 1.0, false)?;
 //!
 //! let graph = build_csr(
 //!     &schema,
@@ -26,11 +26,13 @@
 //! let mut searcher = Searcher::new(graph.node_count());
 //! let (paths, _stats) = yen::run(&mut searcher, view, &NoopPathFilter, 0, 3, 2, 10.0, 4, 20);
 //! assert_eq!(paths.len(), 2);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 pub mod accel;
 pub mod analytics;
 pub mod attrs;
+pub(crate) mod bin_read;
 pub mod components;
 pub(crate) mod csr_codec;
 pub mod delta;

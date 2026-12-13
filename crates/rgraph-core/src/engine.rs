@@ -145,7 +145,10 @@ impl QuerySpec {
     ///
     /// Accepts both `camelCase` and `snake_case` keys for all scalar, predicate, temporal,
     /// hop-template, edge-type, and label-filter options.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
     pub fn from_json(raw: Option<&str>) -> Result<Self, EngineError> {
         let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(Self::default());
@@ -974,6 +977,10 @@ impl<'a> QueryEngine<'a> {
     /// Execute a hop-constrained weighted shortest-path query (`source -> target`), dispatching
     /// automatically across Tier 2 [`ProfileAccelerator`] (when provided and eligible),
     /// temporal / hop-template solver, and predicate-pushed Bellman-Ford / A*.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public engine entry point accepts explicit query inputs and optional accelerator"
+    )]
     pub fn pair_with_accel(
         &self,
         searcher: &mut Searcher,
@@ -2108,7 +2115,7 @@ fn parse_predicate_object(p: &mut JsonParser<'_>, spec: &mut QuerySpec) -> Resul
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn parse_named_predicates_array(p: &mut JsonParser<'_>) -> Result<Vec<NamedHotPredicateSpec>, String> {
     p.expect_byte(b'[')?;
     let mut out = Vec::new();

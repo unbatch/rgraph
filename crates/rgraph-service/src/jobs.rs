@@ -666,7 +666,10 @@ pub(super) async fn delete_job(
                 Ok((StatusCode::ACCEPTED, Json(summary)).into_response())
             }
             JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled => {
-                let removed = inner.entries.remove(&id).unwrap();
+                let Some(removed) = inner.entries.remove(&id) else {
+                    state.jobs.spawn_remove_many(remove_ids);
+                    return audit.finish(Err(Failure::not_found("job_not_found", format!("job '{id}' not found"))));
+                };
                 inner.stored_bytes = inner.stored_bytes.saturating_sub(removed.record.result_bytes);
                 remove_ids.push(id);
                 Ok(Json(removed.record.summary()).into_response())
@@ -728,7 +731,7 @@ fn kick_scheduler(state: &Arc<State>) {
 type CrossOutcome = Result<(Vec<CrossMatchOut>, u64, u64, u64), (JobStatus, String)>;
 type ChunkOutcome = Result<(usize, Vec<CrossMatchOut>, u64, u64), (JobStatus, String)>;
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn run_cross_job(state: Arc<State>, task: QueuedTask) {
     let slot_graph = state.graph(&task.dataset).unwrap_or_else(|| state.default_slot());
     let default_profile_name = slot_graph.config.default_profile.clone();

@@ -509,7 +509,7 @@ impl EdgeAttrs {
         b
     }
 
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity, reason = "internal tuple/generic signature avoids one-off wrapper types")]
     pub(crate) fn raw_parts(&self) -> (&StringDict, &[u64], &[u8], &[u32], &[u8], &[u64]) {
         (&self.dict, &self.pairs, &self.etypes, &self.names, &self.tags, &self.values)
     }
@@ -597,7 +597,7 @@ impl EdgeAttrsBuilder {
 fn encode_value(dict: &mut StringDictBuilder, value: &AttrValue) -> (u8, u64) {
     match value {
         AttrValue::String(s) => (ValueTag::String as u8, u64::from(dict.intern(s))),
-        AttrValue::Int(i) => (ValueTag::Int as u8, *i as u64),
+        AttrValue::Int(i) => (ValueTag::Int as u8, i.cast_unsigned()),
         AttrValue::Float(f) => (ValueTag::Float as u8, f.to_bits()),
         AttrValue::Bool(b) => (ValueTag::Bool as u8, u64::from(*b)),
     }

@@ -758,7 +758,11 @@ fn open_snapshot_from_vec_and_strict_json_validation() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines, clippy::similar_names)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "multi-stage pipeline keeps parallel source/target variables together"
+)]
 fn compressed_csr_matches_flat_bit_for_bit_across_all_kernels_and_features() {
     use rgraph_core::attrs::{AttrValue, EdgeAttrsBuilder, NodeAttrsBuilder};
     use rgraph_core::components;

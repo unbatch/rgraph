@@ -185,11 +185,12 @@ fn read_hp_record<R: Read>(r: &mut R, key_buf: &mut Vec<u8>) -> io::Result<Optio
         }
         got += n;
     }
-    let hash = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-    let seq_id = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    let eof = || io::Error::new(ErrorKind::UnexpectedEof, "truncated node hash partition record");
+    let hash = crate::bin_read::read_u64_le(&hdr, 0).ok_or_else(eof)?;
+    let seq_id = crate::bin_read::read_u32_le(&hdr, 8).ok_or_else(eof)?;
     let label = hdr[12];
     let flags = hdr[13];
-    let key_len = u32::from_le_bytes(hdr[14..18].try_into().unwrap()) as usize;
+    let key_len = crate::bin_read::read_u32_le(&hdr, 14).ok_or_else(eof)? as usize;
     key_buf.resize(key_len, 0);
     if key_len > 0 {
         r.read_exact(key_buf)?;
@@ -412,16 +413,17 @@ impl ExternalNodeBuilder {
         if let Some(code) = hot_code
             && code != UNSET_NODE_CODE
         {
-            if self.hot_codes_w.is_none() {
+            let w = if let Some(ref mut w) = self.hot_codes_w {
+                w
+            } else {
                 let mut w = ChecksumFileWriter::create(self.guard.path().join("node.hot_codes"), self.algo)?;
                 let unset = UNSET_NODE_CODE.to_le_bytes();
                 for _ in 0..seq_id {
                     w.write_bytes(&unset)?;
                 }
                 self.hot_codes_written = seq_id;
-                self.hot_codes_w = Some(w);
-            }
-            let w = self.hot_codes_w.as_mut().unwrap();
+                self.hot_codes_w.insert(w)
+            };
             let unset = UNSET_NODE_CODE.to_le_bytes();
             while self.hot_codes_written < seq_id {
                 w.write_bytes(&unset)?;
@@ -433,16 +435,17 @@ impl ExternalNodeBuilder {
         if let Some(score) = hot_score
             && score.is_finite()
         {
-            if self.hot_scores_w.is_none() {
+            let w = if let Some(ref mut w) = self.hot_scores_w {
+                w
+            } else {
                 let mut w = ChecksumFileWriter::create(self.guard.path().join("node.hot_scores"), self.algo)?;
                 let unset = UNSET_NODE_SCORE.to_le_bytes();
                 for _ in 0..seq_id {
                     w.write_bytes(&unset)?;
                 }
                 self.hot_scores_written = seq_id;
-                self.hot_scores_w = Some(w);
-            }
-            let w = self.hot_scores_w.as_mut().unwrap();
+                self.hot_scores_w.insert(w)
+            };
             let unset = UNSET_NODE_SCORE.to_le_bytes();
             while self.hot_scores_written < seq_id {
                 w.write_bytes(&unset)?;
@@ -483,7 +486,11 @@ impl ExternalNodeBuilder {
 
     /// Deduplicate (unless `dense_mode`), compact if `dup_count > 0`, and radix-sort `keys.hashes` /
     /// `keys.nodes` + `KeyRadixIndex` in bounded RAM (`< 64 MiB` per bucket).
-    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "multi-stage pipeline keeps parallel source/target variables together"
+    )]
     pub fn finalize(mut self, dedup_nodes: bool, edges_only_bare_match: bool) -> io::Result<FinalizedExternalNodes> {
         // Flush trailing partition buffers.
         if !self.dense_mode {
@@ -750,38 +757,43 @@ impl ExternalNodeBuilder {
                 key_off = c_key_off.finish()?;
                 label = c_label.finish()?;
                 label_index = c_lidx.map(StreamingLabelIndexBuilder::finish);
-                if c_has_any_name {
-                    name_blob = Some(c_name_blob.unwrap().finish()?);
-                    name_off = Some(c_name_off.unwrap().finish()?);
-                } else {
-                    if let Some(w) = c_name_blob {
-                        let f = w.finish()?;
-                        let _ = fs::remove_file(&f.path);
+                match (c_has_any_name, c_name_blob, c_name_off) {
+                    (true, Some(wb), Some(wo)) => {
+                        name_blob = Some(wb.finish()?);
+                        name_off = Some(wo.finish()?);
                     }
-                    if let Some(w) = c_name_off {
-                        let f = w.finish()?;
-                        let _ = fs::remove_file(&f.path);
+                    (_, wb, wo) => {
+                        if let Some(w) = wb {
+                            let f = w.finish()?;
+                            let _ = fs::remove_file(&f.path);
+                        }
+                        if let Some(w) = wo {
+                            let f = w.finish()?;
+                            let _ = fs::remove_file(&f.path);
+                        }
+                        name_blob = None;
+                        name_off = None;
                     }
-                    name_blob = None;
-                    name_off = None;
                 }
-                hot_codes = if c_has_any_hot_code {
-                    Some(c_hot_codes.unwrap().finish()?)
-                } else {
-                    if let Some(w) = c_hot_codes {
-                        let f = w.finish()?;
-                        let _ = fs::remove_file(&f.path);
+                hot_codes = match (c_has_any_hot_code, c_hot_codes) {
+                    (true, Some(w)) => Some(w.finish()?),
+                    (_, opt_w) => {
+                        if let Some(w) = opt_w {
+                            let f = w.finish()?;
+                            let _ = fs::remove_file(&f.path);
+                        }
+                        None
                     }
-                    None
                 };
-                hot_scores = if c_has_any_hot_score {
-                    Some(c_hot_scores.unwrap().finish()?)
-                } else {
-                    if let Some(w) = c_hot_scores {
-                        let f = w.finish()?;
-                        let _ = fs::remove_file(&f.path);
+                hot_scores = match (c_has_any_hot_score, c_hot_scores) {
+                    (true, Some(w)) => Some(w.finish()?),
+                    (_, opt_w) => {
+                        if let Some(w) = opt_w {
+                            let f = w.finish()?;
+                            let _ = fs::remove_file(&f.path);
+                        }
+                        None
                     }
-                    None
                 };
                 keep_rank = Some(rank_map);
             }
@@ -818,8 +830,9 @@ impl ExternalNodeBuilder {
                     if got != rec.len() {
                         return Err(io::Error::new(ErrorKind::UnexpectedEof, "truncated key hash bucket"));
                     }
-                    let h = u64::from_le_bytes(rec[0..8].try_into().unwrap());
-                    let seq_id = u32::from_le_bytes(rec[8..12].try_into().unwrap());
+                    let eof = || io::Error::new(ErrorKind::UnexpectedEof, "truncated key hash bucket");
+                    let h = crate::bin_read::read_u64_le(&rec, 0).ok_or_else(eof)?;
+                    let seq_id = crate::bin_read::read_u32_le(&rec, 8).ok_or_else(eof)?;
                     let nid = match &keep_rank {
                         Some(map) => match map.remap(seq_id) {
                             Some(id) => id,
@@ -969,7 +982,7 @@ fn encode_edge_payload(
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity, reason = "internal tuple/generic signature avoids one-off wrapper types")]
 fn read_edge_payload<R: Read>(
     r: &mut R,
 ) -> io::Result<(EdgeTypeId, Option<f32>, Option<i64>, Option<f64>, Vec<(String, AttrValue)>)> {
@@ -1124,8 +1137,9 @@ fn read_dst_edge<R: Read>(r: &mut R) -> io::Result<Option<ResolvedSrcEdgeRec>> {
         }
         got += n;
     }
-    let line_no = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-    let src_id = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    let eof = || io::Error::new(ErrorKind::UnexpectedEof, "truncated staged dst edge");
+    let line_no = crate::bin_read::read_u64_le(&hdr, 0).ok_or_else(eof)?;
+    let src_id = crate::bin_read::read_u32_le(&hdr, 8).ok_or_else(eof)?;
     let mut u32_b = [0u8; 4];
     r.read_exact(&mut u32_b)?;
     let dlen = u32::from_le_bytes(u32_b) as usize;
@@ -1184,7 +1198,10 @@ impl FinalizedExternalNodes {
     /// Execute Stage 2 2-pass partitioned hash-join over staged `src`-partitioned edges in
     /// `O(N/P)` RAM, resolving `src_id` and `dst_id` (preserving exact `"Label:key"` + bare-key
     /// fallback semantics) and feeding resolved edges + edge attrs directly into `builder`.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
     fn join_staged_edges(
         &mut self,
         mut src_sinks: PartitionedByteSinks,
@@ -1405,7 +1422,7 @@ pub fn external_import_csv_with_edges_reader<R: BufRead>(
 
 /// Disk-spilling CSV importer accepting arbitrary [`BufRead`] streams for both nodes and edges
 /// (supporting sharded `.gz` directories, repeatable inputs, `--no-header`, and `--id-mode dense-u32`).
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn external_import_csv_with_readers<RN: BufRead, RE: BufRead>(
     mut nodes_reader: RN,
     mut edges_reader: RE,
@@ -1732,7 +1749,7 @@ pub fn external_import_edges_only_csv(
 }
 
 /// Disk-spilling edges-only CSV importer accepting any [`BufRead`] edge stream (e.g. `stdin` or `.gz` shards).
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn external_import_edges_only_csv_reader<R: BufRead>(
     mut edges_reader: R,
     out_path: &Path,
@@ -1884,8 +1901,9 @@ pub fn external_import_edges_only_csv_reader<R: BufRead>(
                 if got != 8 {
                     return Err(io::Error::new(ErrorKind::UnexpectedEof, "truncated dense edge stage file"));
                 }
-                let u = u32::from_le_bytes(pair_b[0..4].try_into().unwrap());
-                let v = u32::from_le_bytes(pair_b[4..8].try_into().unwrap());
+                let eof = || io::Error::new(ErrorKind::UnexpectedEof, "truncated dense edge stage file");
+                let u = crate::bin_read::read_u32_le(&pair_b, 0).ok_or_else(eof)?;
+                let v = crate::bin_read::read_u32_le(&pair_b, 4).ok_or_else(eof)?;
                 let (et_id, weight, ts, amt, attrs) = read_edge_payload(&mut r)?;
                 for (k, av) in &attrs {
                     builder.push_edge_attr(u, v, et_id, k, av)?;
@@ -2048,7 +2066,7 @@ pub fn external_import_jsonl_with_edges_reader<R: BufRead>(
 }
 
 /// Disk-spilling JSONL importer accepting arbitrary [`BufRead`] streams for both nodes and edges.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn external_import_jsonl_with_readers<RN: BufRead, RE: BufRead>(
     nodes_reader: RN,
     edges_reader: RE,
@@ -2264,7 +2282,7 @@ pub fn external_import_edges_only_jsonl(
 }
 
 /// Disk-spilling edges-only JSONL importer accepting any [`BufRead`] edge stream.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn external_import_edges_only_jsonl_reader<R: BufRead>(
     edges_reader: R,
     out_path: &Path,
@@ -2364,8 +2382,9 @@ pub fn external_import_edges_only_jsonl_reader<R: BufRead>(
                 if got != 8 {
                     return Err(io::Error::new(ErrorKind::UnexpectedEof, "truncated dense edge stage file"));
                 }
-                let u = u32::from_le_bytes(pair_b[0..4].try_into().unwrap());
-                let v = u32::from_le_bytes(pair_b[4..8].try_into().unwrap());
+                let eof = || io::Error::new(ErrorKind::UnexpectedEof, "truncated dense edge stage file");
+                let u = crate::bin_read::read_u32_le(&pair_b, 0).ok_or_else(eof)?;
+                let v = crate::bin_read::read_u32_le(&pair_b, 4).ok_or_else(eof)?;
                 let (et_id, weight, ts, amt, attrs) = read_edge_payload(&mut r)?;
                 for (k, av) in &attrs {
                     builder.push_edge_attr(u, v, et_id, k, av)?;
@@ -2438,7 +2457,7 @@ pub fn external_import_edges_only_jsonl_reader<R: BufRead>(
     builder.finish_external_to_file(out_path, &schema, nodes, cfg.dataset.clone())
 }
 
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity, reason = "internal tuple/generic signature avoids one-off wrapper types")]
 fn parse_jsonl_edge_fields(
     obj: &crate::ingest::JsonObj,
     schema: &mut Schema,

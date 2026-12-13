@@ -1,5 +1,7 @@
 //! End-to-end integration tests invoking the compiled `rgraph` CLI binary.
 
+#![expect(clippy::unwrap_used, reason = "integration test helpers panic loudly on setup failures")]
+
 use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -17,7 +19,7 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cli_full_workflow_generate_import_query_cross_refresh_and_validation() {
     let dir = temp_dir("workflow");
     let snap = dir.join("demo.rgraph");
@@ -359,7 +361,7 @@ fn cli_import_string_cols_dedup_skip_dangling_and_stdin_edges() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cli_find_json_parity_attrs_eq_flags_and_stdin_commas() {
     let dir = temp_dir("find_parity");
     let snap = dir.join("demo.rgraph");
@@ -593,7 +595,7 @@ fn cli_parquet_without_feature_gives_clear_error() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cli_temporal_hop_template_and_predicate_pushdown_end_to_end() {
     let dir = temp_dir("temporal_template_cli");
     let nodes_csv = dir.join("nodes.csv");
@@ -755,7 +757,7 @@ fn cli_temporal_hop_template_and_predicate_pushdown_end_to_end() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cli_label_filters_and_help_polish() {
     let dir = temp_dir("label_filters");
     let nodes_csv = dir.join("nodes.csv");
@@ -899,7 +901,6 @@ fn cli_label_filters_and_help_polish() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn cli_external_disk_spilling_rgraph01_and_node_predicates() {
     let dir = temp_dir("external_rgraph01");
     let nodes_csv = dir.join("nodes.csv");
@@ -1003,7 +1004,7 @@ fn cli_external_disk_spilling_rgraph01_and_node_predicates() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cli_named_predicates_shorthand_and_json_end_to_end() {
     use rgraph_core::attrs::{EdgeAttrsBuilder, NodeAttrsBuilder};
     use rgraph_core::graph::build_csr_with_named_hot_cols;
@@ -1297,7 +1298,7 @@ fn encode_multi_member_gz(chunks: &[&[u8]]) -> Vec<u8> {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cli_dense_u32_no_header_multi_member_gz_dir_shards_and_edges_only_external() {
     let dir = temp_dir("m1b_sharded_gz");
     let nodes_dir = dir.join("nodes_shards");
@@ -1431,7 +1432,6 @@ fn cli_dense_u32_no_header_multi_member_gz_dir_shards_and_edges_only_external() 
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn cli_compress_decompress_inspect_and_trusted_open_end_to_end() {
     let dir = temp_dir("m1b_compress_trusted");
     let flat_snap = dir.join("flat.rgraph");

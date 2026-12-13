@@ -1,4 +1,5 @@
 #![cfg(feature = "parquet")]
+#![expect(clippy::expect_used, reason = "integration test helpers panic loudly on setup failures")]
 
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -40,7 +41,7 @@ fn write_parquet_batch(path: &std::path::Path, batch: &RecordBatch) {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cli_parquet_full_and_edges_only_import_roundtrip() {
     let dir = temp_dir("full_and_edges");
 
@@ -212,7 +213,7 @@ fn cli_parquet_full_and_edges_only_import_roundtrip() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn cli_parquet_multi_row_group_dictionary_narrow_ints_and_invalid_weight() {
     let dir = temp_dir("multi_rg_dict");
 

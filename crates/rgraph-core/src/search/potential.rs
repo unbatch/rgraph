@@ -285,7 +285,10 @@ impl Potential {
 
     /// [`Self::build`] with cooperative cancellation.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step routine kept inline for sequential readability and performance"
+    )]
     pub fn build_with_cancel<F: HopFilter>(
         gv: View<'_, F>,
         targets: &[NodeId],
@@ -463,8 +466,11 @@ impl Potential {
                                         skipped_cap = true;
                                         continue;
                                     }
-                                    let w_deg_cap = if is_fwd != 0 && (limited_mask & bit) != 0 {
-                                        hub_threshold.min(rules.unwrap().limit[t])
+                                    let w_deg_cap = if is_fwd != 0
+                                        && (limited_mask & bit) != 0
+                                        && let Some(r) = rules
+                                    {
+                                        hub_threshold.min(r.limit[t])
                                     } else {
                                         hub_threshold
                                     };
@@ -547,8 +553,11 @@ impl Potential {
                                     skipped_cap = true;
                                     continue;
                                 }
-                                let w_deg_cap = if is_fwd != 0 && (limited_mask & bit) != 0 {
-                                    hub_threshold.min(rules.unwrap().limit[t])
+                                let w_deg_cap = if is_fwd != 0
+                                    && (limited_mask & bit) != 0
+                                    && let Some(r) = rules
+                                {
+                                    hub_threshold.min(r.limit[t])
                                 } else {
                                     hub_threshold
                                 };
@@ -613,8 +622,11 @@ impl Potential {
                         if has_label_filter && !gv.is_label_allowed(g.label(w)) {
                             continue;
                         }
-                        let w_deg_cap = if is_fwd != 0 && (limited_mask & bit) != 0 {
-                            hub_threshold.min(rules.unwrap().limit[t])
+                        let w_deg_cap = if is_fwd != 0
+                            && (limited_mask & bit) != 0
+                            && let Some(r) = rules
+                        {
+                            hub_threshold.min(r.limit[t])
                         } else {
                             hub_threshold
                         };
@@ -646,8 +658,11 @@ impl Potential {
                             skipped_cap = true;
                             continue;
                         }
-                        let w_deg_cap = if is_fwd != 0 && (limited_mask & bit) != 0 {
-                            hub_threshold.min(rules.unwrap().limit[t])
+                        let w_deg_cap = if is_fwd != 0
+                            && (limited_mask & bit) != 0
+                            && let Some(r) = rules
+                        {
+                            hub_threshold.min(r.limit[t])
                         } else {
                             hub_threshold
                         };
@@ -735,8 +750,11 @@ impl Potential {
                 if has_label_filter && !gv.is_label_allowed(g.label(w)) {
                     continue;
                 }
-                let w_deg_cap = if is_fwd != 0 && (limited_mask & bit) != 0 {
-                    hub_threshold.min(rules.unwrap().limit[t])
+                let w_deg_cap = if is_fwd != 0
+                    && (limited_mask & bit) != 0
+                    && let Some(r) = rules
+                {
+                    hub_threshold.min(r.limit[t])
                 } else {
                     hub_threshold
                 };

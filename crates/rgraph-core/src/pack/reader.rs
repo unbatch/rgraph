@@ -119,7 +119,6 @@ pub fn open_snapshot_with_options(path: impl AsRef<Path>, opts: OpenOptions) -> 
 ///
 /// Zero-copy for naturally aligned sections and requires neither filesystem access nor `mmap`,
 /// making it suitable for `wasm32-unknown-unknown`, embedded blobs, and FFI byte buffers.
-#[allow(clippy::needless_pass_by_value)]
 pub fn open_snapshot_from_bytes(bytes: Arc<[u8]>, verify: bool) -> io::Result<Snapshot> {
     let mode = if verify { VerifyMode::Full } else { VerifyMode::Structural };
     open_snapshot_from_bytes_with_options(bytes, OpenOptions { verify: mode })
@@ -127,7 +126,10 @@ pub fn open_snapshot_from_bytes(bytes: Arc<[u8]>, verify: bool) -> io::Result<Sn
 
 /// Open an `RGRAPH01` snapshot directly from an in-memory shared byte buffer (`Arc<[u8]>`)
 /// using custom [`OpenOptions`].
-#[allow(clippy::needless_pass_by_value)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public API accepts owned Arc<[u8]> to avoid forcing callers to borrow before transferring ownership"
+)]
 pub fn open_snapshot_from_bytes_with_options(bytes: Arc<[u8]>, opts: OpenOptions) -> io::Result<Snapshot> {
     let parsed = parse_header(&bytes)?;
     load_snapshot_from_backing(
@@ -173,7 +175,7 @@ fn read_csr_off_region(backing: Backing<'_>, entry: SectionEntry) -> io::Result<
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub(super) fn load_snapshot_from_backing(
     backing: Backing<'_>,
     format_version: u32,

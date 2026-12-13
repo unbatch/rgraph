@@ -22,26 +22,31 @@ use memmap2::Mmap;
 /// Implementors must have no padding bytes, no invalid bit patterns, and no `Drop` glue.
 pub unsafe trait Pod: Copy + 'static {}
 
+// SAFETY: `u8` has no padding, all bit patterns are valid, and it has no `Drop` glue.
 unsafe impl Pod for u8 {}
+// SAFETY: `u16` has no padding, all bit patterns are valid, and it has no `Drop` glue.
 unsafe impl Pod for u16 {}
+// SAFETY: `u32` has no padding, all bit patterns are valid, and it has no `Drop` glue.
 unsafe impl Pod for u32 {}
+// SAFETY: `u64` has no padding, all bit patterns are valid, and it has no `Drop` glue.
 unsafe impl Pod for u64 {}
+// SAFETY: `i32` has no padding, all bit patterns are valid, and it has no `Drop` glue.
 unsafe impl Pod for i32 {}
+// SAFETY: `i64` has no padding, all bit patterns are valid, and it has no `Drop` glue.
 unsafe impl Pod for i64 {}
+// SAFETY: `f32` has no padding, all bit patterns are valid, and it has no `Drop` glue.
 unsafe impl Pod for f32 {}
+// SAFETY: `f64` has no padding, all bit patterns are valid, and it has no `Drop` glue.
 unsafe impl Pod for f64 {}
 
 enum Owner {
     /// Owned heap allocation stored as raw parts so moving `Region` never retags `ptr`.
     Heap { cap: usize },
     /// Shared immutable byte buffer (used for in-memory / WASM snapshots without `mmap`).
-    #[allow(dead_code)]
     Shared(Arc<[u8]>),
     /// Shared immutable `Vec<u8>` buffer transferring ownership without copying into `Arc<[u8]>`.
-    #[allow(dead_code)]
     SharedVec(Arc<Vec<u8>>),
     #[cfg(feature = "mmap")]
-    #[allow(dead_code)]
     Map(Arc<Mmap>),
 }
 
@@ -63,8 +68,9 @@ impl<T: Pod> Drop for Region<T> {
     }
 }
 
-// Pointee is immutable for the lifetime of the region and all owners are `Send + Sync`.
+// SAFETY: Pointee is immutable for the lifetime of the region and all owners are `Send + Sync`.
 unsafe impl<T: Pod + Send + Sync> Send for Region<T> {}
+// SAFETY: Pointee is immutable for the lifetime of the region and all owners are `Send + Sync`.
 unsafe impl<T: Pod + Send + Sync> Sync for Region<T> {}
 
 impl<T: Pod> Default for Region<T> {
@@ -92,7 +98,6 @@ impl<T: Pod> Clone for Region<T> {
 impl Region<u8> {
     /// Wrap an entire shared byte buffer zero-copy as a `Region<u8>`.
     #[must_use]
-    #[allow(dead_code)]
     pub fn from_shared_bytes(buf: Arc<[u8]>) -> Self {
         let ptr = buf.as_ptr();
         let len = buf.len();
@@ -117,11 +122,11 @@ impl<T: Pod> Region<T> {
         if len == 0 {
             return Ok(Self::default());
         }
-        let start = map.as_ptr().wrapping_add(offset);
-        if !(start as usize).is_multiple_of(std::mem::align_of::<T>()) {
+        let start = map.as_ptr().wrapping_add(offset).cast::<T>();
+        if !start.is_aligned() {
             return Err(bad("snapshot section is not aligned for element type"));
         }
-        Ok(Self { ptr: start.cast(), len, owner: Owner::Map(map) })
+        Ok(Self { ptr: start, len, owner: Owner::Map(map) })
     }
 
     /// View `len` elements starting `offset` bytes into a shared `Arc<Vec<u8>>` buffer without
@@ -139,14 +144,18 @@ impl<T: Pod> Region<T> {
             return Ok(Self::default());
         }
         let start = buf.as_ptr().wrapping_add(offset);
-        if (start as usize).is_multiple_of(std::mem::align_of::<T>()) {
-            return Ok(Self { ptr: start.cast(), len, owner: Owner::SharedVec(buf) });
+        let typed_ptr = start.cast::<T>();
+        if typed_ptr.is_aligned() {
+            return Ok(Self { ptr: typed_ptr, len, owner: Owner::SharedVec(buf) });
         }
         let mut aligned: Vec<T> = Vec::with_capacity(len);
-        // SAFETY: `T: Pod` allows any bit pattern, `aligned` has capacity `len`, and `offset..end`
-        // was bounds-checked against `buf.len()` above.
+        // SAFETY: `offset..end` was bounds-checked against `buf.len()`, `aligned` has capacity for
+        // `bytes` bytes (`len * size_of::<T>()`), and the source and newly allocated destination do not overlap.
         unsafe {
             std::ptr::copy_nonoverlapping(start, aligned.as_mut_ptr().cast::<u8>(), bytes);
+        }
+        // SAFETY: `copy_nonoverlapping` initialized all `len` elements and `T: Pod` allows any bit pattern.
+        unsafe {
             aligned.set_len(len);
         }
         Ok(Self::from(aligned))
@@ -170,15 +179,19 @@ impl<T: Pod> Region<T> {
             return Ok(Self::default());
         }
         let start = buf.as_ptr().wrapping_add(offset);
-        if (start as usize).is_multiple_of(std::mem::align_of::<T>()) {
-            return Ok(Self { ptr: start.cast(), len, owner: Owner::Shared(buf) });
+        let typed_ptr = start.cast::<T>();
+        if typed_ptr.is_aligned() {
+            return Ok(Self { ptr: typed_ptr, len, owner: Owner::Shared(buf) });
         }
         // Fallback for unaligned byte buffers: copy bytes into a properly aligned Vec<T>.
         let mut aligned: Vec<T> = Vec::with_capacity(len);
-        // SAFETY: `T: Pod` allows any bit pattern, `aligned` has capacity `len`, and `offset..end`
-        // was bounds-checked against `buf.len()` above.
+        // SAFETY: `offset..end` was bounds-checked against `buf.len()`, `aligned` has capacity for
+        // `bytes` bytes (`len * size_of::<T>()`), and the source and newly allocated destination do not overlap.
         unsafe {
             std::ptr::copy_nonoverlapping(start, aligned.as_mut_ptr().cast::<u8>(), bytes);
+        }
+        // SAFETY: `copy_nonoverlapping` initialized all `len` elements and `T: Pod` allows any bit pattern.
+        unsafe {
             aligned.set_len(len);
         }
         Ok(Self::from(aligned))
@@ -186,26 +199,24 @@ impl<T: Pod> Region<T> {
 
     /// Advise the OS kernel that this mapped region will be accessed randomly (cold sections
     /// such as display names or attribute blobs). No-op for heap/shared regions or non-Unix.
-    #[allow(clippy::unused_self)]
     pub fn advise_random(&self) {
         #[cfg(all(unix, feature = "mmap"))]
         if let Owner::Map(ref map) = self.owner {
             let bytes = self.len.saturating_mul(std::mem::size_of::<T>());
             if bytes > 0 {
-                let offset = (self.ptr as usize).saturating_sub(map.as_ptr() as usize);
+                let offset = self.ptr.addr().saturating_sub(map.as_ptr().addr());
                 let _ = map.advise_range(memmap2::Advice::Random, offset, bytes);
             }
         }
     }
 
     /// Advise the OS kernel that this mapped region will be read sequentially during warmup.
-    #[allow(clippy::unused_self)]
     pub fn advise_willneed(&self) {
         #[cfg(all(unix, feature = "mmap"))]
         if let Owner::Map(ref map) = self.owner {
             let bytes = self.len.saturating_mul(std::mem::size_of::<T>());
             if bytes > 0 {
-                let offset = (self.ptr as usize).saturating_sub(map.as_ptr() as usize);
+                let offset = self.ptr.addr().saturating_sub(map.as_ptr().addr());
                 let _ = map.advise_range(memmap2::Advice::WillNeed, offset, bytes);
             }
         }
@@ -229,7 +240,6 @@ impl<T: Pod> Region<T> {
     }
 
     #[must_use]
-    #[allow(clippy::unused_self)]
     pub fn is_mapped(&self) -> bool {
         #[cfg(feature = "mmap")]
         {
@@ -380,13 +390,64 @@ mod tests {
         let r_u8_clone = r_u8.clone();
         assert_eq!(r_u8.as_ptr(), r_u8_clone.as_ptr());
 
-        // Construct a buffer with a 1-byte prefix so offset=1 is misaligned for u64.
+        // Construct a buffer with a deterministically misaligned offset for `u64`
+        // regardless of the allocator's base alignment (e.g. under Miri).
         let vals: [u64; 2] = [0x1122_3344_5566_7788, 0xAABB_CCDD_EEFF_0011];
-        let mut buf = vec![0xFFu8];
-        buf.extend_from_slice(as_bytes(&vals));
-        let shared: Arc<[u8]> = Arc::from(buf);
-        let unaligned: Region<u64> = Region::from_shared_slice(shared, 1, 2).expect("unaligned slice");
+        let mut shared: Arc<[u8]> = Arc::from(vec![0xFFu8; 32]);
+        let unalign_off = shared.as_ptr().align_offset(std::mem::align_of::<u64>()) + 1;
+        Arc::get_mut(&mut shared).expect("unique Arc")[unalign_off..unalign_off + 16].copy_from_slice(as_bytes(&vals));
+        let unaligned: Region<u64> = Region::from_shared_slice(shared, unalign_off, 2).expect("unaligned slice");
         assert_eq!(&*unaligned, &vals);
+        assert!(unaligned.owned_bytes() >= 16);
+    }
+
+    #[test]
+    fn shared_vec_aligned_slice_and_heap_clone_roundtrip() {
+        // Heap clone deep-copies and drops independently (Miri-exercised without mmap).
+        let heap: Region<u32> = vec![1, 2, 3, 4].into();
+        let heap_clone = heap.clone();
+        assert!(!heap_clone.is_mapped());
+        assert_eq!(&*heap_clone, &[1, 2, 3, 4]);
+        assert_ne!(heap.as_ptr(), heap_clone.as_ptr());
+        assert_eq!(prefault(&heap), prefault(&heap_clone));
+
+        // Aligned zero-copy and unaligned fallback paths for both `from_shared_vec` and `from_shared_slice`.
+        // Compute aligned/misaligned offsets relative to each allocation's actual pointer because
+        // `Vec<u8>` / `Arc<[u8]>` only guarantee 1-byte alignment (exercised by Miri).
+        let vals: [u64; 2] = [0x0102_0304_0506_0708, 0xFEDC_BA98_7654_3210];
+        let mut raw_vec = vec![0u8; 32];
+        let vec_align_off = raw_vec.as_ptr().align_offset(std::mem::align_of::<u64>());
+        raw_vec[vec_align_off..vec_align_off + 16].copy_from_slice(as_bytes(&vals));
+        let shared_vec = Arc::new(raw_vec);
+        let r_vec_aligned: Region<u64> =
+            Region::from_shared_vec(Arc::clone(&shared_vec), vec_align_off, 2).expect("aligned vec");
+        assert_eq!(&*r_vec_aligned, &vals);
+        assert_eq!(r_vec_aligned.owned_bytes(), 0);
+        let r_vec_clone = r_vec_aligned.clone();
+        assert_eq!(r_vec_aligned.as_ptr(), r_vec_clone.as_ptr());
+
+        let mut shared_slice: Arc<[u8]> = Arc::from(vec![0u8; 32]);
+        let slice_align_off = shared_slice.as_ptr().align_offset(std::mem::align_of::<u64>());
+        Arc::get_mut(&mut shared_slice).expect("unique Arc")[slice_align_off..slice_align_off + 16]
+            .copy_from_slice(as_bytes(&vals));
+        let r_slice_aligned: Region<u64> =
+            Region::from_shared_slice(shared_slice, slice_align_off, 2).expect("aligned");
+        assert_eq!(&*r_slice_aligned, &vals);
+        assert_eq!(r_slice_aligned.owned_bytes(), 0);
+
+        let mut unaligned_vec = vec![0xAAu8; 32];
+        let vec_unalign_off = unaligned_vec.as_ptr().align_offset(std::mem::align_of::<u64>()) + 1;
+        unaligned_vec[vec_unalign_off..vec_unalign_off + 16].copy_from_slice(as_bytes(&vals));
+        let r_vec_unaligned: Region<u64> =
+            Region::from_shared_vec(Arc::new(unaligned_vec), vec_unalign_off, 2).expect("unaligned vec");
+        assert_eq!(&*r_vec_unaligned, &vals);
+        assert!(r_vec_unaligned.owned_bytes() >= 16);
+
+        // Empty and out-of-bounds / overflow validation.
+        let empty_vec: Region<u64> = Region::from_shared_vec(Arc::clone(&shared_vec), 0, 0).expect("empty");
+        assert!(empty_vec.is_empty());
+        assert!(Region::<u64>::from_shared_vec(shared_vec, 24, 2).is_err());
+        assert!(Region::<u64>::from_shared_slice(Arc::from([0u8; 8]), 0, usize::MAX).is_err());
     }
 
     #[cfg(feature = "mmap")]
@@ -402,6 +463,7 @@ mod tests {
         let raw: [u32; 4] = [10, 20, 30, 40];
         std::fs::write(&path, as_bytes(&raw)).expect("write temp");
         let file = std::fs::File::open(&path).expect("open temp");
+        // SAFETY: temporary file is owned by this test and not modified while mapped.
         let map = Arc::new(unsafe { Mmap::map(&file).expect("mmap") });
         let mapped: Region<u32> = Region::mapped(map, 0, 4).expect("mapped region");
         let mapped_clone = mapped.clone();

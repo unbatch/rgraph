@@ -33,7 +33,7 @@ fn json_content(schema_ref: &str) -> Value {
     })
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn schemas() -> Value {
     let mut map = serde_json::Map::new();
     let entries: [(&str, Value); 21] = [
@@ -1033,7 +1033,7 @@ fn schemas() -> Value {
     Value::Object(map)
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn paths() -> Value {
     let bearer_sec = json!([{"bearerAuth": []}]);
     let err_content = json_content("#/components/schemas/ErrorResponse");

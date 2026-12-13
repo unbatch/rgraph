@@ -101,7 +101,7 @@ impl SinglePool {
         if allow_spill {
             searcher.set_max_dense_bytes(max_dense);
         }
-        Ok(Lease { searcher: Some(searcher), pool: Arc::clone(&self.pool), _permit: permit })
+        Ok(Lease { searcher, pool: Arc::clone(&self.pool), _permit: permit })
     }
 
     fn resize_to(&self, node_count: usize) {
@@ -262,7 +262,7 @@ impl Arenas {
 /// RAII lease of a pooled [`Searcher`]; automatically calls [`Searcher::release`] on drop.
 #[derive(Debug)]
 pub struct Lease {
-    searcher: Option<Searcher>,
+    searcher: Searcher,
     pool: Arc<Mutex<Vec<Searcher>>>,
     _permit: OwnedSemaphorePermit,
 }
@@ -271,23 +271,22 @@ impl Deref for Lease {
     type Target = Searcher;
 
     fn deref(&self) -> &Self::Target {
-        self.searcher.as_ref().expect("lease holds searcher")
+        &self.searcher
     }
 }
 
 impl DerefMut for Lease {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.searcher.as_mut().expect("lease holds searcher")
+        &mut self.searcher
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let Some(mut s) = self.searcher.take() {
-            s.release();
-            let mut guard = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.push(s);
-        }
+        let mut s = std::mem::replace(&mut self.searcher, Searcher::new(0));
+        s.release();
+        let mut guard = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.push(s);
     }
 }
 

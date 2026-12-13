@@ -277,6 +277,10 @@ impl StagedNodeAttrs {
 /// Partitioned external merge-sort CSR builder that keeps peak RAM bounded by
 /// [`ExternalBuildConfig::memory_budget_bytes`] while emitting sorted (optionally compressed) CSR
 /// snapshots via parallel run sort and pipelined ordered-drain k-way merge.
+#[cfg_attr(
+    test,
+    expect(clippy::struct_excessive_bools, reason = "test build adds a 4th bool flag to force large-arcs layout")
+)]
 pub struct ExternalCsrBuilder {
     guard: SpillDirGuard,
     staged_na_guard: Option<SpillDirGuard>,

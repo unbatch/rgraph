@@ -70,31 +70,32 @@ impl SpillArc {
     }
 
     #[inline]
-    fn decode_from_bytes(flags: u8, buf: &[u8]) -> Self {
-        let src = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-        let dst = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-        let code = buf[8];
+    fn decode_from_bytes(flags: u8, buf: &[u8]) -> io::Result<Self> {
+        let eof = || io::Error::new(ErrorKind::UnexpectedEof, "truncated spill arc record");
+        let src = crate::bin_read::read_u32_le(buf, 0).ok_or_else(eof)?;
+        let dst = crate::bin_read::read_u32_le(buf, 4).ok_or_else(eof)?;
+        let &code = buf.get(8).ok_or_else(eof)?;
         let mut off = 9usize;
         let weight = if (flags & RUN_COL_WEIGHT) != 0 {
-            let v = f32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            let v = crate::bin_read::read_f32_le(buf, off).ok_or_else(eof)?;
             off += 4;
             v
         } else {
             f32::NAN
         };
         let ts = if (flags & RUN_COL_TS) != 0 {
-            let v = i64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+            let v = crate::bin_read::read_i64_le(buf, off).ok_or_else(eof)?;
             off += 8;
             v
         } else {
             MISSING_TIMESTAMP
         };
         let amount = if (flags & RUN_COL_AMOUNT) != 0 {
-            f64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+            crate::bin_read::read_f64_le(buf, off).ok_or_else(eof)?
         } else {
             MISSING_AMOUNT
         };
-        Self { src, dst, code, weight, ts, amount }
+        Ok(Self { src, dst, code, weight, ts, amount })
     }
 }
 
@@ -189,7 +190,7 @@ impl RunSliceReader {
         let mut buf = [0u8; 29];
         self.reader.read_exact(&mut buf[..self.rec_bytes])?;
         self.remaining -= self.rec_bytes as u64;
-        Ok(Some(SpillArc::decode_from_bytes(self.flags, &buf[..self.rec_bytes])))
+        Ok(Some(SpillArc::decode_from_bytes(self.flags, &buf[..self.rec_bytes])?))
     }
 }
 
@@ -280,7 +281,7 @@ pub(super) fn parallel_sort_slice<T: Copy + Send>(
                 let q = &queue;
                 scope.spawn(move || {
                     loop {
-                        let next_slice = { q.lock().unwrap().pop() };
+                        let next_slice = { q.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop() };
                         let Some(slice) = next_slice else {
                             break;
                         };
@@ -316,6 +317,7 @@ pub(super) enum MergeMsg {
 }
 
 #[derive(Clone, Copy)]
+#[expect(clippy::struct_excessive_bools, reason = "four orthogonal optional column flags passed into merge workers")]
 pub(super) struct MergeColFlags {
     pub(super) has_weights: bool,
     pub(super) has_timestamps: bool,
@@ -397,7 +399,11 @@ impl ExternalCsrBuilder {
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "hot-path algorithm keeps state and parameters flat to avoid indirection"
+)]
 pub(super) fn merge_partition_stream(
     work_dir: &Path,
     part: usize,
@@ -445,7 +451,9 @@ pub(super) fn merge_partition_stream(
                         readers.push(r);
                     }
                     while let Some(Reverse((_, _, _, ridx))) = heap.pop() {
-                        let arc = heads[ridx].take().unwrap();
+                        let Some(arc) = heads[ridx].take() else {
+                            continue;
+                        };
                         if let Some(next_arc) = readers[ridx].next_arc()? {
                             heap.push(Reverse((next_arc.src, next_arc.code, next_arc.dst, ridx)));
                             heads[ridx] = Some(next_arc);
@@ -501,8 +509,12 @@ pub(super) fn merge_partition_stream(
                     if src != u_id {
                         break;
                     }
-                    let Reverse((_, _, _, ridx)) = heap.pop().unwrap();
-                    let arc = heads[ridx].take().unwrap();
+                    let Some(Reverse((_, _, _, ridx))) = heap.pop() else {
+                        break;
+                    };
+                    let Some(arc) = heads[ridx].take() else {
+                        continue;
+                    };
                     if let Some(next_arc) = readers[ridx].next_arc()? {
                         heap.push(Reverse((next_arc.src, next_arc.code, next_arc.dst, ridx)));
                         heads[ridx] = Some(next_arc);
@@ -573,8 +585,12 @@ pub(super) fn merge_partition_stream(
                     if src != u_id {
                         break;
                     }
-                    let Reverse((_, _, _, ridx)) = heap.pop().unwrap();
-                    let arc = heads[ridx].take().unwrap();
+                    let Some(Reverse((_, _, _, ridx))) = heap.pop() else {
+                        break;
+                    };
+                    let Some(arc) = heads[ridx].take() else {
+                        continue;
+                    };
                     if let Some(next_arc) = readers[ridx].next_arc()? {
                         heap.push(Reverse((next_arc.src, next_arc.code, next_arc.dst, ridx)));
                         heads[ridx] = Some(next_arc);

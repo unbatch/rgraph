@@ -5,6 +5,13 @@
 //! - Tampered SHA-256 rejection without disrupting the live snapshot or leaking temp files
 //! - `file://` manifest URL sync on a named dataset (`/v1/graphs/{dataset}/admin/sync`)
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test harness helpers panic on setup and assertion failures"
+)]
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -161,7 +168,7 @@ fn build_manifest_json(dataset: &str, raw_name: &str, raw_bytes: &[u8], gz_name:
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn mock_r2_manifest_sync_hot_reload_watcher_and_tamper_rejection() {
     let dir = std::env::temp_dir().join(format!("rgraph_sync_r2_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -592,7 +599,7 @@ async fn sync_skips_matching_startup_snapshot_and_enforces_max_hot_quota() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn sync_security_blocks_file_ssrf_gzip_bomb_and_redacts_secrets() {
     let dir = std::env::temp_dir().join(format!("rgraph_sync_sec_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

@@ -148,7 +148,11 @@ impl ExternalCsrBuilder {
         self.finish_with_node_source(out_path, schema, NodeSectionSource::External(Box::new(nodes)), dataset)
     }
 
-    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "multi-stage pipeline keeps parallel source/target variables together"
+    )]
     fn finish_with_node_source(
         mut self,
         out_path: &Path,
@@ -295,8 +299,8 @@ impl ExternalCsrBuilder {
                             }
                         }
                         arc_cursor += u64::from(deg);
-                        if let Some(ref mut pw) = penalty_w {
-                            let lbl = label_stream.as_mut().unwrap().next_label()?;
+                        if let (Some(pw), Some(ls)) = (penalty_w.as_mut(), label_stream.as_mut()) {
+                            let lbl = ls.next_label()?;
                             let pen = if any_penalized_label && schema.label_is_penalized(lbl) {
                                 Graph::penalty_of(alpha, deg)
                             } else {
@@ -344,8 +348,8 @@ impl ExternalCsrBuilder {
                             dw.write_bytes(&deg.to_le_bytes())?;
                         }
                         arc_cursor += u64::from(deg);
-                        if let Some(ref mut pw) = penalty_w {
-                            let lbl = label_stream.as_mut().unwrap().next_label()?;
+                        if let (Some(pw), Some(ls)) = (penalty_w.as_mut(), label_stream.as_mut()) {
+                            let lbl = ls.next_label()?;
                             let pen = if any_penalized_label && schema.label_is_penalized(lbl) {
                                 Graph::penalty_of(alpha, deg)
                             } else {
@@ -544,18 +548,18 @@ impl ExternalCsrBuilder {
         };
 
         // Finish node/edge attribute external merge-sorts.
-        let fin_na = match &mut node_source {
-            NodeSectionSource::External(ext) if ext.staged_na.is_some() => {
-                if self.node_attrs.next_seq > 0 {
-                    return Err(io::Error::new(
-                        ErrorKind::InvalidInput,
-                        "node attributes were pushed to both ExternalNodeBuilder and ExternalCsrBuilder; push to only one",
-                    ));
-                }
-                let na = ext.staged_na.take().unwrap();
-                na.finish(algo, ext.keep_rank.as_ref())?
+        let fin_na = if let NodeSectionSource::External(ext) = &mut node_source
+            && let Some(na) = ext.staged_na.take()
+        {
+            if self.node_attrs.next_seq > 0 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "node attributes were pushed to both ExternalNodeBuilder and ExternalCsrBuilder; push to only one",
+                ));
             }
-            _ => self.node_attrs.finish(algo, None)?,
+            na.finish(algo, ext.keep_rank.as_ref())?
+        } else {
+            self.node_attrs.finish(algo, None)?
         };
         let fin_ea = self.edge_attrs.finish(algo)?;
         let dict_spill_runs = fin_na.dict.spill_runs + fin_ea.dict.spill_runs;

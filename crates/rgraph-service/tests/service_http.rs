@@ -1,5 +1,12 @@
 //! End-to-end HTTP contract tests for `rgraphd`.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test harness helpers panic on setup and assertion failures"
+)]
+
 use std::fmt::Write as _;
 use std::fs;
 use std::net::SocketAddr;
@@ -91,7 +98,7 @@ fn decode_chunked(mut s: &str) -> String {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn full_http_contract_jobs_persistence_and_hot_reload() {
     let dir = std::env::temp_dir().join(format!("rgraph_http_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -359,7 +366,7 @@ async fn anonymous_mode_works_for_local_quickstart() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn http_validation_timeout_cancellation_client_limits_and_running_job_cancel() {
     // Build a dense enough synthetic graph (4,000 nodes, avg_degree 14) so a 1ms request_timeout
     // reliably triggers cooperative cancellation on a deep Yen / pair query, and a multi-pair cross job
@@ -562,7 +569,7 @@ fn jobs_startup_enforces_max_results_bytes_and_recovers_interrupted_jobs() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn http_nodes_components_schema_direction_openapi_auth_and_relative_reload() {
     let dir = std::env::temp_dir().join(format!("rgraph_http_extra_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -691,7 +698,7 @@ async fn http_nodes_components_schema_direction_openapi_auth_and_relative_reload
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn http_analytics_cors_preflight_and_percent_decoded_params() {
     let dir = std::env::temp_dir().join(format!("rgraph_http_analytics_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -966,7 +973,7 @@ async fn rgraphd_env_only_startup_with_bare_filename_snapshot() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn pair_self_loop_short_circuit_and_cached_components_without_arena() {
     let dir = std::env::temp_dir().join(format!("rgraph_pair_comp_cache_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -1088,7 +1095,7 @@ async fn pair_self_loop_short_circuit_and_cached_components_without_arena() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn http_node_search_query_lookup_meet_legs_label_filters_and_openapi_parity() {
     let mut schema = rgraph_core::Schema::new(0.0);
     let person = schema.add_label("Person", false).unwrap();
@@ -1247,7 +1254,7 @@ async fn http_node_search_query_lookup_meet_legs_label_filters_and_openapi_parit
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn split_sparse_dense_pools_high_concurrency_and_transparent_spill_promotion() {
     // 200-node synthetic graph so local queries stay small while deeper queries exceed sparse_max_cap=32.
     let snap = generate_synthetic(&SynthConfig {
@@ -1412,7 +1419,7 @@ async fn split_sparse_dense_pools_high_concurrency_and_transparent_spill_promoti
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn http_hot_predicates_temporal_and_hop_template() {
     let dir = std::env::temp_dir().join(format!("rgraph_http_temporal_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -1594,7 +1601,7 @@ async fn http_hot_predicates_temporal_and_hop_template() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn http_delta_overlay_cdc_endpoints_and_reload_clear() {
     let dir = std::env::temp_dir().join(format!("rgraph_http_delta_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -1994,7 +2001,7 @@ async fn http_delta_overlay_cdc_endpoints_and_reload_clear() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn multi_graph_routing_acls_isolation_and_hot_quotas() {
     use rgraph_core::ingest::{CsvImportConfig, import_csv};
 
@@ -2377,7 +2384,7 @@ fn delta_tombstone_does_not_resurrect_base_edge_attrs_and_readers_stay_unblocked
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn profile_accelerator_parity_telemetry_delta_bypass_and_fallback() {
     use rgraph_core::schema::{Direction, Profile};
     use rgraph_service::MemoryPlan;
@@ -2698,7 +2705,7 @@ async fn profile_accelerator_parity_telemetry_delta_bypass_and_fallback() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn named_predicates_parity_across_http_openapi_mcp_jobs_and_accelerator() {
     use rgraph_core::attrs::{EdgeAttrsBuilder, NodeAttrsBuilder};
     use rgraph_core::graph::build_csr_with_named_hot_cols;
@@ -3136,7 +3143,7 @@ async fn named_predicates_parity_across_http_openapi_mcp_jobs_and_accelerator() 
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn named_predicates_dense_spill_and_cross_default_profile() {
     use rgraph_core::attrs::{EdgeAttrsBuilder, NodeAttrsBuilder};
     use rgraph_core::graph::build_csr_with_named_hot_cols;
@@ -3383,7 +3390,7 @@ async fn named_predicates_dense_spill_and_cross_default_profile() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn milestone_1c_trusted_open_hybrid_evict_then_warm_dense_zero_and_components_507() {
     use rgraph_core::ingest::{SynthConfig, generate_synthetic};
     use rgraph_service::{MemoryPlan, ReloadStrategy, StorageMode};

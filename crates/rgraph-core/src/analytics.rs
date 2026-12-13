@@ -88,6 +88,10 @@ pub struct MeetResult {
 
 /// Find bridge / meeting-point nodes reachable from at least `min_seeds` distinct `seeds`
 /// within `max_hops` and `cost_cap` per seed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
 pub fn meet<F: HopFilter>(
     sc: &mut Searcher,
     gv: View<'_, F>,
@@ -224,7 +228,11 @@ fn record_cycle(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
 fn cycle_dfs<F: HopFilter>(
     ctx: &CycleCtx<'_, F>,
     u: NodeId,
@@ -399,7 +407,11 @@ fn cycle_dfs<F: HopFilter>(
 ///
 /// Uses reverse-BFS distance pruning from `seed` (up to `floor(max_hops / 2)` hops) so branches
 /// that cannot return to `seed` within the remaining hop budget are pruned immediately.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
 pub fn cycles<F: HopFilter>(
     gv: View<'_, F>,
     seed: NodeId,
@@ -549,7 +561,7 @@ pub struct PprResult {
 /// - `alpha`: teleportation / restart probability in `(0.0, 1.0)` (typical: `0.15`).
 /// - `eps`: residual tolerance per degree (`r(u) / deg(u) >= eps`, typical: `1e-4`).
 /// - `max_pushes`: safety cap on total push operations (`0` defaults to `200_000`).
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn ppr<F: HopFilter>(
     gv: View<'_, F>,
     seeds: &[NodeId],

@@ -229,7 +229,6 @@ pub fn compute<F: HopFilter>(gv: View<'_, F>) -> Components {
 
 /// [`compute`] with cooperative cancellation via [`CancelToken`]. Returns `None` if cancelled.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn compute_with_cancel<F: HopFilter>(gv: View<'_, F>, cancel: CancelToken<'_>) -> Option<Components> {
     let n = gv.node_count();
     if n == 0 {
@@ -260,7 +259,7 @@ pub fn compute_with_cancel<F: HopFilter>(gv: View<'_, F>, cancel: CancelToken<'_
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn compute_parent_parallel<F: HopFilter>(
     gv: View<'_, F>,
     allowed_mask: u64,
@@ -603,7 +602,6 @@ fn compute_parent_parallel<F: HopFilter>(
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[allow(clippy::too_many_lines)]
 fn compute_parallel<F: HopFilter>(
     gv: View<'_, F>,
     allowed_mask: u64,
@@ -718,7 +716,7 @@ fn sample_frequent_component(parent: &[AtomicU32], n: usize) -> Option<NodeId> {
     if best_cnt * 10 >= total { Some(best_root) } else { None }
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn compute_parent_serial<F: HopFilter>(
     gv: View<'_, F>,
     allowed_mask: u64,

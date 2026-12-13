@@ -1179,7 +1179,7 @@ fn compress_decompress_roundtrip_unsorted_and_no_csr_off_mode() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 fn compress_decompress_edge_cases_inplace_and_corrupt_rejection() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();

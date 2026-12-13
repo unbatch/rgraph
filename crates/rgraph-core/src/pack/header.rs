@@ -16,6 +16,7 @@ use super::{
     KNOWN_INCOMPAT_FLAGS, MAGIC, MAX_SECTION_COUNT, SECTION_OPTIONAL, SectionEntry, SectionKind, SnapshotInfo,
     VerifyMode, align_up,
 };
+use crate::bin_read::{read_f64_le, read_i64_le, read_u32_le, read_u64_le};
 use crate::hot_cols::{HotColMeta, HotColScope, HotColType, NamedHotCol};
 use crate::schema::Schema;
 use crate::snapshot::Provenance;
@@ -35,11 +36,11 @@ pub(super) fn decode_graph_stats(bytes: &[u8]) -> io::Result<Option<f64>> {
     if bytes.len() != GRAPH_STATS_BYTES {
         return Err(bad("invalid payload length (expected 16 bytes)"));
     }
-    let version = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let version = read_u32_le(bytes, 0).ok_or_else(|| bad("truncated graph stats header"))?;
     if version != GRAPH_STATS_VERSION {
         return Err(io::Error::new(ErrorKind::InvalidData, format!("graph.stats: unsupported version {version}")));
     }
-    let w = f64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let w = read_f64_le(bytes, 8).ok_or_else(|| bad("truncated graph stats payload"))?;
     if w.is_nan() {
         Ok(None)
     } else if w.is_finite() && w > 0.0 {
@@ -82,14 +83,14 @@ pub(super) fn decode_hot_col_manifest(bytes: &[u8]) -> io::Result<Vec<DecodedHot
     if bytes.len() < 8 {
         return Err(bad("truncated manifest header"));
     }
-    let version = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let version = read_u32_le(bytes, 0).ok_or_else(|| bad("truncated manifest header"))?;
     if version != HOT_COL_MANIFEST_VERSION {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("hot_cols.manifest: unsupported version {version}"),
         ));
     }
-    let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let count = read_u32_le(bytes, 4).ok_or_else(|| bad("truncated manifest header"))? as usize;
     if count > 256 {
         return Err(bad("column count exceeds 256"));
     }
@@ -104,7 +105,7 @@ pub(super) fn decode_hot_col_manifest(bytes: &[u8]) -> io::Result<Vec<DecodedHot
         let type_raw = bytes[pos + 1];
         let scope = HotColScope::from_u8(scope_raw).ok_or_else(|| bad("invalid column scope"))?;
         let col_type = HotColType::from_u8(type_raw).ok_or_else(|| bad("invalid column type"))?;
-        let name_len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let name_len = read_u32_le(bytes, pos + 4).ok_or_else(|| bad("truncated column header"))? as usize;
         pos += 8;
         if name_len == 0 || name_len > 256 || pos + name_len + 16 > bytes.len() {
             return Err(bad("invalid or truncated column name"));
@@ -116,8 +117,8 @@ pub(super) fn decode_hot_col_manifest(bytes: &[u8]) -> io::Result<Vec<DecodedHot
             return Err(bad("blank column name"));
         }
         pos += name_len;
-        let rel_offset = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
-        let elem_len = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+        let rel_offset = read_u64_le(bytes, pos).ok_or_else(|| bad("truncated column offset"))?;
+        let elem_len = read_u64_le(bytes, pos + 8).ok_or_else(|| bad("truncated column length"))?;
         pos += 16;
         if !seen.insert((scope_raw, name.clone())) {
             return Err(io::Error::new(
@@ -245,7 +246,7 @@ pub fn inspect_snapshot_bytes(bytes: &[u8], verify_checksums: bool) -> io::Resul
 ///
 /// When `verify_checksums` is `true`, verifies both section checksums (CRC32C or legacy FNV-1a)
 /// and full structural CSR, key/name index, label index, named hot column, and attribute integrity.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub fn inspect_snapshot(path: impl AsRef<Path>, verify_checksums: bool) -> io::Result<SnapshotInfo> {
     let path = path.as_ref();
     let mut file = File::open(path)?;
@@ -295,14 +296,16 @@ pub fn inspect_snapshot(path: impl AsRef<Path>, verify_checksums: bool) -> io::R
     }
     let mut prefix = [0u8; HEADER_FIXED_BYTES];
     file.read_exact(&mut prefix)?;
-    let section_count = u32::from_le_bytes(prefix[36..40].try_into().unwrap()) as usize;
+    let section_count =
+        read_u32_le(&prefix, 36).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "truncated header"))? as usize;
     if section_count > MAX_SECTION_COUNT {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("snapshot section count {section_count} exceeds maximum {MAX_SECTION_COUNT}"),
         ));
     }
-    let dataset_len = u64::from(u32::from_le_bytes(prefix[40..44].try_into().unwrap()));
+    let dataset_len =
+        u64::from(read_u32_le(&prefix, 40).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "truncated header"))?);
     let ds_end = (HEADER_FIXED_BYTES as u64)
         .checked_add(dataset_len)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "dataset length overflow"))?;
@@ -381,14 +384,16 @@ pub(super) fn read_snapshot_header_from_file(file: &mut File) -> io::Result<(Par
     file.seek(SeekFrom::Start(0))?;
     let mut prefix = [0u8; HEADER_FIXED_BYTES];
     file.read_exact(&mut prefix)?;
-    let section_count = u32::from_le_bytes(prefix[36..40].try_into().unwrap()) as usize;
+    let section_count =
+        read_u32_le(&prefix, 36).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "truncated header"))? as usize;
     if section_count > MAX_SECTION_COUNT {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("snapshot section count {section_count} exceeds maximum {MAX_SECTION_COUNT}"),
         ));
     }
-    let dataset_len = u64::from(u32::from_le_bytes(prefix[40..44].try_into().unwrap()));
+    let dataset_len =
+        u64::from(read_u32_le(&prefix, 40).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "truncated header"))?);
     let ds_end = (HEADER_FIXED_BYTES as u64)
         .checked_add(dataset_len)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "dataset length overflow"))?;
@@ -450,7 +455,7 @@ pub(super) struct ParsedHeader {
     pub(super) header_checksum: Option<u64>,
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 pub(super) fn parse_header(buf: &[u8]) -> io::Result<ParsedHeader> {
     let bad = |msg: &str| io::Error::new(ErrorKind::InvalidData, msg.to_string());
     if buf.len() < HEADER_FIXED_BYTES {
@@ -460,31 +465,31 @@ pub(super) fn parse_header(buf: &[u8]) -> io::Result<ParsedHeader> {
     if magic != MAGIC {
         return Err(bad("invalid snapshot magic (expected RGRAPH01)"));
     }
-    let format_version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+    let format_version = read_u32_le(buf, 8).ok_or_else(|| bad("truncated header"))?;
     if format_version != FORMAT_VERSION {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("unsupported snapshot version {format_version} (expected {FORMAT_VERSION})"),
         ));
     }
-    let flags = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+    let flags = read_u32_le(buf, 12).ok_or_else(|| bad("truncated header"))?;
     if (flags & INCOMPAT_FLAGS_MASK & !KNOWN_INCOMPAT_FLAGS) != 0 {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("unsupported incompatible snapshot header flags {flags:#010x}"),
         ));
     }
-    let node_count = u32::from_le_bytes(buf[16..20].try_into().unwrap());
-    let edge_count = u64::from_le_bytes(buf[20..28].try_into().unwrap());
-    let created_at = i64::from_le_bytes(buf[28..36].try_into().unwrap());
-    let section_count = u32::from_le_bytes(buf[36..40].try_into().unwrap()) as usize;
+    let node_count = read_u32_le(buf, 16).ok_or_else(|| bad("truncated header"))?;
+    let edge_count = read_u64_le(buf, 20).ok_or_else(|| bad("truncated header"))?;
+    let created_at = read_i64_le(buf, 28).ok_or_else(|| bad("truncated header"))?;
+    let section_count = read_u32_le(buf, 36).ok_or_else(|| bad("truncated header"))? as usize;
     if section_count > MAX_SECTION_COUNT {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("snapshot section count {section_count} exceeds maximum {MAX_SECTION_COUNT}"),
         ));
     }
-    let dataset_len = u32::from_le_bytes(buf[40..44].try_into().unwrap()) as usize;
+    let dataset_len = read_u32_le(buf, 40).ok_or_else(|| bad("truncated header"))? as usize;
 
     let ds_end = HEADER_FIXED_BYTES.checked_add(dataset_len).ok_or_else(|| bad("dataset length overflow"))?;
     if ds_end > buf.len() {
@@ -501,7 +506,7 @@ pub(super) fn parse_header(buf: &[u8]) -> io::Result<ParsedHeader> {
     if meta_end > buf.len() {
         return Err(bad("truncated RGRAPH01 header/directory checksum"));
     }
-    let stored = u64::from_le_bytes(buf[dir_end..meta_end].try_into().unwrap());
+    let stored = read_u64_le(buf, dir_end).ok_or_else(|| bad("truncated RGRAPH01 header/directory checksum"))?;
     let algo = ChecksumAlgo::from_header_flags(flags);
     let actual = algo.hash(&buf[..dir_end]);
     if actual != stored {
@@ -520,12 +525,12 @@ pub(super) fn parse_header(buf: &[u8]) -> io::Result<ParsedHeader> {
     let mut non_empty_ranges: Vec<(u64, u64)> = Vec::with_capacity(section_count);
     for i in 0..section_count {
         let base = dir_start + i * DIR_ENTRY_BYTES;
-        let raw_kind = u32::from_le_bytes(buf[base..base + 4].try_into().unwrap());
-        let elem_size = u32::from_le_bytes(buf[base + 4..base + 8].try_into().unwrap());
-        let offset = u64::from_le_bytes(buf[base + 8..base + 16].try_into().unwrap());
-        let elem_len = u64::from_le_bytes(buf[base + 16..base + 24].try_into().unwrap());
-        let checksum = u64::from_le_bytes(buf[base + 24..base + 32].try_into().unwrap());
-        let section_flags = u64::from_le_bytes(buf[base + 32..base + 40].try_into().unwrap());
+        let raw_kind = read_u32_le(buf, base).ok_or_else(|| bad("truncated section directory"))?;
+        let elem_size = read_u32_le(buf, base + 4).ok_or_else(|| bad("truncated section directory"))?;
+        let offset = read_u64_le(buf, base + 8).ok_or_else(|| bad("truncated section directory"))?;
+        let elem_len = read_u64_le(buf, base + 16).ok_or_else(|| bad("truncated section directory"))?;
+        let checksum = read_u64_le(buf, base + 24).ok_or_else(|| bad("truncated section directory"))?;
+        let section_flags = read_u64_le(buf, base + 32).ok_or_else(|| bad("truncated section directory"))?;
 
         if !seen_kinds.insert(raw_kind) {
             return Err(io::Error::new(ErrorKind::InvalidData, format!("duplicate snapshot section kind {raw_kind}")));

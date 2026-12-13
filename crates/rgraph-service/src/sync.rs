@@ -156,26 +156,31 @@ struct TargetArtifact {
 }
 
 /// RAII cleanup guard for temporary sync files. Prefer [`Self::remove_async`] on async paths so
-/// `fs::remove_file` executes inside `spawn_blocking`; [`Drop`] serves as a last-resort safety net.
+/// `fs::remove_file` executes inside `spawn_blocking`; [`Drop`] offloads cleanup onto Tokio's
+/// blocking pool when dropped inside a runtime (e.g. task cancellation) and falls back to
+/// synchronous removal outside a runtime.
 struct TempFileGuard {
-    path: Option<PathBuf>,
+    path: PathBuf,
+    armed: bool,
 }
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+    const fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
     }
 
     fn path(&self) -> &Path {
-        self.path.as_deref().expect("temp path active")
+        &self.path
     }
 
-    fn disarm(&mut self) -> PathBuf {
-        self.path.take().expect("temp path active")
+    const fn disarm(&mut self) {
+        self.armed = false;
     }
 
     async fn remove_async(mut self) {
-        if let Some(p) = self.path.take() {
+        if self.armed {
+            self.armed = false;
+            let p = std::mem::take(&mut self.path);
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = fs::remove_file(p);
             })
@@ -186,8 +191,16 @@ impl TempFileGuard {
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if let Some(ref p) = self.path {
-            let _ = fs::remove_file(p);
+        if self.armed {
+            self.armed = false;
+            let p = std::mem::take(&mut self.path);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(handle.spawn_blocking(move || {
+                    let _ = fs::remove_file(p);
+                }));
+            } else {
+                let _ = fs::remove_file(p);
+            }
         }
     }
 }
@@ -629,7 +642,7 @@ fn select_artifact(manifest_url: &str, manifest: &Manifest, allow_file_sync: boo
 pub(crate) fn build_http_client(allow_private_sync_urls: bool) -> Result<reqwest::Client, String> {
     // `reqwest 0.13` with `rustls-no-provider` relies on a process-wide rustls CryptoProvider.
     // Intentionally use `ring` to keep pure-Rust / CMake-free builds in slim containers and Windows.
-    #[allow(deprecated)]
+    #[expect(deprecated, reason = "intentionally use ring CryptoProvider to keep pure-Rust CMake-free builds")]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let policy =
         if allow_private_sync_urls { reqwest::redirect::Policy::limited(5) } else { reqwest::redirect::Policy::none() };
@@ -748,7 +761,7 @@ fn sha256_file_blocking(path: &Path) -> io::Result<String> {
     Ok(hex_encode(&hasher.finalize()))
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "pipeline stage keeps parameters and control flow inline")]
 async fn download_to_file_with_sha256(
     client: &reqwest::Client,
     url: &str,
@@ -955,7 +968,7 @@ pub async fn sync_dataset(
     rx.await.map_err(|_| SyncError::Failed("sync task terminated unexpectedly".to_string()))?
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 async fn sync_dataset_inner(
     state: Arc<State>,
     slot: Arc<GraphSlot>,
@@ -1107,7 +1120,7 @@ async fn sync_dataset_inner(
         .await
         .map_err(|e| format!("decompress worker failed: {e}"));
         let mut dl_guard = dl_guard;
-        let _ = dl_guard.disarm();
+        dl_guard.disarm();
         let unc_sha = match dec_res {
             Ok(Ok(h)) => h,
             Ok(Err(e)) | Err(e) => {
@@ -1277,7 +1290,7 @@ async fn sync_dataset_inner(
 
     let final_path = match persist_res {
         Ok(Ok(p)) => {
-            let _ = rgraph_guard.disarm();
+            rgraph_guard.disarm();
             p
         }
         Ok(Err(e)) => {
@@ -1365,7 +1378,7 @@ async fn sync_dataset_inner(
     };
 
     // Disarm cleanup guard before hot-swap so the live file is preserved.
-    let _ = final_guard.disarm();
+    final_guard.disarm();
 
     let snap_out = SnapshotOut::from_loaded(&new_loaded);
     let new_snap_for_warm = Arc::clone(&new_loaded.snapshot);
