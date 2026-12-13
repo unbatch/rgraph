@@ -15,28 +15,50 @@ use std::sync::Arc;
 #[cfg(feature = "mmap")]
 use memmap2::Mmap;
 
-/// Plain-old-data marker: every bit pattern is valid, with no padding or drop glue.
+mod private {
+    pub trait Sealed {}
+
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+    impl Sealed for u32 {}
+    impl Sealed for u64 {}
+    impl Sealed for i32 {}
+    impl Sealed for i64 {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
+}
+
+/// Sealed plain-old-data marker: every bit pattern is valid, with no padding or drop glue.
+///
+/// Downstream crates cannot implement this trait:
+///
+/// ```compile_fail
+/// #[derive(Clone, Copy)]
+/// struct BadZst;
+/// unsafe impl rgraph_core::region::Pod for BadZst {}
+/// ```
 ///
 /// # Safety
 ///
-/// Implementors must have no padding bytes, no invalid bit patterns, and no `Drop` glue.
-pub unsafe trait Pod: Copy + 'static {}
+/// Implementors must have no padding bytes, no invalid bit patterns, no `Drop` glue,
+/// and `std::mem::size_of::<Self>() > 0` (zero-sized types are forbidden).
+pub unsafe trait Pod: private::Sealed + Copy + Send + Sync + 'static {}
 
-// SAFETY: `u8` has no padding, all bit patterns are valid, and it has no `Drop` glue.
+// SAFETY: `u8` is a non-ZST primitive with no padding, all bit patterns valid, and no `Drop` glue.
 unsafe impl Pod for u8 {}
-// SAFETY: `u16` has no padding, all bit patterns are valid, and it has no `Drop` glue.
+// SAFETY: `u16` is a non-ZST primitive with no padding, all bit patterns valid, and no `Drop` glue.
 unsafe impl Pod for u16 {}
-// SAFETY: `u32` has no padding, all bit patterns are valid, and it has no `Drop` glue.
+// SAFETY: `u32` is a non-ZST primitive with no padding, all bit patterns valid, and no `Drop` glue.
 unsafe impl Pod for u32 {}
-// SAFETY: `u64` has no padding, all bit patterns are valid, and it has no `Drop` glue.
+// SAFETY: `u64` is a non-ZST primitive with no padding, all bit patterns valid, and no `Drop` glue.
 unsafe impl Pod for u64 {}
-// SAFETY: `i32` has no padding, all bit patterns are valid, and it has no `Drop` glue.
+// SAFETY: `i32` is a non-ZST primitive with no padding, all bit patterns valid, and no `Drop` glue.
 unsafe impl Pod for i32 {}
-// SAFETY: `i64` has no padding, all bit patterns are valid, and it has no `Drop` glue.
+// SAFETY: `i64` is a non-ZST primitive with no padding, all bit patterns valid, and no `Drop` glue.
 unsafe impl Pod for i64 {}
-// SAFETY: `f32` has no padding, all bit patterns are valid, and it has no `Drop` glue.
+// SAFETY: `f32` is a non-ZST primitive with no padding, all bit patterns valid, and no `Drop` glue.
 unsafe impl Pod for f32 {}
-// SAFETY: `f64` has no padding, all bit patterns are valid, and it has no `Drop` glue.
+// SAFETY: `f64` is a non-ZST primitive with no padding, all bit patterns valid, and no `Drop` glue.
 unsafe impl Pod for f64 {}
 
 enum Owner {
@@ -68,10 +90,10 @@ impl<T: Pod> Drop for Region<T> {
     }
 }
 
-// SAFETY: Pointee is immutable for the lifetime of the region and all owners are `Send + Sync`.
-unsafe impl<T: Pod + Send + Sync> Send for Region<T> {}
-// SAFETY: Pointee is immutable for the lifetime of the region and all owners are `Send + Sync`.
-unsafe impl<T: Pod + Send + Sync> Sync for Region<T> {}
+// SAFETY: `T: Pod` is `Send + Sync`, pointee is immutable for the lifetime of the region, and all owners are `Send + Sync`.
+unsafe impl<T: Pod> Send for Region<T> {}
+// SAFETY: `T: Pod` is `Send + Sync`, pointee is immutable for the lifetime of the region, and all owners are `Send + Sync`.
+unsafe impl<T: Pod> Sync for Region<T> {}
 
 impl<T: Pod> Default for Region<T> {
     fn default() -> Self {
@@ -109,6 +131,10 @@ impl<T: Pod> Region<T> {
     /// View `len` elements starting `offset` bytes into `map`.
     ///
     /// Rejects out-of-bounds ranges and misaligned offsets at load time.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidData` if the range overflows, extends past EOF, or is misaligned for `T`.
     #[cfg(feature = "mmap")]
     pub fn mapped(map: Arc<Mmap>, offset: usize, len: usize) -> std::io::Result<Self> {
         let bad = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string());
@@ -131,6 +157,10 @@ impl<T: Pod> Region<T> {
 
     /// View `len` elements starting `offset` bytes into a shared `Arc<Vec<u8>>` buffer without
     /// duplicating the underlying byte vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidData` if the range overflows or extends past the buffer end.
     pub fn from_shared_vec(buf: Arc<Vec<u8>>, offset: usize, len: usize) -> std::io::Result<Self> {
         let bad = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string());
         let bytes = len
@@ -166,6 +196,10 @@ impl<T: Pod> Region<T> {
     /// Uses a zero-copy slice when the buffer pointer at `offset` is naturally aligned for `T`,
     /// and transparently copies into an aligned `Vec<T>` if the caller's byte buffer is unaligned
     /// (for example, a 4-byte-aligned allocation on `wasm32` holding `u64` elements).
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidData` if the range overflows or extends past the buffer end.
     pub fn from_shared_slice(buf: Arc<[u8]>, offset: usize, len: usize) -> std::io::Result<Self> {
         let bad = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string());
         let bytes = len

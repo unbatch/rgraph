@@ -203,7 +203,7 @@ async fn full_http_contract_jobs_persistence_and_hot_reload() {
     let sc_resp = send_http(addr, "GET", "/schema", Some(app_tok), None).await;
     assert_eq!(sc_resp.status, 200);
     let sc_json: Value = serde_json::from_str(&sc_resp.body).unwrap();
-    assert!(!sc_json["edgeTypes"].as_array().unwrap().is_empty());
+    assert_ne!(sc_json["edgeTypes"].as_array().unwrap(), &Vec::<Value>::new());
 
     // 3. Pair, Yen, Shortest, Pattern, Expand with inline attrs.
     let src_key = snap1.key_of(5).to_string();
@@ -234,7 +234,7 @@ async fn full_http_contract_jobs_persistence_and_hot_reload() {
     let yens = send_http(addr, "POST", "/paths/yens", Some(app_tok), Some(&yens_body)).await;
     assert_eq!(yens.status, 200, "body: {}", yens.body);
     let yens_json: Value = serde_json::from_str(&yens.body).unwrap();
-    assert!(!yens_json["paths"].as_array().unwrap().is_empty());
+    assert_ne!(yens_json["paths"].as_array().unwrap(), &Vec::<Value>::new());
 
     let sh_body = json!({ "source": "#5", "target": "#25", "maxHops": 6, "limit": 5 }).to_string();
     let sh = send_http(addr, "POST", "/paths/shortest", Some(app_tok), Some(&sh_body)).await;
@@ -248,7 +248,7 @@ async fn full_http_contract_jobs_persistence_and_hot_reload() {
     let exp = send_http(addr, "POST", "/paths/expand", Some(app_tok), Some(&exp_body)).await;
     assert_eq!(exp.status, 200);
     let exp_json: Value = serde_json::from_str(&exp.body).unwrap();
-    assert!(!exp_json["nodes"].as_array().unwrap().is_empty());
+    assert_ne!(exp_json["nodes"].as_array().unwrap(), &Vec::<Value>::new());
 
     // 404 on unknown node.
     let nf =
@@ -283,7 +283,7 @@ async fn full_http_contract_jobs_persistence_and_hot_reload() {
         let pj: Value = serde_json::from_str(&poll.body).unwrap();
         final_status = pj["status"].as_str().unwrap().to_string();
         if final_status == "completed" {
-            assert!(!pj["matches"].as_array().unwrap().is_empty());
+            assert_ne!(pj["matches"].as_array().unwrap(), &Vec::<Value>::new());
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -641,7 +641,7 @@ async fn http_nodes_components_schema_direction_openapi_auth_and_relative_reload
     assert_eq!(comps.status, 200, "components failed: {}", comps.body);
     let comps_json: Value = serde_json::from_str(&comps.body).unwrap();
     assert!(comps_json["componentCount"].as_u64().unwrap() >= 1);
-    assert!(!comps_json["largest"].as_array().unwrap().is_empty());
+    assert_ne!(comps_json["largest"].as_array().unwrap(), &Vec::<Value>::new());
     assert!(comps_json["largest"][0]["size"].as_u64().unwrap() >= 1);
 
     // 3. POST /paths/expand with includeAttrs=true returns edge attrs.
@@ -656,7 +656,7 @@ async fn http_nodes_components_schema_direction_openapi_auth_and_relative_reload
     assert_eq!(exp.status, 200, "expand failed: {}", exp.body);
     let exp_json: Value = serde_json::from_str(&exp.body).unwrap();
     let edges = exp_json["edges"].as_array().unwrap();
-    assert!(!edges.is_empty());
+    assert_ne!(edges, &Vec::<Value>::new());
     assert!(edges.iter().any(|e| e["attrs"].is_object()), "expected attrs on expanded edges: {exp_json}");
 
     // 4. POST /paths/pair with direction="schema".
@@ -826,8 +826,12 @@ async fn http_analytics_cors_preflight_and_percent_decoded_params() {
     let ui_hdrs = ui_resp.headers.to_ascii_lowercase();
     assert!(ui_hdrs.contains("content-type: text/html"));
     assert!(ui_hdrs.contains("content-security-policy:"), "missing CSP header: {}", ui_resp.headers);
+    assert!(ui_hdrs.contains("base-uri 'none'"), "missing base-uri directive in CSP: {}", ui_resp.headers);
+    assert!(ui_hdrs.contains("object-src 'none'"), "missing object-src directive in CSP: {}", ui_resp.headers);
+    assert!(ui_hdrs.contains("form-action 'none'"), "missing form-action directive in CSP: {}", ui_resp.headers);
     assert!(ui_hdrs.contains("x-content-type-options: nosniff"), "missing nosniff header: {}", ui_resp.headers);
     assert!(ui_hdrs.contains("x-frame-options: deny"), "missing X-Frame-Options header: {}", ui_resp.headers);
+    assert!(ui_hdrs.contains("referrer-policy: no-referrer"), "missing Referrer-Policy header: {}", ui_resp.headers);
     assert!(ui_resp.body.contains("<title>rgraph Explorer</title>"));
 
     // 9. OpenAPI documents the 4 new endpoints and camelCase HealthResponse.
@@ -1919,7 +1923,10 @@ async fn http_delta_overlay_cdc_endpoints_and_reload_clear() {
     )
     .await;
     assert_eq!(meet_r.status, 200);
-    assert!(!serde_json::from_str::<Value>(&meet_r.body).unwrap()["bridges"].as_array().unwrap().is_empty());
+    assert_ne!(
+        serde_json::from_str::<Value>(&meet_r.body).unwrap()["bridges"].as_array().unwrap(),
+        &Vec::<Value>::new()
+    );
 
     let cyc_r = send_http(
         addr,
@@ -3212,7 +3219,7 @@ async fn named_predicates_dense_spill_and_cross_default_profile() {
     let snap = Snapshot::from_parts(
         schema,
         Provenance {
-            node_count: n as u32,
+            node_count: u32::try_from(n).unwrap(),
             edge_count: edges.len() as u64,
             created_at: 1_700_000_000,
             dataset: "spill-v2".into(),
