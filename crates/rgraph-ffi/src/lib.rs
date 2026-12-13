@@ -1441,8 +1441,8 @@ mod tests {
             assert_eq!(rgraph_snapshot_resolve_ref(snap, c_p0.as_ptr()), 0);
             assert_eq!(rgraph_snapshot_resolve_ref(snap, ptr::null()), -1);
             // Invalid UTF-8 C string must fail cleanly via `cstr_to_str`.
-            let bad_utf8: [c_char; 3] = [-1i8 as c_char, -2i8 as c_char, 0];
-            assert_eq!(rgraph_snapshot_resolve_ref(snap, bad_utf8.as_ptr()), -1);
+            let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+            assert_eq!(rgraph_snapshot_resolve_ref(snap, bad_utf8.as_ptr().cast::<c_char>()), -1);
             let err_utf8 = rgraph_last_error();
             assert!(!err_utf8.is_null());
             assert!(CStr::from_ptr(err_utf8).to_string_lossy().contains("UTF-8"));

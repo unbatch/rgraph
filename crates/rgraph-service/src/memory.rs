@@ -344,12 +344,9 @@ pub fn detect_limit() -> Option<u64> {
         unsafe extern "system" {
             fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "Win32 MEMORYSTATUSEX is a fixed 64-byte struct whose size always fits in u32"
-        )]
+        let dw_length = u32::try_from(std::mem::size_of::<MemoryStatusEx>()).ok()?;
         let mut status = MemoryStatusEx {
-            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_length,
             dw_memory_load: 0,
             ull_total_phys: 0,
             ull_avail_phys: 0,
@@ -382,18 +379,12 @@ pub fn detect_limit() -> Option<u64> {
         const CTL_HW: i32 = 6;
         const HW_MEMSIZE: i32 = 24;
         let mib = [CTL_HW, HW_MEMSIZE];
+        let mib_len = u32::try_from(mib.len()).ok()?;
         let mut memsize: u64 = 0;
         let mut len: usize = std::mem::size_of::<u64>();
         // SAFETY: `mib` has 2 elements and `oldp` points to initialized `u64` of length `len`.
         let rc = unsafe {
-            sysctl(
-                mib.as_ptr(),
-                mib.len() as u32,
-                (&raw mut memsize).cast::<c_void>(),
-                &raw mut len,
-                std::ptr::null(),
-                0,
-            )
+            sysctl(mib.as_ptr(), mib_len, (&raw mut memsize).cast::<c_void>(), &raw mut len, std::ptr::null(), 0)
         };
         if rc == 0 && len == std::mem::size_of::<u64>() && memsize > 0 {
             return Some(memsize);

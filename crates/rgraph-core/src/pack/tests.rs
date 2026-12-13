@@ -8,6 +8,7 @@ use crate::attrs::{AttrValue, EdgeAttrs, EdgeAttrsBuilder, NodeAttrs, NodeAttrsB
 use crate::csr_codec;
 use crate::graph::build_csr;
 use crate::hot_cols::{HotColScope, NamedHotCol};
+#[cfg(not(target_family = "wasm"))]
 use crate::region::Region;
 use crate::schema::Schema;
 use crate::snapshot::{Provenance, Snapshot};
@@ -372,6 +373,7 @@ fn inspect_verify_detects_corrupt_attribute_structure_with_valid_checksum() {
     let _ = fs::remove_file(&path);
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn parallel_checksum_path_verifies_and_detects_corruption_for_large_sections() {
     // 140_000 nodes gives >= 2 sections >= 1 MiB (KeyOff/NameOff/KeyHashes are 140k * 8B > 1.1 MiB),

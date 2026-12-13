@@ -32,7 +32,7 @@ mod private {
 ///
 /// Downstream crates cannot implement this trait:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// #[derive(Clone, Copy)]
 /// struct BadZst;
 /// unsafe impl rgraph_core::region::Pod for BadZst {}
