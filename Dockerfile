@@ -10,8 +10,10 @@ ENV RGRAPH_GIT_SHA=${RGRAPH_GIT_SHA}
 COPY Cargo.toml Cargo.lock README.md LICENSE ./
 COPY crates ./crates
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+ARG TARGETARCH
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
     cargo build --locked --release -p rgraph-cli -p rgraph-service --features rgraph-cli/parquet \
     && install -D target/release/rgraph /out/rgraph \
     && install -D target/release/rgraphd /out/rgraphd \

@@ -189,6 +189,10 @@ jobs:
           workspaces: |
             . -> target
             crates/rgraph-py -> crates/rgraph-py/target
+      - name: Prepare wheel output directory (host-owned for manylinux Docker)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: mkdir -p crates/rgraph-py/dist
       - name: Build abi3-py39 wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
@@ -202,6 +206,9 @@ jobs:
         run: |
           set -euo pipefail
           cd crates/rgraph-py/dist
+          if [ ! -w . ] && command -v sudo >/dev/null 2>&1; then
+            sudo chown -R "$(id -u):$(id -g)" .
+          fi
           for whl in *.whl; do
             if command -v sha256sum >/dev/null 2>&1; then
               sha256sum "${whl}" > "${whl}.sha256"
