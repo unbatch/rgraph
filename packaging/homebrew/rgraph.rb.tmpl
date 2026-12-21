@@ -1,0 +1,43 @@
+class Rgraph < Formula
+  desc "Zero-bloat memory-mapped CSR graph engine, HTTP service, and MCP server"
+  homepage "https://github.com/unbatch/rgraph"
+  version "{{VERSION}}"
+  license "Apache-2.0"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/unbatch/rgraph/releases/download/v{{VERSION}}/rgraph-v{{VERSION}}-macos-arm64.tar.gz"
+      sha256 "{{SHA256_MACOS_ARM64}}"
+    end
+
+    on_intel do
+      url "https://github.com/unbatch/rgraph/releases/download/v{{VERSION}}/rgraph-v{{VERSION}}-macos-x86_64.tar.gz"
+      sha256 "{{SHA256_MACOS_X86_64}}"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/unbatch/rgraph/releases/download/v{{VERSION}}/rgraph-v{{VERSION}}-linux-arm64.tar.gz"
+      sha256 "{{SHA256_LINUX_ARM64}}"
+    end
+
+    on_intel do
+      url "https://github.com/unbatch/rgraph/releases/download/v{{VERSION}}/rgraph-v{{VERSION}}-linux-x86_64.tar.gz"
+      sha256 "{{SHA256_LINUX_X86_64}}"
+    end
+  end
+
+  def install
+    bin.install "rgraph", "rgraphd", "rgraph-mcp"
+    include.install "rgraph.h"
+    lib.install "librgraph_ffi.dylib" if OS.mac?
+    lib.install "librgraph_ffi.so" if OS.linux?
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/rgraph --version")
+    assert_match version.to_s, shell_output("#{bin}/rgraphd --version")
+    assert_match version.to_s, shell_output("#{bin}/rgraph-mcp --version")
+  end
+end

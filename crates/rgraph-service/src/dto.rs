@@ -891,6 +891,8 @@ pub struct CyclesRequest {
     #[serde(default)]
     pub named_predicates: Option<Vec<NamedPredicateRequest>>,
     #[serde(default)]
+    pub temporal: Option<TemporalRequest>,
+    #[serde(default)]
     pub include_attrs: bool,
 }
 

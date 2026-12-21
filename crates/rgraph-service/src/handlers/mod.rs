@@ -38,6 +38,8 @@ const MAX_MCP_BODY_BYTES: usize = 1 << 20;
 pub fn router(state: Arc<State>) -> Router {
     let max_body = state.config.max_body_bytes;
     let cors_origin = state.config.cors_allow_origin.clone();
+    #[cfg(feature = "auth")]
+    let auth_runtime = state.auth.clone();
     let app = Router::new()
         .route("/", get(ui::explorer_ui))
         .route("/paths/pair", post(query::pair))
@@ -91,17 +93,24 @@ pub fn router(state: Arc<State>) -> Router {
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state);
 
+    #[cfg(feature = "auth")]
+    let app = if let Some(ref auth_rt) = auth_runtime { auth_rt.mount_routes(app) } else { app };
+    #[cfg(feature = "auth")]
+    let auth_enabled = auth_runtime.is_some();
+    #[cfg(not(feature = "auth"))]
+    let auth_enabled = false;
+
     if let Some(origin) = cors_origin {
         app.layer(middleware::from_fn(move |req: Request<Body>, next: Next| {
             let origin = origin.clone();
-            async move { cors_middleware(req, next, &origin).await }
+            async move { cors_middleware(req, next, &origin, auth_enabled).await }
         }))
     } else {
         app
     }
 }
 
-async fn cors_middleware(req: Request<Body>, next: Next, origin: &str) -> Response {
+async fn cors_middleware(req: Request<Body>, next: Next, origin: &str, auth_enabled: bool) -> Response {
     let mut resp =
         if req.method() == Method::OPTIONS { StatusCode::NO_CONTENT.into_response() } else { next.run(req).await };
     let h = resp.headers_mut();
@@ -109,12 +118,17 @@ async fn cors_middleware(req: Request<Body>, next: Next, origin: &str) -> Respon
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
         if origin != "*" {
             h.append(header::VARY, HeaderValue::from_static("Origin"));
+            if auth_enabled {
+                h.insert(header::ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
+            }
         }
     }
     h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, DELETE, OPTIONS"));
     h.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version"),
+        HeaderValue::from_static(
+            "Authorization, Content-Type, X-Requested-With, X-CSRF-Token, Mcp-Session-Id, Mcp-Protocol-Version",
+        ),
     );
     h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
     resp
@@ -195,8 +209,18 @@ pub(crate) struct Audit<'s> {
 }
 
 impl<'s> Audit<'s> {
-    pub(crate) fn begin(state: &'s State, headers: &HeaderMap, endpoint: Endpoint) -> Result<Self, Response> {
-        let (client_name, admin, allowed_graphs) = authorize(state, headers, endpoint)?;
+    pub(crate) async fn begin(state: &'s State, headers: &HeaderMap, endpoint: Endpoint) -> Result<Self, Response> {
+        let method = default_method_for_endpoint(endpoint);
+        Self::begin_with_method(state, headers, &method, endpoint).await
+    }
+
+    pub(crate) async fn begin_with_method(
+        state: &'s State,
+        headers: &HeaderMap,
+        method: &Method,
+        endpoint: Endpoint,
+    ) -> Result<Self, Response> {
+        let (client_name, admin, allowed_graphs) = authorize(state, headers, method, endpoint).await?;
         Ok(Self { state, client_name, admin, allowed_graphs, endpoint, started: Instant::now(), fields: Map::new() })
     }
 
@@ -276,11 +300,63 @@ impl<'s> Audit<'s> {
     }
 }
 
-fn authorize(
+fn default_method_for_endpoint(endpoint: Endpoint) -> Method {
+    match endpoint {
+        Endpoint::Schema
+        | Endpoint::NodeGet
+        | Endpoint::NodeSearch
+        | Endpoint::Components
+        | Endpoint::Graphs
+        | Endpoint::JobsList
+        | Endpoint::JobsGet => Method::GET,
+        Endpoint::JobsDelete => Method::DELETE,
+        Endpoint::Pair
+        | Endpoint::Yens
+        | Endpoint::Shortest
+        | Endpoint::Pattern
+        | Endpoint::Expand
+        | Endpoint::Reach
+        | Endpoint::Meet
+        | Endpoint::Cycles
+        | Endpoint::Ppr
+        | Endpoint::JobsSubmit
+        | Endpoint::Reload
+        | Endpoint::Delta
+        | Endpoint::Sync
+        | Endpoint::Mcp => Method::POST,
+    }
+}
+
+#[cfg_attr(
+    not(feature = "auth"),
+    expect(
+        clippy::unused_async,
+        reason = "awaits RgraphAuthRuntime::authenticate_request when feature = auth is enabled"
+    )
+)]
+async fn authorize(
     state: &State,
     headers: &HeaderMap,
+    method: &Method,
     endpoint: Endpoint,
 ) -> Result<(String, bool, Option<Vec<String>>), Response> {
+    #[cfg(feature = "auth")]
+    if let Some(ref auth_rt) = state.auth {
+        let require_admin = matches!(endpoint, Endpoint::Reload | Endpoint::Delta | Endpoint::Sync);
+        match auth_rt.authenticate_request(headers, method, require_admin, None).await {
+            Ok(Some(id)) => return Ok((id.client_name, id.admin, id.allowed_graphs)),
+            Ok(None) => {}
+            Err(rej) => {
+                let reject_kind =
+                    if rej.status == StatusCode::FORBIDDEN { Reject::Forbidden } else { Reject::Unauthorized };
+                state.metrics.record_err(endpoint, reject_kind, std::time::Duration::ZERO);
+                return Err(rej.into_response());
+            }
+        }
+    }
+    #[cfg(not(feature = "auth"))]
+    let _ = method;
+
     let has_auth = headers.contains_key(header::AUTHORIZATION);
     let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
     if let Some(client) = state.config.client(auth_header) {
@@ -565,7 +641,7 @@ async fn mcp_handler(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Mcp) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::Mcp).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };

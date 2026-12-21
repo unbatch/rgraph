@@ -40,6 +40,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p rgraph-service --features auth --all-targets -- -D warnings
       - run: cargo clippy --locked -p rgraph-core --no-default-features --all-targets -- -D warnings
       - run: cargo clippy --locked -p rgraph-cli --features parquet --all-targets -- -D warnings
       - env:
@@ -124,7 +125,8 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --workspace --features rgraph-cli/parquet --no-deps
       - if: matrix.os == 'ubuntu-latest'
-        run: cargo package --locked --no-verify -p rgraph-core -p rgraph-cli -p rgraph-service -p rgraph-ffi -p rgraph-wasm
+        # TODO: add `-p rgraph-service` back once `unbatch-auth` is published to crates.io
+        run: cargo package --locked --no-verify -p rgraph-core -p rgraph-cli -p rgraph-ffi -p rgraph-wasm
 
   test-service:
     name: Test Service & MCP (${{ matrix.os }})
@@ -138,6 +140,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p rgraph-service
+      - run: cargo test --locked -p rgraph-service --features auth
 
   test-wasm:
     name: Test WASM

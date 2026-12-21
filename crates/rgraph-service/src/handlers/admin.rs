@@ -7,7 +7,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, JsonRejection};
 use axum::extract::{Path as AxumPath, State as AxumState};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
@@ -41,21 +41,41 @@ pub(super) async fn readyz(AxumState(state): AxumState<Arc<State>>, headers: Hea
         )
             .into_response();
     }
-    let has_auth = headers.contains_key(header::AUTHORIZATION);
-    let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    let include_snapshot = if let Some(client) = state.config.client(auth_header) {
-        client.allowed_graphs.as_deref().is_none_or(|list| list.iter().any(|g| g == &state.default_graph))
-    } else {
-        !has_auth && state.config.allow_anonymous
-    };
+    let mut include_snapshot = false;
+    #[cfg(feature = "auth")]
+    if let Some(ref auth_rt) = state.auth
+        && let Ok(Some(id)) = auth_rt.authenticate_request(&headers, &Method::GET, false, None).await
+    {
+        include_snapshot = id.can_access_graph(&state.default_graph);
+    }
+    if !include_snapshot {
+        let has_auth = headers.contains_key(header::AUTHORIZATION);
+        let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+        include_snapshot = if let Some(client) = state.config.client(auth_header) {
+            client.allowed_graphs.as_deref().is_none_or(|list| list.iter().any(|g| g == &state.default_graph))
+        } else {
+            !has_auth && state.config.allow_anonymous
+        };
+    }
     let snapshot = include_snapshot.then(|| SnapshotOut::from_loaded(&state.loaded()));
     Json(ReadyResponse { ready: true, version: rgraph_core::VERSION, snapshot }).into_response()
 }
 
 pub(super) async fn metrics_handler(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> Response {
-    let has_auth = headers.contains_key(header::AUTHORIZATION);
-    let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    let allowed = state.config.client(auth_header).is_some() || (!has_auth && state.config.allow_anonymous);
+    let mut allowed = false;
+    #[cfg(feature = "auth")]
+    if let Some(ref auth_rt) = state.auth {
+        match auth_rt.authenticate_request(&headers, &Method::GET, false, None).await {
+            Ok(Some(_)) => allowed = true,
+            Ok(None) => {}
+            Err(rej) => return rej.into_response(),
+        }
+    }
+    if !allowed {
+        let has_auth = headers.contains_key(header::AUTHORIZATION);
+        let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+        allowed = state.config.client(auth_header).is_some() || (!has_auth && state.config.allow_anonymous);
+    }
     if !allowed {
         let audit = json!({
             "kind": "auth",
@@ -115,7 +135,7 @@ pub(super) async fn openapi_handler() -> impl IntoResponse {
 }
 
 pub(super) async fn graphs_catalog(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> Response {
-    let audit = match Audit::begin(&state, &headers, Endpoint::Graphs) {
+    let audit = match Audit::begin(&state, &headers, Endpoint::Graphs).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -174,7 +194,7 @@ async fn reload_impl(
     dataset: Option<String>,
     body: Result<Json<ReloadRequest>, JsonRejection>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Reload) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::Reload).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -429,7 +449,7 @@ pub(super) async fn delta_get_graph(
 }
 
 async fn delta_get_impl(state: Arc<State>, headers: HeaderMap, dataset: Option<String>) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Delta) {
+    let mut audit = match Audit::begin_with_method(&state, &headers, &Method::GET, Endpoint::Delta).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -467,7 +487,7 @@ async fn delta_apply_impl(
     dataset: Option<String>,
     body: Result<Json<DeltaApplyRequest>, JsonRejection>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Delta) {
+    let mut audit = match Audit::begin_with_method(&state, &headers, &Method::POST, Endpoint::Delta).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -551,7 +571,7 @@ pub(super) async fn delta_clear_graph(
 }
 
 async fn delta_clear_impl(state: Arc<State>, headers: HeaderMap, dataset: Option<String>) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Delta) {
+    let mut audit = match Audit::begin_with_method(&state, &headers, &Method::DELETE, Endpoint::Delta).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -592,7 +612,7 @@ pub(super) async fn sync_get_graph(
 }
 
 async fn sync_get_impl(state: Arc<State>, headers: HeaderMap, dataset: Option<String>) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Sync) {
+    let mut audit = match Audit::begin_with_method(&state, &headers, &Method::GET, Endpoint::Sync).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -629,7 +649,7 @@ async fn sync_trigger_impl(
     dataset: Option<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Sync) {
+    let mut audit = match Audit::begin_with_method(&state, &headers, &Method::POST, Endpoint::Sync).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };

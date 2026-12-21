@@ -8,6 +8,7 @@
 //! - Constant-time bearer authentication (plus optional `allow_anonymous` for local dev);
 //! - Built-in `OpenAPI` 3.1 specification (`GET /openapi.json`) and Prometheus `/metrics`.
 
+pub mod auth;
 pub mod dto;
 pub mod handlers;
 pub mod jobs;
@@ -299,6 +300,7 @@ pub struct Config {
     pub cors_allow_origin: Option<String>,
     pub allow_anonymous: bool,
     pub clients: Vec<Client>,
+    pub auth: auth::AuthSectionConfig,
     pub audit: AuditSink,
     max_results_explicit: bool,
 }
@@ -357,6 +359,7 @@ impl Config {
             cors_allow_origin: None,
             allow_anonymous: false,
             clients,
+            auth: auth::AuthSectionConfig::default(),
             audit: AuditSink::Stdout,
             max_results_explicit: false,
         };
@@ -1071,6 +1074,8 @@ pub struct State {
     pub(crate) reload_mem_lock: tokio::sync::Mutex<()>,
     components_reserved_bytes: Arc<AtomicUsize>,
     pub(crate) sync_http_client: reqwest::Client,
+    #[cfg(feature = "auth")]
+    pub auth: Option<Arc<auth::RgraphAuthRuntime>>,
     shutting_down: AtomicBool,
 }
 
@@ -1298,8 +1303,57 @@ impl State {
             reload_mem_lock: tokio::sync::Mutex::new(()),
             components_reserved_bytes: Arc::new(AtomicUsize::new(0)),
             sync_http_client,
+            #[cfg(feature = "auth")]
+            auth: None,
             shutting_down: AtomicBool::new(false),
         }))
+    }
+
+    /// Async variant of [`State::load`] that also initializes the optional `unbatch-auth` runtime
+    /// when `[auth]` is enabled in configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if snapshot loading, memory planning, or `[auth]` initialization fails.
+    #[cfg_attr(
+        not(feature = "auth"),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "awaits RgraphAuthRuntime::from_config when feature = auth is enabled"
+        )
+    )]
+    pub async fn load_async(config: Config) -> io::Result<Arc<Self>> {
+        config.auth.validate().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        #[cfg(feature = "auth")]
+        let auth_runtime = if config.auth.enabled {
+            let rt = auth::RgraphAuthRuntime::from_config(&config.auth)
+                .await
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            Some(Arc::new(rt))
+        } else {
+            None
+        };
+        let state = Self::load(config)?;
+        #[cfg(feature = "auth")]
+        if let Some(rt) = auth_runtime {
+            return Ok(state.with_auth_runtime(rt));
+        }
+        Ok(state)
+    }
+
+    /// Attach a pre-built [`auth::RgraphAuthRuntime`] to a loaded [`State`] (useful for embedded
+    /// servers and integration tests).
+    #[cfg(feature = "auth")]
+    #[must_use]
+    pub fn with_auth_runtime(self: Arc<Self>, runtime: Arc<auth::RgraphAuthRuntime>) -> Arc<Self> {
+        match Arc::try_unwrap(self) {
+            Ok(mut inner) => {
+                inner.auth = Some(runtime);
+                Arc::new(inner)
+            }
+            Err(arc) => arc,
+        }
     }
 
     /// Borrow a pooled [`AccelScratch`] arena; automatically calls [`AccelScratch::release`] and
@@ -1588,6 +1642,10 @@ pub async fn serve(state: Arc<State>, listener: TcpListener) -> io::Result<()> {
         h.abort();
     }
     state.jobs.shutdown_persist();
+    #[cfg(feature = "auth")]
+    if let Some(ref auth_rt) = state.auth {
+        auth_rt.shutdown().await;
+    }
     res
 }
 

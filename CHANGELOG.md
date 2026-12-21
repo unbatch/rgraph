@@ -3,6 +3,14 @@
 All notable changes to `rgraph` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-22
+
+### Added
+- **Temporal AML Cycles (`rgraph-core`, `rgraph-service`)**: added `analytics::cycles_temporal`, `CyclesQuery::temporal`, `QueryEngine::cycles` chronological `TemporalBounds` support (`monotonic`, `min_ts`, `max_ts`, `min_gap`, `max_gap`), and `CyclesRequest.temporal` in HTTP `/v1/graphs/{dataset}/paths/cycles`, OpenAPI 3.1, and MCP `find_cycles`.
+- **Web Graph Explorer v2 (`rgraph-service`)**: zero-CDN, zero-`innerHTML` Explorer upgrades — PNG (2x DPR, capped), standalone SVG, formula-injection-safe CSV, and JSON subgraph downloads; client-side Visual Filter Bar with dual-thumb Temporal Range Slider and "Apply to Query"; temporal cycles form inputs; Inspector v2 (filtered degree/amount breakdown, pin/hide/restore, Add to Meet, Run PPR); and graceful `/auth/me` session indicator.
+- **Enterprise Auth in `rgraphd` (`rgraph-service --features auth`)**: opt-in `unbatch-auth v0.2.0` integration supporting local accounts, OIDC, LDAP/AD, scoped API tokens (`rg_`), single-file pure-Rust `redb` persistence, fail-closed `Principal`/group -> dataset ACL mapping, CSRF protection, and CEF SIEM audit logging while preserving 100% backward compatibility with static `[clients.*]` Bearer tokens.
+- **`v1.0` Compatibility Freeze Prep & Packaging (`rgraph-core`, `rgraph-ffi`, `rgraph-service`, `packaging/`, `.github/workflows/release.yml`)**: `docs/compatibility-v1.md`, automated `RGRAPH01` / 39-symbol C-ABI / `/v1/` OpenAPI & MCP contract freeze tests, Homebrew formula template, `rgraph-py` `abi3-py39` wheel matrix, and multi-arch OCI + SPDX/CycloneDX SBOM release artifacts (`# TODO` stubs for future crates.io/PyPI/GHCR orgs).
+
 ## [0.1.3] - 2026-12-09
 
 ### Added

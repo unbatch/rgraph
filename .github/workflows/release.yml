@@ -20,35 +20,51 @@ jobs:
   verify:
     name: Verify Tag & Release Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.100
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Verify tag matches workspace, Python manifests, and CHANGELOG
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           python3 scripts/release_meta.py --tag "${TAG}" --verify
-      - run: cargo fmt --all -- --check
-      - run: cargo fmt --manifest-path crates/rgraph-py/Cargo.toml -- --check
-      - run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo clippy --locked -p rgraph-cli --features parquet --all-targets -- -D warnings
-      - env:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path crates/rgraph-py/Cargo.toml -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p rgraph-core --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p rgraph-cli --features parquet --all-targets -- -D warnings
+      - shell: bash
+        env:
           PYO3_NO_PYTHON: "1"
-        run: cargo clippy --manifest-path crates/rgraph-py/Cargo.toml --locked --features pyo3/extension-module --all-targets -- -D warnings
-      - uses: EmbarkStudios/cargo-deny-action@v2
-      - uses: EmbarkStudios/cargo-deny-action@v2
+        run: |
+          set -euo pipefail
+          cargo clippy --manifest-path crates/rgraph-py/Cargo.toml --locked --features pyo3/extension-module --all-targets -- -D warnings
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           manifest-path: crates/rgraph-py/Cargo.toml
-      - run: cargo test --locked --release --workspace --features rgraph-cli/parquet
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --workspace --features rgraph-cli/parquet
 
   build:
     name: Build (${{ matrix.target_label }})
     needs: [verify]
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -62,23 +78,28 @@ jobs:
           - os: macos-latest
             target_label: macos-arm64
             ffi_lib: librgraph_ffi.dylib
+          - os: macos-15-intel
+            target_label: macos-x86_64
+            ffi_lib: librgraph_ffi.dylib
           - os: windows-latest
             target_label: windows-x86_64
             ffi_lib: rgraph_ffi.dll
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.100
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binaries & C-ABI library
         shell: bash
         run: |
+          set -euo pipefail
           export RGRAPH_GIT_SHA="${GITHUB_SHA::12}"
           cargo build --locked --release -p rgraph-cli -p rgraph-service -p rgraph-ffi --features rgraph-cli/parquet
       - name: Smoke-test and package archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
+          set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             REF_LABEL="${GITHUB_REF_NAME//\//-}"
           else
@@ -123,38 +144,215 @@ jobs:
           $shaPath = Join-Path (Resolve-Path dist) "$archive.sha256"
           [System.IO.File]::WriteAllText($shaPath, "$hash  $archive`n", [System.Text.UTF8Encoding]::new($false))
           Get-Content "dist/$archive.sha256"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-${{ matrix.target_label }}
+          path: dist/*
+
+  build-wheels:
+    name: Build Python Wheel (${{ matrix.label }})
+    needs: [verify]
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x86_64
+            target: x86_64
+            manylinux: auto
+            interpreter: python3.12
+          - os: ubuntu-24.04-arm
+            label: linux-arm64
+            target: aarch64
+            manylinux: auto
+            interpreter: python3.12
+          - os: macos-latest
+            label: macos-arm64
+            target: aarch64
+            manylinux: ""
+            interpreter: python
+          - os: windows-latest
+            label: windows-x64
+            target: x64
+            manylinux: ""
+            interpreter: python
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            . -> target
+            crates/rgraph-py -> crates/rgraph-py/target
+      - name: Build abi3-py39 wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          target: ${{ matrix.target }}
+          working-directory: crates/rgraph-py
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --out dist -i ${{ matrix.interpreter }}
+      - name: Checksum wheel (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd crates/rgraph-py/dist
+          for whl in *.whl; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${whl}" > "${whl}.sha256"
+            else
+              shasum -a 256 "${whl}" > "${whl}.sha256"
+            fi
+            cat "${whl}.sha256"
+          done
+      - name: Checksum wheel (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location crates/rgraph-py/dist
+          Get-ChildItem -Filter *.whl | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
+            $shaPath = Join-Path $_.DirectoryName "$($_.Name).sha256"
+            [System.IO.File]::WriteAllText($shaPath, "$hash  $($_.Name)`n", [System.Text.UTF8Encoding]::new($false))
+            Get-Content $shaPath
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wheels-${{ matrix.label }}
+          path: crates/rgraph-py/dist/*
+
+  build-sdist:
+    name: Build Python sdist
+    needs: [verify]
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Build sdist
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          command: sdist
+          working-directory: crates/rgraph-py
+          args: --out dist
+      - name: Checksum sdist
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd crates/rgraph-py/dist
+          for pkg in *.tar.gz; do
+            sha256sum "${pkg}" > "${pkg}.sha256"
+            cat "${pkg}.sha256"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wheels-sdist
+          path: crates/rgraph-py/dist/*
+
+  oci-sbom:
+    name: Multi-Arch OCI Dry-Run & SBOM
+    needs: [verify]
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build multi-arch OCI image (dry-run, no registry push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: |
+            RGRAPH_GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # TODO: enable GHCR push + cosign keyless signing once GHCR package permissions & OIDC are configured:
+      # - Login to ghcr.io with `packages: write`, set `push: true`, `sbom: true`, `provenance: mode=max`,
+      #   tags `ghcr.io/unbatch/rgraph:${TAG}` and `:latest`, and sign the image digest with `sigstore/cosign-installer`.
+      - name: Resolve SBOM filename prefix
+        id: ref_label
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            REF_LABEL="${GITHUB_REF_NAME//\//-}"
+          else
+            REF_LABEL="${GITHUB_SHA::12}"
+          fi
+          mkdir -p dist
+          echo "label=${REF_LABEL}" >> "${GITHUB_OUTPUT}"
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: dist/rgraph-${{ steps.ref_label.outputs.label }}.cdx.json
+          upload-artifact: false
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist/rgraph-${{ steps.ref_label.outputs.label }}.spdx.json
+          upload-artifact: false
+      - name: Checksum SBOM artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          for f in *.cdx.json *.spdx.json; do
+            sha256sum "${f}" > "${f}.sha256"
+            cat "${f}.sha256"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sbom
           path: dist/*
 
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build]
+    needs: [build, build-wheels, build-sdist, oci-sbom]
+    timeout-minutes: 20
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: release-assets
           merge-multiple: true
-      - name: Generate combined SHA256SUMS and release notes
+      - name: Generate combined SHA256SUMS, Homebrew formula, and release notes
         shell: bash
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           cat release-assets/*.sha256 | tr -d '\r' | sort -k2 > release-assets/SHA256SUMS
           rm -f release-assets/*.sha256
           cat release-assets/SHA256SUMS
-          python3 scripts/release_meta.py --tag "${TAG}" --verify --sums release-assets/SHA256SUMS --out release-notes.md
+          (cd release-assets && sha256sum -c SHA256SUMS)
+          python3 scripts/release_meta.py \
+            --tag "${TAG}" \
+            --verify \
+            --sums release-assets/SHA256SUMS \
+            --out release-notes.md \
+            --homebrew-out release-assets/rgraph.rb
           cat release-notes.md
       - name: Create or update GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           PRERELEASE_FLAG=()
           if [[ "${TAG}" == *-* ]]; then
@@ -166,12 +364,19 @@ jobs:
           else
             gh release create "${TAG}" release-assets/* --title "rgraph ${TAG}" --notes-file release-notes.md "${PRERELEASE_FLAG[@]}"
           fi
+      # TODO: enable once crates.io / PyPI organizations are created:
+      # - crates.io: publish `rgraph-core`, then `rgraph-cli`, `rgraph-service`, and `rgraph-ffi`
+      #   via `cargo publish --locked` using a scoped crates.io token / Trusted Publishing.
+      # - PyPI: upload `release-assets/rgraph_py-*.whl` and `release-assets/rgraph_py-*.tar.gz` via
+      #   `pypa/gh-action-pypi-publish` with OIDC Trusted Publisher (`id-token: write`).
+      # - Homebrew tap: push rendered `release-assets/rgraph.rb` to `unbatch/homebrew-tap`.
       - name: Notify unbatch/site to rebuild docs
         shell: bash
         env:
           TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           if [ -z "$TOKEN" ]; then
             echo "::warning::SITE_DISPATCH_TOKEN is not set; skipping unbatch/site docs dispatch for ${TAG}"
             exit 0

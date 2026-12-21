@@ -68,7 +68,7 @@
   .app {
     display: grid;
     grid-template-rows: 50px 1fr;
-    grid-template-columns: 332px 1fr 324px;
+    grid-template-columns: 332px 1fr 336px;
     height: 100vh; width: 100vw;
   }
   header {
@@ -77,7 +77,7 @@
     padding: 0 14px; gap: 12px;
     background: var(--bg-panel); border-bottom: 1px solid var(--border);
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; flex-shrink: 0; }
   .brand-badge {
     background: var(--accent-bg); color: #fff; font-family: var(--font-mono);
     font-size: 11px; padding: 2px 7px; border-radius: 5px; letter-spacing: 0.02em;
@@ -91,6 +91,21 @@
     border-radius: 999px; font-size: 11px; font-weight: 600;
     background: rgba(210, 153, 34, 0.18); border: 1px solid var(--warn); color: var(--warn);
   }
+  .auth-user {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding-left: 6px; border-left: 1px solid var(--border);
+  }
+  .auth-badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 999px;
+    background: rgba(63, 185, 80, 0.14); border: 1px solid var(--ok);
+    color: var(--text); font-family: var(--font-mono); font-size: 11.5px;
+    max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .auth-badge::before {
+    content: ""; display: inline-block; width: 6px; height: 6px;
+    border-radius: 50%; background: var(--ok); flex-shrink: 0;
+  }
   details.adv-filters {
     margin-bottom: 8px; padding: 6px 8px; border: 1px solid var(--border);
     border-radius: 6px; background: var(--bg-elev);
@@ -103,12 +118,15 @@
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); margin-right: 4px; }
   .dot.ok { background: var(--ok); }
   .dot.err { background: var(--err); }
-  .hdr-actions { display: flex; align-items: center; gap: 8px; }
+  .hdr-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 
   .btn, select, input, textarea {
     font-family: inherit; font-size: 12.5px; color: var(--text);
     background: var(--bg-elev); border: 1px solid var(--border); border-radius: 6px;
     padding: 6px 9px; min-height: 28px;
+  }
+  input[type="range"] {
+    padding: 0; min-height: auto; border: none; background: transparent;
   }
   input:focus-visible, select:focus-visible, textarea:focus-visible { border-color: var(--accent); }
   .btn {
@@ -122,7 +140,9 @@
   .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .btn-primary { background: var(--accent-bg); border-color: var(--accent-bg); color: #fff; }
   .btn-primary:hover:not(:disabled) { background: var(--accent-bg-hover); border-color: var(--accent-bg-hover); }
+  .btn-warn { border-color: var(--warn); color: var(--warn); }
   .btn-sm { padding: 4px 8px; font-size: 11.5px; min-height: 26px; }
+  .btn-xs { padding: 2px 7px; font-size: 11px; min-height: 22px; }
   a.btn { text-decoration: none; }
 
   aside {
@@ -163,6 +183,10 @@
     font-family: var(--font-sans); color: var(--text); border-color: var(--border);
   }
   .chip-example:hover { border-color: var(--accent); background: var(--border); }
+  .chip-hidden {
+    background: rgba(210, 153, 34, 0.16); border-color: var(--warn); color: var(--warn);
+    font-family: var(--font-sans); font-weight: 600;
+  }
 
   .tabs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
   .tab {
@@ -184,13 +208,82 @@
   .check-row input { width: auto; min-height: auto; }
   .actions { display: flex; gap: 6px; flex-wrap: wrap; }
 
-  .stage { position: relative; background: var(--canvas-bg); overflow: hidden; }
+  .stage {
+    display: flex; flex-direction: column;
+    background: var(--canvas-bg); overflow: hidden; min-width: 0; min-height: 0;
+  }
+  .vf-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+    padding: 7px 10px;
+    background: var(--bg-panel); border-bottom: 1px solid var(--border);
+    font-size: 11.5px; flex-shrink: 0;
+  }
+  .vf-group {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
+  }
+  .vf-label {
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.05em; color: var(--muted); white-space: nowrap;
+  }
+  .vf-readout {
+    font-family: var(--font-mono); font-size: 11px; color: var(--text);
+    white-space: nowrap;
+  }
+  .vf-readout.muted { color: var(--muted); }
+  .dual-range {
+    position: relative; width: 156px; height: 22px; display: flex; align-items: center;
+    flex-shrink: 0;
+  }
+  .dual-range-track {
+    position: absolute; left: 0; right: 0; height: 4px; border-radius: 999px;
+    background: var(--border);
+  }
+  .dual-range-fill {
+    position: absolute; height: 4px; border-radius: 999px;
+    background: var(--accent); left: 0%; right: 0%;
+  }
+  .dual-range input[type="range"] {
+    position: absolute; left: 0; top: 0; width: 100%; height: 22px; margin: 0;
+    pointer-events: none; -webkit-appearance: none; appearance: none; background: transparent;
+  }
+  .dual-range input[type="range"]::-webkit-slider-thumb {
+    pointer-events: auto; -webkit-appearance: none; appearance: none;
+    width: 13px; height: 13px; border-radius: 50%;
+    background: var(--accent); border: 2px solid var(--bg-panel);
+    cursor: pointer; box-shadow: 0 0 0 1px var(--border);
+  }
+  .dual-range input[type="range"]::-moz-range-thumb {
+    pointer-events: auto;
+    width: 13px; height: 13px; border-radius: 50%;
+    background: var(--accent); border: 2px solid var(--bg-panel);
+    cursor: pointer; box-shadow: 0 0 0 1px var(--border);
+  }
+  .dual-range input[type="range"]:disabled::-webkit-slider-thumb {
+    background: var(--muted); cursor: not-allowed;
+  }
+  .dual-range input[type="range"]:disabled::-moz-range-thumb {
+    background: var(--muted); cursor: not-allowed;
+  }
+  .vf-slider {
+    width: 104px; accent-color: var(--accent); cursor: pointer;
+  }
+  .vf-slider:disabled { cursor: not-allowed; opacity: 0.5; }
+  .vf-spacer { flex: 1; }
+
+  .canvas-wrap {
+    position: relative; flex: 1; min-height: 0; overflow: hidden;
+    background: var(--canvas-bg);
+  }
   canvas { display: block; width: 100%; height: 100%; cursor: grab; }
   canvas:active { cursor: grabbing; }
   .canvas-toolbar {
-    position: absolute; top: 10px; right: 10px; display: flex; gap: 5px;
+    position: absolute; top: 10px; right: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
     background: var(--bg-panel); padding: 5px; border-radius: 8px;
     border: 1px solid var(--border); box-shadow: var(--shadow);
+    max-width: calc(100% - 20px);
+  }
+  .toolbar-sep {
+    width: 1px; height: 18px; background: var(--border); margin: 0 3px;
   }
   .canvas-stats {
     position: absolute; bottom: 10px; left: 10px;
@@ -206,7 +299,7 @@
   }
   .legend {
     position: absolute; top: 10px; left: 10px; display: flex; flex-wrap: wrap; gap: 6px;
-    max-width: 60%; pointer-events: none;
+    max-width: calc(100% - 390px); pointer-events: none;
   }
   .legend-chip {
     display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px;
@@ -217,11 +310,11 @@
   .tooltip {
     position: absolute; z-index: 20; pointer-events: none; display: none;
     background: var(--bg-panel); border: 1px solid var(--border); border-radius: 6px;
-    padding: 6px 9px; box-shadow: var(--shadow); font-size: 11.5px; max-width: 260px;
+    padding: 6px 9px; box-shadow: var(--shadow); font-size: 11.5px; max-width: 280px;
   }
   .tooltip.show { display: block; }
   .tooltip-title { font-weight: 600; color: var(--text); word-break: break-word; }
-  .tooltip-sub { font-family: var(--font-mono); font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .tooltip-sub { font-family: var(--font-mono); font-size: 11px; color: var(--muted); margin-top: 2px; word-break: break-word; }
 
   .banner {
     padding: 8px 10px; border-radius: 6px; font-size: 12px;
@@ -234,9 +327,22 @@
   .card {
     background: var(--bg-elev); border: 1px solid var(--border); border-radius: 8px; padding: 9px;
   }
-  .kv { display: grid; grid-template-columns: 82px 1fr; gap: 4px 8px; font-size: 12px; }
+  .kv { display: grid; grid-template-columns: 88px 1fr; gap: 4px 8px; font-size: 12px; }
   .kv .k { color: var(--muted); }
   .kv .v { font-family: var(--font-mono); word-break: break-all; }
+
+  .deg-table {
+    width: 100%; border-collapse: collapse; margin-top: 4px;
+    font-family: var(--font-mono); font-size: 11px;
+  }
+  .deg-table th, .deg-table td {
+    padding: 3px 5px; border-bottom: 1px solid var(--border); text-align: right;
+  }
+  .deg-table th:first-child, .deg-table td:first-child { text-align: left; }
+  .deg-table th { color: var(--muted); font-weight: 600; }
+  .deg-summary {
+    font-family: var(--font-mono); font-size: 11px; color: var(--muted); margin-top: 4px;
+  }
 
   .list { display: flex; flex-direction: column; gap: 6px; }
   .item {
@@ -267,16 +373,18 @@
   .subtab[aria-selected="true"] { color: var(--text); border-color: var(--accent); }
 
   @media (max-width: 1080px) {
-    .app { grid-template-columns: 290px 1fr; grid-template-rows: 50px 1fr 250px; }
+    .app { grid-template-columns: 290px 1fr; grid-template-rows: 50px 1fr 260px; }
     aside.right { grid-column: 1 / -1; border-left: none; border-top: 1px solid var(--border); }
     .kbd-hint { display: none; }
+    .legend { max-width: 45%; }
   }
   @media (max-width: 720px) {
     html, body { height: auto; overflow: auto; }
-    .app { grid-template-columns: 1fr; grid-template-rows: auto auto 55vh auto; height: auto; width: 100%; }
+    .app { grid-template-columns: 1fr; grid-template-rows: auto auto 60vh auto; height: auto; width: 100%; }
     header { flex-wrap: wrap; padding: 8px 12px; }
     aside.left { border-right: none; border-bottom: 1px solid var(--border); }
-    .stage { min-height: 360px; }
+    .stage { min-height: 420px; }
+    .legend { display: none; }
   }
 </style>
 </head>
@@ -294,6 +402,10 @@
       <div id="datasetWrap" style="display:none; align-items:center; gap:6px;">
         <label for="datasetSel" style="font-size:11.5px; color:var(--muted);">Dataset</label>
         <select id="datasetSel" aria-label="Select graph dataset" style="max-width:190px; padding:4px 8px; min-height:26px;"></select>
+      </div>
+      <div id="authUserWrap" class="auth-user" style="display:none;" aria-live="polite">
+        <span class="auth-badge" id="authUserBadge"></span>
+        <button class="btn btn-sm" id="authLogoutBtn" type="button" title="Sign out of current session">Logout</button>
       </div>
       <button class="btn btn-sm" id="shareBtn" type="button" title="Copy shareable link to current query">Share</button>
       <a class="btn btn-sm" href="/openapi.json" target="_blank" rel="noopener">OpenAPI</a>
@@ -385,7 +497,7 @@
             <div class="field"><label class="check-row"><input id="fMonotonic" type="checkbox"> Monotonic ts</label></div>
             <div class="field"><label for="fMaxGap">Max Gap</label><input id="fMaxGap" type="number" step="1" min="0" placeholder="any"></div>
           </div>
-          <div class="field" style="margin-bottom:2px;">
+          <div class="field" id="hopTemplateField" style="margin-bottom:2px;">
             <label for="fHopTemplate">Hop Template</label>
             <input id="fHopTemplate" type="text" placeholder="e.g. OWNS:Account,WIRE:Account">
           </div>
@@ -413,7 +525,7 @@
     </form>
 
     <div>
-      <div class="section-title">Export Visible Graph</div>
+      <div class="section-title">Copy Graph Text</div>
       <div class="actions">
         <button class="btn btn-sm" type="button" id="copyDotBtn">Copy .dot</button>
         <button class="btn btn-sm" type="button" id="copyMmdBtn">Copy Mermaid</button>
@@ -422,17 +534,57 @@
   </aside>
 
   <main class="stage" aria-label="Graph Canvas">
-    <canvas id="canvas" tabindex="0" aria-label="Interactive graph visualization"></canvas>
-    <div class="legend" id="legend" aria-hidden="true"></div>
-    <div class="tooltip" id="tooltip" aria-hidden="true"></div>
-    <div class="canvas-toolbar" role="toolbar" aria-label="Canvas controls">
-      <button class="btn btn-sm" type="button" id="zoomInBtn" aria-label="Zoom in" title="Zoom in (+)">+</button>
-      <button class="btn btn-sm" type="button" id="zoomOutBtn" aria-label="Zoom out" title="Zoom out (-)">&minus;</button>
-      <button class="btn btn-sm" type="button" id="fitBtn" title="Fit to view (F)">Fit</button>
-      <button class="btn btn-sm" type="button" id="relayoutBtn" title="Re-run layout">Layout</button>
+    <section id="visualFilterBar" class="vf-bar" aria-label="Visual subgraph filters">
+      <div class="vf-group" id="vfEdgeTypesGroup" style="display:none;">
+        <span class="vf-label">Types</span>
+        <div class="chips" id="vfEdgeTypes" role="group" aria-label="Visual edge type filter pills"></div>
+      </div>
+
+      <div class="vf-group" id="vfTemporalWrap">
+        <span class="vf-label">Time</span>
+        <div class="dual-range" id="vfTsTrack">
+          <div class="dual-range-track"></div>
+          <div class="dual-range-fill" id="vfTsFill"></div>
+          <input id="vfTsMin" type="range" min="0" max="1000" value="0" aria-label="Minimum timestamp filter" disabled>
+          <input id="vfTsMax" type="range" min="0" max="1000" value="1000" aria-label="Maximum timestamp filter" disabled>
+        </div>
+        <span class="vf-readout muted" id="vfTsReadout">No timestamps</span>
+        <button class="btn btn-xs" type="button" id="vfApplyTsBtn" title="Copy temporal slider bounds into server query Min Ts / Max Ts and re-run" disabled>Apply to Query</button>
+      </div>
+
+      <div class="vf-group" id="vfAmtWrap">
+        <label class="vf-label" for="vfMinAmt" id="vfAmtLabel">Min Amt</label>
+        <input id="vfMinAmt" class="vf-slider" type="range" min="0" max="1000" value="0" aria-label="Minimum amount or weight filter" disabled>
+        <span class="vf-readout muted" id="vfAmtReadout">Any</span>
+      </div>
+
+      <div class="vf-spacer"></div>
+
+      <div class="vf-group">
+        <button class="btn btn-xs" type="button" id="vfModeBtn" aria-pressed="false" title="Toggle between hiding or dimming non-matching edges and isolated nodes">Mode: Hide</button>
+        <button class="chip chip-hidden" type="button" id="restoreHiddenBtn" style="display:none;" title="Restore all manually hidden nodes">Restore hidden (0)</button>
+        <button class="btn btn-xs" type="button" id="vfResetBtn" title="Reset all client-side visual filters">Reset filters</button>
+      </div>
+    </section>
+
+    <div class="canvas-wrap" id="canvasWrap">
+      <canvas id="canvas" tabindex="0" aria-label="Interactive graph visualization"></canvas>
+      <div class="legend" id="legend" aria-hidden="true"></div>
+      <div class="tooltip" id="tooltip" aria-hidden="true"></div>
+      <div class="canvas-toolbar" role="toolbar" aria-label="Canvas and export controls">
+        <button class="btn btn-sm" type="button" id="zoomInBtn" aria-label="Zoom in" title="Zoom in (+)">+</button>
+        <button class="btn btn-sm" type="button" id="zoomOutBtn" aria-label="Zoom out" title="Zoom out (-)">&minus;</button>
+        <button class="btn btn-sm" type="button" id="fitBtn" title="Fit visible graph to view (F)">Fit</button>
+        <button class="btn btn-sm" type="button" id="relayoutBtn" title="Re-run layout (pinned nodes stay fixed)">Layout</button>
+        <span class="toolbar-sep" aria-hidden="true"></span>
+        <button class="btn btn-sm" type="button" id="exportPngBtn" title="Download visible subgraph as crisp 2x PNG">PNG</button>
+        <button class="btn btn-sm" type="button" id="exportSvgBtn" title="Download visible subgraph as standalone SVG">SVG</button>
+        <button class="btn btn-sm" type="button" id="exportCsvBtn" title="Download visible nodes and edges as RFC 4180 CSV">CSV</button>
+        <button class="btn btn-sm" type="button" id="exportJsonBtn" title="Download visible subgraph as pretty JSON">JSON</button>
+      </div>
+      <div class="canvas-stats" id="canvasStats" role="status" aria-live="polite">Nodes: 0 | Edges: 0 | Ready</div>
+      <div class="kbd-hint" aria-hidden="true">/ search · F fit · +/- zoom · dbl-click expand · Esc clear</div>
     </div>
-    <div class="canvas-stats" id="canvasStats" role="status" aria-live="polite">Nodes: 0 | Edges: 0 | Ready</div>
-    <div class="kbd-hint" aria-hidden="true">/ search · F fit · +/- zoom · dbl-click expand · Esc clear</div>
   </main>
 
   <aside class="right" aria-label="Results and Inspector">
@@ -445,7 +597,7 @@
       <div class="card" style="color:var(--muted);">Run any query or use Entity Search to visualize nodes, paths, bridges, cycles, PPR scores, or connected components. Double-click a node to expand +1 hop, or click an edge to inspect attributes.</div>
     </div>
     <div id="paneInspector" role="tabpanel" aria-labelledby="rtab-inspector" tabindex="-1" style="display:none;">
-      <div class="card" style="color:var(--muted);">Click any node or edge on the canvas to inspect metadata and attributes.</div>
+      <div class="card" style="color:var(--muted);">Click any node or edge on the canvas to inspect metadata, degree breakdown, and attributes.</div>
     </div>
     <div id="paneRaw" role="tabpanel" aria-labelledby="rtab-raw" style="display:none;">
       <pre class="json" id="rawJson">{}</pre>
@@ -455,10 +607,17 @@
 
 <script>
 (() => {
+  'use strict';
+
   const PALETTE = ['#58a6ff', '#3fb950', '#d29922', '#bc8cff', '#f778ba', '#39c5cf', '#ffa657', '#ff7b72'];
   const TWO_END_MODES = new Set(['pair', 'yens', 'shortest', 'pattern']);
+  const TEMPORAL_MODES = new Set(['pair', 'yens', 'cycles']);
+  const HOP_TEMPLATE_MODES = new Set(['pair', 'yens']);
   const FORCE_LIMIT = 400;
   const DRAG_THRESHOLD_PX = 4;
+  const SLIDER_STEPS = 1000;
+  const MAX_EXPORT_DIM = 2048;
+  const SVG_XMLNS = ['http', '://www.w3.org/2000/svg'].join('');
 
   const state = {
     mode: 'expand',
@@ -470,12 +629,14 @@
     activeEdgeTypes: new Set(),
     activeLabels: new Set(),
     directedEdgeTypes: new Set(),
+    edgeBaseWeights: new Map(),
     nodes: new Map(), // id -> { id, label, key, name, degree, attrs, x, y, vx, vy, badge }
     edges: new Map(), // key -> { key, from, to, type, attrs, highlight, synthetic }
+    pinnedNodes: new Set(),
+    hiddenNodes: new Set(),
     edgeGeom: [],     // cached draw/hit-test geometry from last draw()
     selectedId: null,
     selectedEdgeKey: null,
-    hoverTarget: null,
     highlightPathNodes: new Set(),
     highlightPathEdges: new Set(),
     cam: { x: 0, y: 0, zoom: 1 },
@@ -486,8 +647,10 @@
     moved: false,
     simFrames: 0,
     rafId: null,
+    fitTimer: null,
     labelColors: new Map(),
     lastJson: {},
+    lastStatsExtra: 'Ready',
     lastSrc: '',
     lastDst: '',
     searchResults: [],
@@ -495,7 +658,75 @@
     searchTimer: null,
     controllers: { query: null, search: null, node: null, dataset: null },
     theme: {},
+    vf: {
+      displayMode: 'hide', // 'hide' | 'dim'
+      edgeTypes: new Set(),
+      calEdgeTypes: [],    // [{ type, count }]
+      calMinTs: null,
+      calMaxTs: null,
+      tsMin: null,
+      tsMax: null,
+      calMinAmt: null,
+      calMaxAmt: null,
+      minAmt: null,
+      amtMetric: 'amount', // 'amount' | 'weight'
+    },
   };
+
+  // Safe DOM construction helpers (zero innerHTML interpolation of untrusted data)
+  const $ = id => document.getElementById(id);
+
+  function el(tag, attrs = null, ...children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'className') node.className = v;
+        else if (k === 'textContent') node.textContent = String(v);
+        else if (k === 'value') node.value = String(v);
+        else if (k === 'checked') node.checked = Boolean(v);
+        else if (k === 'disabled') node.disabled = Boolean(v);
+        else if (k === 'tabIndex') node.tabIndex = v;
+        else if (k === 'style' && typeof v === 'string') node.style.cssText = v;
+        else if (k === 'dataset' && typeof v === 'object') {
+          for (const [dk, dv] of Object.entries(v)) node.dataset[dk] = String(dv);
+        } else if (k.startsWith('on') && typeof v === 'function') {
+          node.addEventListener(k.slice(2).toLowerCase(), v);
+        } else if (v === true) {
+          node.setAttribute(k, '');
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      }
+    }
+    for (const child of children) {
+      if (child === null || child === undefined || child === false) continue;
+      if (Array.isArray(child)) {
+        for (const sub of child) {
+          if (sub !== null && sub !== undefined && sub !== false) {
+            node.appendChild(typeof sub === 'object' ? sub : document.createTextNode(String(sub)));
+          }
+        }
+      } else if (typeof child === 'object') {
+        node.appendChild(child);
+      } else {
+        node.appendChild(document.createTextNode(String(child)));
+      }
+    }
+    return node;
+  }
+
+  function clearEl(node) {
+    while (node && node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function replaceEl(node, ...children) {
+    clearEl(node);
+    for (const child of children) {
+      if (child === null || child === undefined || child === false) continue;
+      node.appendChild(typeof child === 'object' ? child : document.createTextNode(String(child)));
+    }
+  }
 
   function nextSignal(slot) {
     if (state.controllers[slot]) {
@@ -519,7 +750,6 @@
     return Boolean(err && (err.name === 'AbortError' || String(err.message || '').includes('aborted')));
   }
 
-  const $ = id => document.getElementById(id);
   const canvas = $('canvas');
   const ctx = canvas.getContext('2d');
   const prefersReducedMotion = () => window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -527,13 +757,16 @@
   function refreshThemeCache() {
     const cs = getComputedStyle(document.documentElement);
     state.theme = {
+      canvasBg: cs.getPropertyValue('--canvas-bg').trim() || '#0a0e14',
       grid: cs.getPropertyValue('--grid').trim(),
       edge: cs.getPropertyValue('--edge').trim(),
       edgeHi: cs.getPropertyValue('--edge-hi').trim(),
       edgeSel: cs.getPropertyValue('--edge-sel').trim(),
+      accent: cs.getPropertyValue('--accent').trim() || '#388bfd',
       text: cs.getPropertyValue('--text').trim(),
       muted: cs.getPropertyValue('--muted').trim(),
       bgPanel: cs.getPropertyValue('--bg-panel').trim(),
+      border: cs.getPropertyValue('--border').trim(),
     };
   }
 
@@ -560,20 +793,104 @@
     loadBootstrap();
   });
 
+  // Graceful optional unbatch-auth session indicator (/auth/me + /auth/logout)
+  async function probeAuthSession() {
+    const wrap = $('authUserWrap');
+    const badge = $('authUserBadge');
+    try {
+      const resp = await fetch('/auth/me', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { 'Accept': 'application/json' },
+      });
+      if (!resp.ok) {
+        wrap.style.display = 'none';
+        badge.textContent = '';
+        return;
+      }
+      const data = await resp.json();
+      const username = typeof data?.username === 'string' ? data.username.trim()
+        : (typeof data?.principal?.username === 'string' ? data.principal.username.trim() : '');
+      if (!username) {
+        wrap.style.display = 'none';
+        badge.textContent = '';
+        return;
+      }
+      badge.textContent = username;
+      badge.title = 'Signed in as ' + username;
+      wrap.style.display = 'inline-flex';
+    } catch {
+      wrap.style.display = 'none';
+      badge.textContent = '';
+    }
+  }
+
+  $('authLogoutBtn').addEventListener('click', async () => {
+    const btn = $('authLogoutBtn');
+    btn.disabled = true;
+    try {
+      const resp = await fetch('/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-Requested-With': 'fetch' },
+      });
+      if (!resp.ok) {
+        showBanner(`Logout failed (${resp.status} ${resp.statusText}).`);
+        return;
+      }
+      $('authUserWrap').style.display = 'none';
+      $('authUserBadge').textContent = '';
+      showBanner('Signed out.', true);
+    } catch (e) {
+      showBanner('Logout failed: ' + (e?.message || 'network error'));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   function showBanner(msg, isInfo = false) {
-    const el = $('banner');
-    if (!msg) { el.className = 'banner'; el.textContent = ''; return; }
-    el.setAttribute('role', isInfo ? 'status' : 'alert');
-    el.className = isInfo ? 'banner show info' : 'banner show';
-    el.textContent = msg;
+    const elNode = $('banner');
+    if (!msg) { elNode.className = 'banner'; elNode.textContent = ''; return; }
+    elNode.setAttribute('role', isInfo ? 'status' : 'alert');
+    elNode.className = isInfo ? 'banner show info' : 'banner show';
+    elNode.textContent = msg;
   }
 
   function announce(msg) {
     $('statusLive').textContent = msg;
   }
 
-  function escapeHtml(s) {
-    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  function escapeXml(s) {
+    return String(s ?? '')
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '')
+      .replace(/[&<>"']/g, c => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&apos;',
+      }[c]));
+  }
+
+  function safeCoord(v) {
+    return Number.isFinite(v) ? v : 0;
+  }
+
+  // RFC 4180 CSV serialization with CSV Formula Injection neutralization.
+  // Finite numbers are preserved; strings starting with \t/\r/\n or optional whitespace + =/+/-/@/|
+  // are prefixed with a single quote (') before RFC 4180 double-quote escaping.
+  function sanitizeCsvCell(val) {
+    if (typeof val === 'number') {
+      return Number.isFinite(val) ? String(val) : '';
+    }
+    let s = val === null || val === undefined ? '' : String(val);
+    if (/^[\t\r\n]|^\s*[=+\-@|]/.test(s)) {
+      s = "'" + s;
+    }
+    if (/[",\r\n]/.test(s)) {
+      s = '"' + s.replace(/"/g, '""') + '"';
+    }
+    return s;
   }
 
   function fmtBytes(b) {
@@ -582,6 +899,76 @@
     let i = 0, v = b;
     while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
     return `${v.toFixed(i ? 1 : 0)} ${u[i]}`;
+  }
+
+  function fmtNum(v, maxFrac = 4) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return '-';
+    return v.toLocaleString(undefined, { maximumFractionDigits: maxFrac });
+  }
+
+  function formatUtcTimestamp(ts) {
+    if (typeof ts !== 'number' || !Number.isFinite(ts)) return '-';
+    const ms = Math.abs(ts) >= 1e12 ? ts : ts * 1000;
+    const d = new Date(ms);
+    if (!Number.isFinite(d.getTime())) return String(ts);
+    return d.toISOString().replace('.000Z', 'Z');
+  }
+
+  function formatUtcShort(ts) {
+    const iso = formatUtcTimestamp(ts);
+    if (iso.length >= 19 && iso.endsWith('Z')) {
+      return iso.slice(0, 16).replace('T', ' ') + 'Z';
+    }
+    return iso;
+  }
+
+  function attrLookup(attrs, pattern) {
+    if (!attrs || typeof attrs !== 'object') return undefined;
+    for (const [k, v] of Object.entries(attrs)) {
+      if (pattern.test(k.trim())) return v;
+    }
+    return undefined;
+  }
+
+  function edgeTimestamp(e) {
+    const raw = attrLookup(e.attrs, /^(timestamp|ts)$/i);
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    if (typeof raw === 'string') {
+      const s = raw.trim();
+      if (!s) return null;
+      const num = Number(s);
+      if (Number.isFinite(num)) return num;
+      const parsed = Date.parse(s);
+      if (Number.isFinite(parsed)) return Math.floor(parsed / 1000);
+    }
+    return null;
+  }
+
+  function edgeAmount(e) {
+    const raw = attrLookup(e.attrs, /^amount$/i);
+    if (raw === undefined || raw === null) return null;
+    const num = typeof raw === 'number' ? raw : Number(raw);
+    return Number.isFinite(num) ? num : null;
+  }
+
+  function edgeWeight(e) {
+    const raw = attrLookup(e.attrs, /^(weight|cost)$/i);
+    if (raw !== undefined && raw !== null) {
+      const num = typeof raw === 'number' ? raw : Number(raw);
+      if (Number.isFinite(num)) return { value: num, fromSchema: false };
+    }
+    if (state.edgeBaseWeights.has(e.type)) {
+      const bw = state.edgeBaseWeights.get(e.type);
+      if (typeof bw === 'number' && Number.isFinite(bw)) return { value: bw, fromSchema: true };
+    }
+    return null;
+  }
+
+  function edgeFilterMetric(e, metric) {
+    if (metric === 'amount') return edgeAmount(e);
+    const w = edgeWeight(e);
+    return w ? w.value : null;
   }
 
   function nodeRef(n) {
@@ -599,13 +986,42 @@
     return state.directedEdgeTypes.has(typeName);
   }
 
+  function safeFileSlug(raw) {
+    const s = String(raw || 'default')
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/\.{2,}/g, '.')
+      .replace(/^[.-]+|[.-]+$/g, '')
+      .slice(0, 64)
+      .replace(/[.-]+$/g, '');
+    return s || 'default';
+  }
+
+  function exportFilename(ext) {
+    const ds = state.activeDataset || state.defaultGraph || 'default';
+    return `rgraph-subgraph-${safeFileSlug(ds)}.${ext}`;
+  }
+
+  function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
   async function api(path, method = 'GET', body = null, signal = undefined) {
-    const headers = {};
+    const headers = { 'X-Requested-With': 'fetch' };
     const tok = $('tokenInput').value.trim();
     if (tok) headers['Authorization'] = tok.toLowerCase().startsWith('bearer ') ? tok : 'Bearer ' + tok;
     if (body !== null) headers['Content-Type'] = 'application/json';
     const resp = await fetch(path, {
       method,
+      credentials: 'same-origin',
       headers,
       body: body !== null ? JSON.stringify(body) : undefined,
       signal,
@@ -637,24 +1053,29 @@
   }
 
   function renderSnapMeta(s, delta = null) {
+    const container = $('snapMeta');
     if (!s) {
-      $('snapMeta').innerHTML = `<span><span class="dot" aria-hidden="true"></span>Ready (auth required)</span>`;
+      replaceEl(container, el('span', null, el('span', { className: 'dot', 'aria-hidden': 'true' }), 'Ready (auth required)'));
       return;
     }
     const nodeCount = s.nodeCount || 0;
     const label = state.activeDataset && state.datasets.length > 1
       ? `${state.activeDataset} (${s.dataset})`
       : (s.dataset || state.activeDataset || 'graph');
+    const items = [
+      el('span', null, el('span', { className: 'dot ok', 'aria-hidden': 'true' }), label),
+      el('span', null, `${nodeCount.toLocaleString()} nodes`),
+      el('span', null, `${(s.edgeCount || 0).toLocaleString()} edges`),
+      el('span', null, `hot ${fmtBytes(s.hotBytes)}`),
+    ];
     const deltaActive = delta && (delta.revision > 0 || delta.addedEdges > 0 || delta.deletedEdges > 0 || delta.patchedNodes > 0);
-    const deltaHtml = deltaActive
-      ? `<span class="delta-badge" title="Active CDC DeltaOverlay">Δ rev ${delta.revision} (+${delta.addedEdges}/-${delta.deletedEdges}/~${delta.patchedNodes})</span>`
-      : '';
-    $('snapMeta').innerHTML =
-      `<span><span class="dot ok" aria-hidden="true"></span>${escapeHtml(label)}</span>` +
-      `<span>${nodeCount.toLocaleString()} nodes</span>` +
-      `<span>${(s.edgeCount || 0).toLocaleString()} edges</span>` +
-      `<span>hot ${fmtBytes(s.hotBytes)}</span>` +
-      deltaHtml;
+    if (deltaActive) {
+      items.push(el('span', {
+        className: 'delta-badge',
+        title: 'Active CDC DeltaOverlay',
+      }, `Δ rev ${delta.revision} (+${delta.addedEdges}/-${delta.deletedEdges}/~${delta.patchedNodes})`));
+    }
+    replaceEl(container, ...items);
   }
 
   function clearDatasetUiState() {
@@ -669,8 +1090,10 @@
     closeSearch();
     renderStarterChips();
     resetCanvasState();
-    $('paneResults').innerHTML = '<div class="card" style="color:var(--muted);">Run any query or use Entity Search to visualize nodes, paths, bridges, cycles, PPR scores, or connected components. Double-click a node to expand +1 hop, or click an edge to inspect attributes.</div>';
-    $('paneInspector').innerHTML = '<div class="card" style="color:var(--muted);">Click any node or edge on the canvas to inspect metadata and attributes.</div>';
+    replaceEl($('paneResults'), el('div', { className: 'card', style: 'color:var(--muted);' },
+      'Run any query or use Entity Search to visualize nodes, paths, bridges, cycles, PPR scores, or connected components. Double-click a node to expand +1 hop, or click an edge to inspect attributes.'));
+    replaceEl($('paneInspector'), el('div', { className: 'card', style: 'color:var(--muted);' },
+      'Click any node or edge on the canvas to inspect metadata, degree breakdown, and attributes.'));
     $('rawJson').textContent = '{}';
     updateStats('Ready');
     draw();
@@ -679,17 +1102,14 @@
   function renderDatasetSelector() {
     const wrap = $('datasetWrap');
     const sel = $('datasetSel');
-    sel.innerHTML = '';
+    clearEl(sel);
     if (state.datasets.length <= 1) {
       wrap.style.display = 'none';
       return;
     }
     wrap.style.display = 'flex';
     for (const g of state.datasets) {
-      const opt = document.createElement('option');
-      opt.value = g.name;
-      opt.textContent = `${g.name} (${(g.snapshot?.nodeCount || 0).toLocaleString()})`;
-      sel.appendChild(opt);
+      sel.appendChild(el('option', { value: g.name }, `${g.name} (${(g.snapshot?.nodeCount || 0).toLocaleString()})`));
     }
     sel.value = state.activeDataset;
   }
@@ -712,50 +1132,51 @@
   }
 
   function renderLegend() {
-    const el = $('legend');
-    el.innerHTML = '';
+    const box = $('legend');
+    clearEl(box);
     for (const [label, col] of state.labelColors.entries()) {
-      const chip = document.createElement('span');
-      chip.className = 'legend-chip';
-      chip.innerHTML = `<span class="legend-dot" style="background:${col}"></span>${escapeHtml(label)}`;
-      el.appendChild(chip);
+      box.appendChild(el('span', { className: 'legend-chip' },
+        el('span', { className: 'legend-dot', style: `background:${col}` }),
+        label,
+      ));
     }
   }
 
   // Schema-driven edge-type & label filter chips
   function renderSchemaControls(sch) {
     const sel = $('profileSel');
-    sel.innerHTML = '<option value="">(default)</option>';
+    replaceEl(sel, el('option', { value: '' }, '(default)'));
     for (const p of sch.profiles || []) {
-      const opt = document.createElement('option');
-      opt.value = p.name;
-      opt.textContent = `${p.name} (${p.direction}, hops=${p.maxHops})`;
-      sel.appendChild(opt);
+      sel.appendChild(el('option', { value: p.name }, `${p.name} (${p.direction}, hops=${p.maxHops})`));
     }
 
     state.directedEdgeTypes.clear();
+    state.edgeBaseWeights.clear();
     state.activeEdgeTypes.clear();
     const etWrap = $('edgeTypesChipsWrap');
     const etBox = $('edgeTypeChips');
-    etBox.innerHTML = '';
+    clearEl(etBox);
     const ets = sch.edgeTypes || [];
     if (ets.length) {
       etWrap.style.display = 'block';
       for (const et of ets) {
         if (et.directed) state.directedEdgeTypes.add(et.name);
+        if (typeof et.baseWeight === 'number' && Number.isFinite(et.baseWeight)) {
+          state.edgeBaseWeights.set(et.name, et.baseWeight);
+        }
         state.activeEdgeTypes.add(et.name);
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'chip';
-        btn.dataset.et = et.name;
-        btn.setAttribute('aria-pressed', 'true');
-        btn.textContent = et.directed ? `${et.name} ->` : et.name;
-        btn.addEventListener('click', () => {
-          const on = btn.getAttribute('aria-pressed') === 'true';
-          if (on) state.activeEdgeTypes.delete(et.name);
-          else state.activeEdgeTypes.add(et.name);
-          btn.setAttribute('aria-pressed', String(!on));
-        });
+        const btn = el('button', {
+          type: 'button',
+          className: 'chip',
+          dataset: { et: et.name },
+          'aria-pressed': 'true',
+          onClick: () => {
+            const on = btn.getAttribute('aria-pressed') === 'true';
+            if (on) state.activeEdgeTypes.delete(et.name);
+            else state.activeEdgeTypes.add(et.name);
+            btn.setAttribute('aria-pressed', String(!on));
+          },
+        }, et.directed ? `${et.name} ->` : et.name);
         etBox.appendChild(btn);
       }
     } else {
@@ -766,30 +1187,26 @@
     const lblWrap = $('labelsChipsWrap');
     const lblBox = $('labelFilterChips');
     const searchSel = $('searchLabelSel');
-    lblBox.innerHTML = '';
-    searchSel.innerHTML = '<option value="">All</option>';
+    clearEl(lblBox);
+    replaceEl(searchSel, el('option', { value: '' }, 'All'));
     const lbls = sch.labels || [];
     if (lbls.length) {
       lblWrap.style.display = 'block';
       for (const l of lbls) {
         state.activeLabels.add(l.name);
-        const opt = document.createElement('option');
-        opt.value = l.name;
-        opt.textContent = l.name;
-        searchSel.appendChild(opt);
-
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'chip';
-        btn.dataset.lbl = l.name;
-        btn.setAttribute('aria-pressed', 'true');
-        btn.textContent = l.name;
-        btn.addEventListener('click', () => {
-          const on = btn.getAttribute('aria-pressed') === 'true';
-          if (on) state.activeLabels.delete(l.name);
-          else state.activeLabels.add(l.name);
-          btn.setAttribute('aria-pressed', String(!on));
-        });
+        searchSel.appendChild(el('option', { value: l.name }, l.name));
+        const btn = el('button', {
+          type: 'button',
+          className: 'chip',
+          dataset: { lbl: l.name },
+          'aria-pressed': 'true',
+          onClick: () => {
+            const on = btn.getAttribute('aria-pressed') === 'true';
+            if (on) state.activeLabels.delete(l.name);
+            else state.activeLabels.add(l.name);
+            btn.setAttribute('aria-pressed', String(!on));
+          },
+        }, l.name);
         lblBox.appendChild(btn);
       }
     } else {
@@ -813,7 +1230,7 @@
   function renderStarterChips() {
     const sec = $('examplesSection');
     const box = $('exampleChips');
-    box.innerHTML = '';
+    clearEl(box);
     if (!state.starters.length) { sec.style.display = 'none'; return; }
     sec.style.display = 'block';
     const n0 = state.starters[0];
@@ -826,11 +1243,11 @@
     ];
     if (state.starters.length >= 2) {
       examples.push({
-        label: `Pair #1 -> #2`,
+        label: 'Pair #1 -> #2',
         run: () => { setMode('pair'); $('fSrc').value = nodeRef(n0); $('fDst').value = nodeRef(n1); runQuery(false); },
       });
       examples.push({
-        label: `Meet top 2`,
+        label: 'Meet top 2',
         run: () => { setMode('meet'); $('fSeeds').value = `${nodeRef(n0)}, ${nodeRef(n1)}`; runQuery(false); },
       });
     }
@@ -839,16 +1256,11 @@
       run: () => { setMode('components'); runQuery(false); },
     });
     for (const ex of examples) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'chip chip-example';
-      btn.textContent = ex.label;
-      btn.addEventListener('click', ex.run);
-      box.appendChild(btn);
+      box.appendChild(el('button', { type: 'button', className: 'chip chip-example', onClick: ex.run }, ex.label));
     }
   }
 
-  // Dynamic form fields per mode
+  // Dynamic form fields per mode (pure DOM builders)
   function defaultRef(idx = 0) {
     if (state.starters[idx]) return nodeRef(state.starters[idx]);
     return '';
@@ -888,80 +1300,111 @@
 
   $('profileSel').addEventListener('change', refreshProfilePlaceholders);
 
+  function mkField(id, labelText, inputAttrs) {
+    return el('div', { className: 'field' },
+      el('label', { for: id }, labelText),
+      el('input', { id, ...inputAttrs }),
+    );
+  }
+
+  function mkRow(...fields) {
+    return el('div', { className: 'row' }, ...fields);
+  }
+
   const MODE_FORMS = {
-    expand: () => `
-      <div class="field"><label for="fNode">Node (Label:key, key, or #id)</label><input id="fNode" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="e.g. Person:alice or #0" required></div>
-      <div class="row">
-        <div class="field"><label for="fDepth">Depth</label><input id="fDepth" type="number" min="1" max="8" value="2"></div>
-        <div class="field"><label for="fLimit">Node Limit</label><input id="fLimit" type="number" min="1" max="5000" value="40"></div>
-      </div>`,
-    pair: () => `
-      <div class="field"><label for="fSrc">Source</label><input id="fSrc" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="Source node ref" required></div>
-      <div class="field"><label for="fDst">Target</label><input id="fDst" value="${escapeHtml(state.lastDst || defaultRef(1))}" placeholder="Target node ref" required></div>
-      <div class="row">
-        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="1" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder())}"></div>
-        <div class="field"><label for="fCap">Cost Cap</label><input id="fCap" type="number" step="0.5" min="0.1" value="" placeholder="${escapeHtml(costCapPlaceholder())}"></div>
-      </div>`,
-    yens: () => `
-      <div class="field"><label for="fSrc">Source</label><input id="fSrc" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="Source node ref" required></div>
-      <div class="field"><label for="fDst">Target</label><input id="fDst" value="${escapeHtml(state.lastDst || defaultRef(1))}" placeholder="Target node ref" required></div>
-      <div class="row">
-        <div class="field"><label for="fK">Top K Paths</label><input id="fK" type="number" min="1" max="50" value="5"></div>
-        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="1" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder())}"></div>
-      </div>
-      <div class="field"><label for="fCap">Cost Cap</label><input id="fCap" type="number" step="0.5" min="0.1" value="" placeholder="${escapeHtml(costCapPlaceholder())}"></div>`,
-    shortest: () => `
-      <div class="field"><label for="fSrc">Source</label><input id="fSrc" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="Source node ref" required></div>
-      <div class="field"><label for="fDst">Target</label><input id="fDst" value="${escapeHtml(state.lastDst || defaultRef(1))}" placeholder="Target node ref" required></div>
-      <div class="row">
-        <div class="field"><label for="fMinHops">Min Hops</label><input id="fMinHops" type="number" min="1" max="16" value="" placeholder="1"></div>
-        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="1" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder(6))}"></div>
-      </div>
-      <div class="field"><label for="fLimit">Path Limit</label><input id="fLimit" type="number" min="1" max="200" value="25"></div>`,
-    pattern: () => `
-      <div class="field"><label for="fSrc">Source</label><input id="fSrc" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="Source node ref" required></div>
-      <div class="field"><label for="fDst">Target</label><input id="fDst" value="${escapeHtml(state.lastDst || defaultRef(1))}" placeholder="Target node ref" required></div>
-      <div class="row">
-        <div class="field"><label for="fMinHops">Min Hops</label><input id="fMinHops" type="number" min="1" max="16" value="" placeholder="1"></div>
-        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="1" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder(6))}"></div>
-      </div>
-      <div class="field"><label for="fLimit">Path Limit</label><input id="fLimit" type="number" min="1" max="200" value="25"></div>`,
-    reach: () => `
-      <div class="field"><label for="fSeed">Seed Node</label><input id="fSeed" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="Seed node ref" required></div>
-      <div class="row">
-        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="1" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder())}"></div>
-        <div class="field"><label for="fCap">Cost Cap</label><input id="fCap" type="number" step="0.5" min="0.1" value="" placeholder="${escapeHtml(costCapPlaceholder())}"></div>
-      </div>
-      <div class="field"><label for="fLimit">Limit</label><input id="fLimit" type="number" min="1" max="2000" value="50"></div>`,
-    meet: () => `
-      <div class="field"><label for="fSeeds">Seeds (comma-separated, &ge;2)</label><input id="fSeeds" value="${escapeHtml(state.lastSrc && state.lastDst ? `${state.lastSrc}, ${state.lastDst}` : (defaultRef(0) && defaultRef(1) ? `${defaultRef(0)}, ${defaultRef(1)}` : ''))}" placeholder="seed1, seed2" required></div>
-      <div class="row">
-        <div class="field"><label for="fMinSeeds">Min Seeds</label><input id="fMinSeeds" type="number" min="2" value="2"></div>
-        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="1" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder())}"></div>
-      </div>
-      <div class="row">
-        <div class="field"><label for="fCap">Cost Cap</label><input id="fCap" type="number" step="0.5" min="0.1" value="" placeholder="${escapeHtml(costCapPlaceholder())}"></div>
-        <div class="field"><label for="fLimit">Limit</label><input id="fLimit" type="number" min="1" max="500" value="30"></div>
-      </div>`,
-    cycles: () => `
-      <div class="field"><label for="fSeed">Seed Node</label><input id="fSeed" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="Seed node ref" required></div>
-      <div class="row">
-        <div class="field"><label for="fMinHops">Min Hops</label><input id="fMinHops" type="number" min="2" max="16" value="" placeholder="2"></div>
-        <div class="field"><label for="fHops">Max Hops</label><input id="fHops" type="number" min="2" max="16" value="" placeholder="${escapeHtml(hopsPlaceholder(6))}"></div>
-      </div>
-      <div class="row">
-        <div class="field"><label for="fCap">Cost Cap</label><input id="fCap" type="number" step="0.5" min="0.1" value="" placeholder="${escapeHtml(costCapPlaceholder())}"></div>
-        <div class="field"><label for="fLimit">Limit</label><input id="fLimit" type="number" min="1" max="100" value="15"></div>
-      </div>`,
-    ppr: () => `
-      <div class="field"><label for="fSeeds">Seed Nodes (comma-separated)</label><input id="fSeeds" value="${escapeHtml(state.lastSrc || defaultRef(0))}" placeholder="seed1, seed2" required></div>
-      <div class="row">
-        <div class="field"><label for="fAlpha">Alpha</label><input id="fAlpha" type="number" step="0.05" min="0.01" max="0.99" value="0.15"></div>
-        <div class="field"><label for="fEps">Epsilon</label><input id="fEps" type="number" step="0.0001" min="0.000001" value="0.0001"></div>
-      </div>
-      <div class="field"><label for="fLimit">Top Limit</label><input id="fLimit" type="number" min="1" max="500" value="30"></div>`,
-    components: () => `
-      <div class="field"><label for="fTop">Top Largest Components</label><input id="fTop" type="number" min="1" max="100" value="15"></div>`,
+    expand: () => [
+      mkField('fNode', 'Node (Label:key, key, or #id)', {
+        value: state.lastSrc || defaultRef(0),
+        placeholder: 'e.g. Person:alice or #0',
+        required: true,
+      }),
+      mkRow(
+        mkField('fDepth', 'Depth', { type: 'number', min: '1', max: '8', value: '2' }),
+        mkField('fLimit', 'Node Limit', { type: 'number', min: '1', max: '5000', value: '40' }),
+      ),
+    ],
+    pair: () => [
+      mkField('fSrc', 'Source', { value: state.lastSrc || defaultRef(0), placeholder: 'Source node ref', required: true }),
+      mkField('fDst', 'Target', { value: state.lastDst || defaultRef(1), placeholder: 'Target node ref', required: true }),
+      mkRow(
+        mkField('fHops', 'Max Hops', { type: 'number', min: '1', max: '16', value: '', placeholder: hopsPlaceholder() }),
+        mkField('fCap', 'Cost Cap', { type: 'number', step: '0.5', min: '0.1', value: '', placeholder: costCapPlaceholder() }),
+      ),
+    ],
+    yens: () => [
+      mkField('fSrc', 'Source', { value: state.lastSrc || defaultRef(0), placeholder: 'Source node ref', required: true }),
+      mkField('fDst', 'Target', { value: state.lastDst || defaultRef(1), placeholder: 'Target node ref', required: true }),
+      mkRow(
+        mkField('fK', 'Top K Paths', { type: 'number', min: '1', max: '50', value: '5' }),
+        mkField('fHops', 'Max Hops', { type: 'number', min: '1', max: '16', value: '', placeholder: hopsPlaceholder() }),
+      ),
+      mkField('fCap', 'Cost Cap', { type: 'number', step: '0.5', min: '0.1', value: '', placeholder: costCapPlaceholder() }),
+    ],
+    shortest: () => [
+      mkField('fSrc', 'Source', { value: state.lastSrc || defaultRef(0), placeholder: 'Source node ref', required: true }),
+      mkField('fDst', 'Target', { value: state.lastDst || defaultRef(1), placeholder: 'Target node ref', required: true }),
+      mkRow(
+        mkField('fMinHops', 'Min Hops', { type: 'number', min: '1', max: '16', value: '', placeholder: '1' }),
+        mkField('fHops', 'Max Hops', { type: 'number', min: '1', max: '16', value: '', placeholder: hopsPlaceholder(6) }),
+      ),
+      mkField('fLimit', 'Path Limit', { type: 'number', min: '1', max: '200', value: '25' }),
+    ],
+    pattern: () => [
+      mkField('fSrc', 'Source', { value: state.lastSrc || defaultRef(0), placeholder: 'Source node ref', required: true }),
+      mkField('fDst', 'Target', { value: state.lastDst || defaultRef(1), placeholder: 'Target node ref', required: true }),
+      mkRow(
+        mkField('fMinHops', 'Min Hops', { type: 'number', min: '1', max: '16', value: '', placeholder: '1' }),
+        mkField('fHops', 'Max Hops', { type: 'number', min: '1', max: '16', value: '', placeholder: hopsPlaceholder(6) }),
+      ),
+      mkField('fLimit', 'Path Limit', { type: 'number', min: '1', max: '200', value: '25' }),
+    ],
+    reach: () => [
+      mkField('fSeed', 'Seed Node', { value: state.lastSrc || defaultRef(0), placeholder: 'Seed node ref', required: true }),
+      mkRow(
+        mkField('fHops', 'Max Hops', { type: 'number', min: '1', max: '16', value: '', placeholder: hopsPlaceholder() }),
+        mkField('fCap', 'Cost Cap', { type: 'number', step: '0.5', min: '0.1', value: '', placeholder: costCapPlaceholder() }),
+      ),
+      mkField('fLimit', 'Limit', { type: 'number', min: '1', max: '2000', value: '50' }),
+    ],
+    meet: () => [
+      mkField('fSeeds', 'Seeds (comma-separated, >=2)', {
+        value: state.lastSrc && state.lastDst
+          ? `${state.lastSrc}, ${state.lastDst}`
+          : (defaultRef(0) && defaultRef(1) ? `${defaultRef(0)}, ${defaultRef(1)}` : ''),
+        placeholder: 'seed1, seed2',
+        required: true,
+      }),
+      mkRow(
+        mkField('fMinSeeds', 'Min Seeds', { type: 'number', min: '2', value: '2' }),
+        mkField('fHops', 'Max Hops', { type: 'number', min: '1', max: '16', value: '', placeholder: hopsPlaceholder() }),
+      ),
+      mkRow(
+        mkField('fCap', 'Cost Cap', { type: 'number', step: '0.5', min: '0.1', value: '', placeholder: costCapPlaceholder() }),
+        mkField('fLimit', 'Limit', { type: 'number', min: '1', max: '500', value: '30' }),
+      ),
+    ],
+    cycles: () => [
+      mkField('fSeed', 'Seed Node', { value: state.lastSrc || defaultRef(0), placeholder: 'Seed node ref', required: true }),
+      mkRow(
+        mkField('fMinHops', 'Min Hops', { type: 'number', min: '2', max: '16', value: '', placeholder: '2' }),
+        mkField('fHops', 'Max Hops', { type: 'number', min: '2', max: '16', value: '', placeholder: hopsPlaceholder(6) }),
+      ),
+      mkRow(
+        mkField('fCap', 'Cost Cap', { type: 'number', step: '0.5', min: '0.1', value: '', placeholder: costCapPlaceholder() }),
+        mkField('fLimit', 'Limit', { type: 'number', min: '1', max: '100', value: '15' }),
+      ),
+    ],
+    ppr: () => [
+      mkField('fSeeds', 'Seed Nodes (comma-separated)', { value: state.lastSrc || defaultRef(0), placeholder: 'seed1, seed2', required: true }),
+      mkRow(
+        mkField('fAlpha', 'Alpha', { type: 'number', step: '0.05', min: '0.01', max: '0.99', value: '0.15' }),
+        mkField('fEps', 'Epsilon', { type: 'number', step: '0.0001', min: '0.000001', value: '0.0001' }),
+      ),
+      mkField('fLimit', 'Top Limit', { type: 'number', min: '1', max: '500', value: '30' }),
+    ],
+    components: () => [
+      mkField('fTop', 'Top Largest Components', { type: 'number', min: '1', max: '100', value: '15' }),
+    ],
   };
 
   function captureEndpointInputs() {
@@ -981,18 +1424,22 @@
       b.tabIndex = sel ? 0 : -1;
       if (sel && focusTab) b.focus();
     });
-    $('modeFields').setAttribute('aria-labelledby', `tab-${mode}`);
-    $('modeFields').innerHTML = MODE_FORMS[mode]();
+    const fieldsHost = $('modeFields');
+    fieldsHost.setAttribute('aria-labelledby', `tab-${mode}`);
+    replaceEl(fieldsHost, ...MODE_FORMS[mode]());
     const isComp = mode === 'components';
-    const hasTemporal = mode === 'pair' || mode === 'yens';
+    const hasTemporal = TEMPORAL_MODES.has(mode);
+    const hasHopTemplate = HOP_TEMPLATE_MODES.has(mode);
     $('dirField').style.display = isComp ? 'none' : 'flex';
     $('attrsField').style.display = isComp ? 'none' : 'flex';
     $('advFilters').style.display = isComp ? 'none' : 'block';
     $('temporalFiltersWrap').style.display = hasTemporal ? 'block' : 'none';
+    $('hopTemplateField').style.display = hasHopTemplate ? 'flex' : 'none';
     if ($('labelsChipsWrap').querySelector('.chip')) {
       $('labelsChipsWrap').style.display = isComp ? 'none' : 'block';
     }
     refreshProfilePlaceholders();
+    if ($('vfApplyTsBtn')) updateTemporalVisuals();
   }
   setMode('expand');
 
@@ -1043,7 +1490,7 @@
       p.set('graph', state.activeDataset);
     }
     p.set('mode', state.mode);
-    const addIf = (k, elId) => { const el = $(elId); if (el && el.value.trim()) p.set(k, el.value.trim()); };
+    const addIf = (k, elId) => { const elNode = $(elId); if (elNode && elNode.value.trim()) p.set(k, elNode.value.trim()); };
     addIf('node', 'fNode');
     addIf('src', 'fSrc');
     addIf('dst', 'fDst');
@@ -1061,7 +1508,8 @@
     addIf('top', 'fTop');
     if ($('profileSel').value) p.set('profile', $('profileSel').value);
     const isComp = state.mode === 'components';
-    const hasTemporal = state.mode === 'pair' || state.mode === 'yens';
+    const hasTemporal = TEMPORAL_MODES.has(state.mode);
+    const hasHopTemplate = HOP_TEMPLATE_MODES.has(state.mode);
     if (!isComp) {
       if ($('dirSel').value) p.set('dir', $('dirSel').value);
       addIf('minTs', 'fMinTs');
@@ -1073,6 +1521,8 @@
     if (hasTemporal) {
       if ($('fMonotonic').checked) p.set('mono', '1');
       addIf('maxGap', 'fMaxGap');
+    }
+    if (hasHopTemplate) {
       addIf('hopTpl', 'fHopTemplate');
     }
     const totalEt = state.schema?.edgeTypes?.length || 0;
@@ -1092,7 +1542,7 @@
     const mode = p.get('mode');
     if (!mode || !MODE_FORMS[mode]) return false;
     setMode(mode);
-    const setIf = (k, elId) => { const el = $(elId); if (el && p.has(k)) el.value = p.get(k); };
+    const setIf = (k, elId) => { const elNode = $(elId); if (elNode && p.has(k)) elNode.value = p.get(k); };
     setIf('node', 'fNode');
     setIf('src', 'fSrc');
     setIf('dst', 'fDst');
@@ -1179,23 +1629,26 @@
   function renderSearchDropdown(nodes) {
     state.searchResults = nodes;
     state.searchActiveIdx = -1;
-    searchList.innerHTML = '';
+    clearEl(searchList);
     if (!nodes.length) {
-      const empty = document.createElement('div');
-      empty.style.cssText = 'padding:8px; color:var(--muted); font-size:12px;';
-      empty.textContent = 'No matching entities.';
-      searchList.appendChild(empty);
+      searchList.appendChild(el('div', { style: 'padding:8px; color:var(--muted); font-size:12px;' }, 'No matching entities.'));
     } else {
       nodes.forEach((n, idx) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.id = `search-opt-${idx}`;
-        btn.className = 'search-opt';
-        btn.tabIndex = -1;
-        btn.setAttribute('role', 'option');
-        btn.setAttribute('aria-selected', 'false');
-        btn.innerHTML = `<span class="search-opt-top"><span>${escapeHtml(n.label)}:${escapeHtml(n.key || ('#' + n.id))}</span><span>deg ${n.degree}</span></span><span>${escapeHtml(n.name || n.key || ('#' + n.id))}</span>`;
-        btn.addEventListener('click', () => pickSearchResult(n));
+        const btn = el('button', {
+          type: 'button',
+          id: `search-opt-${idx}`,
+          className: 'search-opt',
+          tabIndex: -1,
+          role: 'option',
+          'aria-selected': 'false',
+          onClick: () => pickSearchResult(n),
+        },
+          el('span', { className: 'search-opt-top' },
+            el('span', null, `${n.label}:${n.key || ('#' + n.id)}`),
+            el('span', null, `deg ${n.degree}`),
+          ),
+          el('span', null, n.name || n.key || ('#' + n.id)),
+        );
         searchList.appendChild(btn);
       });
     }
@@ -1207,19 +1660,21 @@
     const opts = searchList.querySelectorAll('.search-opt');
     if (!opts.length) return;
     state.searchActiveIdx = ((idx % opts.length) + opts.length) % opts.length;
-    opts.forEach((el, i) => {
+    opts.forEach((elNode, i) => {
       const on = i === state.searchActiveIdx;
-      el.classList.toggle('active', on);
-      el.setAttribute('aria-selected', String(on));
+      elNode.classList.toggle('active', on);
+      elNode.setAttribute('aria-selected', String(on));
       if (on) {
-        searchInput.setAttribute('aria-activedescendant', el.id);
-        el.scrollIntoView({ block: 'nearest' });
+        searchInput.setAttribute('aria-activedescendant', elNode.id);
+        elNode.scrollIntoView({ block: 'nearest' });
       }
     });
   }
 
   async function pickSearchResult(n) {
     closeSearch();
+    state.hiddenNodes.delete(n.id);
+    updateHiddenNodesChip();
     const node = upsertNode(n);
     state.cam.x = node.x;
     state.cam.y = node.y;
@@ -1283,9 +1738,9 @@
   });
 
   function parseOptNum(elId, isInt = false) {
-    const el = $(elId);
-    if (!el) return null;
-    const raw = el.value.trim();
+    const elNode = $(elId);
+    if (!elNode) return null;
+    const raw = elNode.value.trim();
     if (!raw) return null;
     const n = isInt ? Number.parseInt(raw, 10) : Number(raw);
     return Number.isFinite(n) ? n : null;
@@ -1299,8 +1754,6 @@
       if (!Array.isArray(parsed)) throw new Error('hopTemplate JSON must be an array');
       return parsed;
     }
-    // Support both canonical `TYPEA|TYPEB:LabelA|LabelB,Stage2` syntax (matching CLI/core
-    // `HopTemplate::parse`) and legacy `OWNS->Account; WIRE->Account` separator syntax.
     const legacy = s.includes(';') || s.includes('->');
     const stageSep = legacy ? ';' : ',';
     const partSep = legacy ? '->' : ':';
@@ -1347,7 +1800,7 @@
     return body;
   }
 
-  function attachTemporalAndTemplate(body) {
+  function attachTemporal(body) {
     const monotonic = Boolean($('fMonotonic')?.checked);
     const maxGap = parseOptNum('fMaxGap', true);
     if (monotonic || maxGap !== null) {
@@ -1355,9 +1808,433 @@
       if (maxGap !== null) t.maxGap = maxGap;
       body.temporal = t;
     }
+  }
+
+  function attachHopTemplate(body) {
     const tplRaw = $('fHopTemplate')?.value || '';
     const tpl = parseHopTemplateInput(tplRaw);
     if (tpl) body.hopTemplate = tpl;
+  }
+
+  // Visual Filter Bar calibration & evaluation
+  function resetVisualFilterModel() {
+    state.vf.edgeTypes.clear();
+    state.vf.calEdgeTypes = [];
+    state.vf.calMinTs = null;
+    state.vf.calMaxTs = null;
+    state.vf.tsMin = null;
+    state.vf.tsMax = null;
+    state.vf.calMinAmt = null;
+    state.vf.calMaxAmt = null;
+    state.vf.minAmt = null;
+    state.vf.amtMetric = 'amount';
+  }
+
+  function isTemporalFilterNarrowed() {
+    const vf = state.vf;
+    if (vf.calMinTs === null || vf.calMaxTs === null) return false;
+    return (vf.tsMin !== null && vf.tsMin > vf.calMinTs) || (vf.tsMax !== null && vf.tsMax < vf.calMaxTs);
+  }
+
+  function isAmountFilterNarrowed() {
+    const vf = state.vf;
+    if (vf.calMinAmt === null || vf.calMaxAmt === null || vf.minAmt === null) return false;
+    return vf.minAmt > vf.calMinAmt;
+  }
+
+  function isEdgeTypeFilterNarrowed() {
+    const vf = state.vf;
+    return vf.calEdgeTypes.length > 0 && vf.edgeTypes.size < vf.calEdgeTypes.length;
+  }
+
+  function isAnyVisualEdgeFilterActive() {
+    return isEdgeTypeFilterNarrowed() || isTemporalFilterNarrowed() || isAmountFilterNarrowed();
+  }
+
+  function calibrateVisualFilters(preserveSelection = false) {
+    const vf = state.vf;
+    const prevTypes = preserveSelection ? new Set(vf.edgeTypes) : null;
+    const prevCalTypes = preserveSelection ? new Set(vf.calEdgeTypes.map(x => x.type)) : null;
+    const prevTsMin = preserveSelection ? vf.tsMin : null;
+    const prevTsMax = preserveSelection ? vf.tsMax : null;
+    const prevTsMinNarrowed = preserveSelection && vf.calMinTs !== null && vf.tsMin !== null && vf.tsMin > vf.calMinTs;
+    const prevTsMaxNarrowed = preserveSelection && vf.calMaxTs !== null && vf.tsMax !== null && vf.tsMax < vf.calMaxTs;
+    const prevMinAmt = preserveSelection ? vf.minAmt : null;
+    const prevAmtNarrowed = preserveSelection && isAmountFilterNarrowed();
+    const prevAmtMetric = vf.amtMetric;
+
+    const typeCounts = new Map();
+    let minTs = Infinity, maxTs = -Infinity;
+    let minAmt = Infinity, maxAmt = -Infinity;
+    let minWt = Infinity, maxWt = -Infinity;
+
+    for (const e of state.edges.values()) {
+      typeCounts.set(e.type, (typeCounts.get(e.type) || 0) + 1);
+      const ts = edgeTimestamp(e);
+      if (ts !== null) {
+        if (ts < minTs) minTs = ts;
+        if (ts > maxTs) maxTs = ts;
+      }
+      const amt = edgeAmount(e);
+      if (amt !== null) {
+        if (amt < minAmt) minAmt = amt;
+        if (amt > maxAmt) maxAmt = amt;
+      }
+      const wt = edgeWeight(e);
+      if (wt !== null) {
+        if (wt.value < minWt) minWt = wt.value;
+        if (wt.value > maxWt) maxWt = wt.value;
+      }
+    }
+
+    vf.calEdgeTypes = Array.from(typeCounts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([type, count]) => ({ type, count }));
+
+    vf.edgeTypes.clear();
+    for (const item of vf.calEdgeTypes) {
+      if (!preserveSelection || !prevCalTypes.has(item.type) || prevTypes.has(item.type)) {
+        vf.edgeTypes.add(item.type);
+      }
+    }
+
+    if (Number.isFinite(minTs) && Number.isFinite(maxTs)) {
+      vf.calMinTs = minTs;
+      vf.calMaxTs = maxTs;
+      vf.tsMin = (prevTsMinNarrowed && prevTsMin !== null) ? Math.max(minTs, Math.min(maxTs, prevTsMin)) : minTs;
+      vf.tsMax = (prevTsMaxNarrowed && prevTsMax !== null) ? Math.max(vf.tsMin, Math.min(maxTs, prevTsMax)) : maxTs;
+    } else {
+      vf.calMinTs = null;
+      vf.calMaxTs = null;
+      vf.tsMin = null;
+      vf.tsMax = null;
+    }
+
+    if (Number.isFinite(minAmt) && Number.isFinite(maxAmt)) {
+      vf.amtMetric = 'amount';
+      vf.calMinAmt = minAmt;
+      vf.calMaxAmt = maxAmt;
+      const keepAmt = prevAmtNarrowed && prevMinAmt !== null && prevAmtMetric === 'amount';
+      vf.minAmt = keepAmt ? Math.max(minAmt, Math.min(maxAmt, prevMinAmt)) : minAmt;
+    } else if (Number.isFinite(minWt) && Number.isFinite(maxWt)) {
+      vf.amtMetric = 'weight';
+      vf.calMinAmt = minWt;
+      vf.calMaxAmt = maxWt;
+      const keepWt = prevAmtNarrowed && prevMinAmt !== null && prevAmtMetric === 'weight';
+      vf.minAmt = keepWt ? Math.max(minWt, Math.min(maxWt, prevMinAmt)) : minWt;
+    } else {
+      vf.amtMetric = 'amount';
+      vf.calMinAmt = null;
+      vf.calMaxAmt = null;
+      vf.minAmt = null;
+    }
+
+    renderVisualFilterBar();
+    refreshInspectorIfNodeSelected();
+  }
+
+  function sliderToVal(pos, minV, maxV, isInt) {
+    if (minV === null || maxV === null) return null;
+    if (pos <= 0) return minV;
+    if (pos >= SLIDER_STEPS) return maxV;
+    const raw = minV + (pos / SLIDER_STEPS) * (maxV - minV);
+    return isInt ? Math.round(raw) : raw;
+  }
+
+  function valToSlider(val, minV, maxV) {
+    if (minV === null || maxV === null || maxV <= minV || val === null) return 0;
+    const ratio = (val - minV) / (maxV - minV);
+    return Math.max(0, Math.min(SLIDER_STEPS, Math.round(ratio * SLIDER_STEPS)));
+  }
+
+  function updateTemporalVisuals() {
+    const vf = state.vf;
+    const minEl = $('vfTsMin');
+    const maxEl = $('vfTsMax');
+    const fillEl = $('vfTsFill');
+    const readout = $('vfTsReadout');
+    const applyBtn = $('vfApplyTsBtn');
+
+    if (vf.calMinTs === null || vf.calMaxTs === null) {
+      minEl.disabled = true;
+      maxEl.disabled = true;
+      minEl.value = '0';
+      maxEl.value = String(SLIDER_STEPS);
+      minEl.style.zIndex = '3';
+      maxEl.style.zIndex = '4';
+      fillEl.style.left = '0%';
+      fillEl.style.right = '0%';
+      readout.textContent = 'No timestamps';
+      readout.classList.add('muted');
+      applyBtn.disabled = true;
+      applyBtn.title = 'Copy temporal slider bounds into server query Min Ts / Max Ts and re-run';
+      return;
+    }
+
+    const same = vf.calMaxTs <= vf.calMinTs;
+    const compMode = state.mode === 'components';
+    minEl.disabled = same;
+    maxEl.disabled = same;
+    applyBtn.disabled = compMode;
+    applyBtn.title = compMode
+      ? 'Temporal query bounds are not supported in Components mode'
+      : 'Copy temporal slider bounds into server query Min Ts / Max Ts and re-run';
+
+    const pMin = same ? 0 : valToSlider(vf.tsMin, vf.calMinTs, vf.calMaxTs);
+    const pMax = same ? SLIDER_STEPS : valToSlider(vf.tsMax, vf.calMinTs, vf.calMaxTs);
+    minEl.value = String(pMin);
+    maxEl.value = String(pMax);
+    if (pMin >= SLIDER_STEPS - 10 || pMin > SLIDER_STEPS / 2) {
+      minEl.style.zIndex = '4';
+      maxEl.style.zIndex = '3';
+    } else {
+      minEl.style.zIndex = '3';
+      maxEl.style.zIndex = '4';
+    }
+    fillEl.style.left = `${(pMin / SLIDER_STEPS) * 100}%`;
+    fillEl.style.right = `${100 - (pMax / SLIDER_STEPS) * 100}%`;
+    readout.classList.remove('muted');
+    readout.textContent = same
+      ? formatUtcShort(vf.calMinTs)
+      : `${formatUtcShort(vf.tsMin)} .. ${formatUtcShort(vf.tsMax)}`;
+    readout.title = `${formatUtcTimestamp(vf.tsMin)} .. ${formatUtcTimestamp(vf.tsMax)}`;
+  }
+
+  function updateAmountVisuals() {
+    const vf = state.vf;
+    const lbl = $('vfAmtLabel');
+    const slider = $('vfMinAmt');
+    const readout = $('vfAmtReadout');
+    lbl.textContent = vf.amtMetric === 'weight' ? 'Min Wt' : 'Min Amt';
+
+    if (vf.calMinAmt === null || vf.calMaxAmt === null) {
+      slider.disabled = true;
+      slider.value = '0';
+      readout.textContent = 'Any';
+      readout.classList.add('muted');
+      return;
+    }
+
+    const same = vf.calMaxAmt <= vf.calMinAmt;
+    slider.disabled = same;
+    const pos = same ? 0 : valToSlider(vf.minAmt, vf.calMinAmt, vf.calMaxAmt);
+    slider.value = String(pos);
+    readout.classList.remove('muted');
+    readout.textContent = (same || !isAmountFilterNarrowed())
+      ? `>= ${fmtNum(vf.calMinAmt, 2)}`
+      : `>= ${fmtNum(vf.minAmt, 2)}`;
+  }
+
+  function updateHiddenNodesChip() {
+    const btn = $('restoreHiddenBtn');
+    const count = state.hiddenNodes.size;
+    if (count > 0) {
+      btn.textContent = `Restore hidden (${count})`;
+      btn.style.display = 'inline-flex';
+    } else {
+      btn.style.display = 'none';
+    }
+  }
+
+  function renderVisualFilterBar() {
+    const vf = state.vf;
+    const etGroup = $('vfEdgeTypesGroup');
+    const etBox = $('vfEdgeTypes');
+    clearEl(etBox);
+    if (vf.calEdgeTypes.length > 0) {
+      etGroup.style.display = 'flex';
+      for (const item of vf.calEdgeTypes) {
+        const active = vf.edgeTypes.has(item.type);
+        const pill = el('button', {
+          type: 'button',
+          className: 'chip',
+          'aria-pressed': String(active),
+          onClick: () => {
+            if (vf.edgeTypes.has(item.type)) vf.edgeTypes.delete(item.type);
+            else vf.edgeTypes.add(item.type);
+            pill.setAttribute('aria-pressed', String(vf.edgeTypes.has(item.type)));
+            updateStats(state.lastStatsExtra);
+            refreshInspectorIfNodeSelected();
+            draw();
+          },
+        }, `${item.type} (${item.count})`);
+        etBox.appendChild(pill);
+      }
+    } else {
+      etGroup.style.display = 'none';
+    }
+
+    updateTemporalVisuals();
+    updateAmountVisuals();
+    updateHiddenNodesChip();
+
+    const modeBtn = $('vfModeBtn');
+    modeBtn.textContent = vf.displayMode === 'dim' ? 'Mode: Dim' : 'Mode: Hide';
+    modeBtn.setAttribute('aria-pressed', String(vf.displayMode === 'dim'));
+  }
+
+  $('vfTsMin').addEventListener('input', () => {
+    const vf = state.vf;
+    if (vf.calMinTs === null || vf.calMaxTs === null) return;
+    let pMin = Number($('vfTsMin').value);
+    const pMax = Number($('vfTsMax').value);
+    if (pMin > pMax) {
+      pMin = pMax;
+      $('vfTsMin').value = String(pMin);
+    }
+    vf.tsMin = sliderToVal(pMin, vf.calMinTs, vf.calMaxTs, true);
+    updateTemporalVisuals();
+    updateStats(state.lastStatsExtra);
+    refreshInspectorIfNodeSelected();
+    draw();
+  });
+
+  $('vfTsMax').addEventListener('input', () => {
+    const vf = state.vf;
+    if (vf.calMinTs === null || vf.calMaxTs === null) return;
+    const pMin = Number($('vfTsMin').value);
+    let pMax = Number($('vfTsMax').value);
+    if (pMax < pMin) {
+      pMax = pMin;
+      $('vfTsMax').value = String(pMax);
+    }
+    vf.tsMax = sliderToVal(pMax, vf.calMinTs, vf.calMaxTs, true);
+    updateTemporalVisuals();
+    updateStats(state.lastStatsExtra);
+    refreshInspectorIfNodeSelected();
+    draw();
+  });
+
+  $('vfApplyTsBtn').addEventListener('click', () => {
+    if (state.mode === 'components') {
+      showBanner('Temporal query bounds are not supported in Components mode.');
+      return;
+    }
+    const vf = state.vf;
+    if (vf.tsMin === null || vf.tsMax === null) return;
+    $('fMinTs').value = String(Math.trunc(vf.tsMin));
+    $('fMaxTs').value = String(Math.trunc(vf.tsMax));
+    $('advFilters').open = true;
+    showBanner(`Applied temporal range [${Math.trunc(vf.tsMin)}..${Math.trunc(vf.tsMax)}] to query.`, true);
+    runQuery(false);
+  });
+
+  $('vfMinAmt').addEventListener('input', () => {
+    const vf = state.vf;
+    if (vf.calMinAmt === null || vf.calMaxAmt === null) return;
+    const pos = Number($('vfMinAmt').value);
+    vf.minAmt = sliderToVal(pos, vf.calMinAmt, vf.calMaxAmt, false);
+    updateAmountVisuals();
+    updateStats(state.lastStatsExtra);
+    refreshInspectorIfNodeSelected();
+    draw();
+  });
+
+  $('vfModeBtn').addEventListener('click', () => {
+    state.vf.displayMode = state.vf.displayMode === 'hide' ? 'dim' : 'hide';
+    renderVisualFilterBar();
+    refreshInspectorIfNodeSelected();
+    draw();
+  });
+
+  $('restoreHiddenBtn').addEventListener('click', () => {
+    const restored = state.hiddenNodes.size;
+    state.hiddenNodes.clear();
+    updateHiddenNodesChip();
+    updateStats(state.lastStatsExtra);
+    refreshInspectorIfNodeSelected();
+    announce(`Restored ${restored} hidden node(s).`);
+    draw();
+  });
+
+  $('vfResetBtn').addEventListener('click', () => {
+    const vf = state.vf;
+    vf.edgeTypes = new Set(vf.calEdgeTypes.map(x => x.type));
+    vf.tsMin = vf.calMinTs;
+    vf.tsMax = vf.calMaxTs;
+    vf.minAmt = vf.calMinAmt;
+    renderVisualFilterBar();
+    updateStats(state.lastStatsExtra);
+    refreshInspectorIfNodeSelected();
+    draw();
+  });
+
+  // Compute visible vs dimmed nodes/edges under hiddenNodes + visual filters
+  function computeVisibility() {
+    const vf = state.vf;
+    const tsNarrowed = isTemporalFilterNarrowed();
+    const amtNarrowed = isAmountFilterNarrowed();
+    const etNarrowed = isEdgeTypeFilterNarrowed();
+    const filterActive = tsNarrowed || amtNarrowed || etNarrowed;
+
+    const matchingEdgeKeys = new Set();
+    const dimmedEdgeKeys = new Set();
+    const connectedNodeIds = new Set();
+
+    for (const e of state.edges.values()) {
+      if (state.hiddenNodes.has(e.from) || state.hiddenNodes.has(e.to)) continue;
+      if (!state.nodes.has(e.from) || !state.nodes.has(e.to)) continue;
+
+      let ok = true;
+      if (etNarrowed && !vf.edgeTypes.has(e.type)) {
+        ok = false;
+      }
+      if (ok && tsNarrowed) {
+        const ts = edgeTimestamp(e);
+        if (ts === null || (vf.tsMin !== null && ts < vf.tsMin) || (vf.tsMax !== null && ts > vf.tsMax)) {
+          ok = false;
+        }
+      }
+      if (ok && amtNarrowed) {
+        const v = edgeFilterMetric(e, vf.amtMetric);
+        if (v === null || v < vf.minAmt) {
+          ok = false;
+        }
+      }
+
+      if (ok) {
+        matchingEdgeKeys.add(e.key);
+        connectedNodeIds.add(e.from);
+        connectedNodeIds.add(e.to);
+      } else {
+        dimmedEdgeKeys.add(e.key);
+      }
+    }
+
+    const hasAnyNonHiddenEdges = (matchingEdgeKeys.size + dimmedEdgeKeys.size) > 0;
+    const matchingNodeIds = new Set();
+    const dimmedNodeIds = new Set();
+
+    for (const n of state.nodes.values()) {
+      if (state.hiddenNodes.has(n.id)) continue;
+      if (filterActive && hasAnyNonHiddenEdges && !connectedNodeIds.has(n.id)) {
+        dimmedNodeIds.add(n.id);
+      } else {
+        matchingNodeIds.add(n.id);
+      }
+    }
+
+    return {
+      filterActive,
+      displayMode: vf.displayMode,
+      matchingNodeIds,
+      dimmedNodeIds,
+      matchingEdgeKeys,
+      dimmedEdgeKeys,
+    };
+  }
+
+  function getVisibleSubgraph() {
+    const vis = computeVisibility();
+    const nodes = [];
+    for (const n of state.nodes.values()) {
+      if (vis.matchingNodeIds.has(n.id)) nodes.push(n);
+    }
+    const edges = [];
+    for (const e of state.edges.values()) {
+      if (vis.matchingEdgeKeys.has(e.key)) edges.push(e);
+    }
+    return { nodes, edges, vis };
   }
 
   function upsertNode(n, badge = null) {
@@ -1433,12 +2310,16 @@
     stopLayout();
     state.nodes.clear();
     state.edges.clear();
+    state.pinnedNodes.clear();
+    state.hiddenNodes.clear();
     state.edgeGeom = [];
     state.selectedId = null;
     state.selectedEdgeKey = null;
     state.highlightPathNodes.clear();
     state.highlightPathEdges.clear();
     state.labelColors.clear();
+    resetVisualFilterModel();
+    renderVisualFilterBar();
     renderLegend();
   }
 
@@ -1449,31 +2330,45 @@
   }
 
   function updateStats(extra = '') {
-    const msg = `Nodes: ${state.nodes.size} | Edges: ${state.edges.size}${extra ? ' | ' + extra : ''}`;
+    state.lastStatsExtra = extra;
+    const vis = computeVisibility();
+    const visN = vis.matchingNodeIds.size;
+    const visE = vis.matchingEdgeKeys.size;
+    const totN = state.nodes.size;
+    const totE = state.edges.size;
+    const nPart = visN === totN ? `${totN}` : `${visN}/${totN}`;
+    const ePart = visE === totE ? `${totE}` : `${visE}/${totE}`;
+    const msg = `Nodes: ${nPart} | Edges: ${ePart}${extra ? ' | ' + extra : ''}`;
     $('canvasStats').textContent = msg;
   }
 
   function renderPathCards(paths, pathEdgeKeys, emptyMsg) {
-    const el = $('paneResults');
-    el.innerHTML = '';
+    const pane = $('paneResults');
+    clearEl(pane);
     if (!paths.length) {
-      el.innerHTML = `<div class="card" style="color:var(--muted);">${escapeHtml(emptyMsg)}</div>`;
+      pane.appendChild(el('div', { className: 'card', style: 'color:var(--muted);' }, emptyMsg));
       return;
     }
     paths.forEach((p, idx) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'item';
       const chain = (p.nodes || []).map(nodeCaption).join(' -> ');
-      btn.innerHTML = `<span class="item-head"><span>#${idx + 1}</span><span>cost ${p.cost.toFixed(3)} · ${p.hops} hops</span></span><span class="item-body">${escapeHtml(chain)}</span>`;
-      btn.addEventListener('click', () => {
-        el.querySelectorAll('.item').forEach(x => x.classList.remove('active'));
-        btn.classList.add('active');
-        state.highlightPathNodes = new Set((p.nodes || []).map(n => n.id));
-        state.highlightPathEdges = new Set(pathEdgeKeys[idx] || []);
-        draw();
-      });
-      el.appendChild(btn);
+      const btn = el('button', {
+        type: 'button',
+        className: 'item',
+        onClick: () => {
+          pane.querySelectorAll('.item').forEach(x => x.classList.remove('active'));
+          btn.classList.add('active');
+          state.highlightPathNodes = new Set((p.nodes || []).map(n => n.id));
+          state.highlightPathEdges = new Set(pathEdgeKeys[idx] || []);
+          draw();
+        },
+      },
+        el('span', { className: 'item-head' },
+          el('span', null, `#${idx + 1}`),
+          el('span', null, `cost ${p.cost.toFixed(3)} · ${p.hops} hops`),
+        ),
+        el('span', { className: 'item-body' }, chain),
+      );
+      pane.appendChild(btn);
     });
   }
 
@@ -1508,15 +2403,24 @@
         if (!append) resetCanvasState();
         for (const n of data.nodes || []) upsertNode(n, `h${n.hop}`);
         ingestEdgesList(data.edges, false);
-        const el = $('paneResults');
-        el.innerHTML = `<div class="card"><b>${data.nodes.length}</b> nodes, <b>${data.edges.length}</b> edges (truncated=${data.truncated}, hubsHeld=${data.hubsHeld})</div>`;
+        const pane = $('paneResults');
+        replaceEl(pane, el('div', { className: 'card' },
+          el('b', null, String(data.nodes.length)), ' nodes, ',
+          el('b', null, String(data.edges.length)),
+          ` edges (truncated=${data.truncated}, hubsHeld=${data.hubsHeld})`,
+        ));
         for (const n of data.nodes || []) {
-          const item = document.createElement('button');
-          item.type = 'button';
-          item.className = 'item';
-          item.innerHTML = `<span class="item-head"><span>#${n.id} (${escapeHtml(n.label)})</span><span>hop ${n.hop} · deg ${n.degree}</span></span><span class="item-body">${escapeHtml(nodeCaption(n))}</span>`;
-          item.addEventListener('click', () => selectNode(n.id));
-          el.appendChild(item);
+          pane.appendChild(el('button', {
+            type: 'button',
+            className: 'item',
+            onClick: () => selectNode(n.id),
+          },
+            el('span', { className: 'item-head' },
+              el('span', null, `#${n.id} (${n.label})`),
+              el('span', null, `hop ${n.hop} · deg ${n.degree}`),
+            ),
+            el('span', { className: 'item-body' }, nodeCaption(n)),
+          ));
         }
       } else if (mode === 'pair') {
         body.source = $('fSrc').value.trim();
@@ -1524,7 +2428,8 @@
         if (!body.source || !body.target) throw new Error('Source and Target are required.');
         if (optHops !== null) body.maxHops = optHops;
         if (optCap !== null) body.costCap = optCap;
-        attachTemporalAndTemplate(body);
+        attachTemporal(body);
+        attachHopTemplate(body);
         data = await graphApi('/paths/pair', 'POST', body, signal);
         elapsed = data.stats?.elapsedMs || 0;
         if (!append) resetCanvasState();
@@ -1538,7 +2443,8 @@
         body.k = Number($('fK').value) || 5;
         if (optHops !== null) body.maxHops = optHops;
         if (optCap !== null) body.costCap = optCap;
-        attachTemporalAndTemplate(body);
+        attachTemporal(body);
+        attachHopTemplate(body);
         data = await graphApi('/paths/yens', 'POST', body, signal);
         elapsed = data.stats?.elapsedMs || 0;
         if (!append) resetCanvasState();
@@ -1575,19 +2481,26 @@
           upsertNode(seedNode, 'seed');
           state.highlightPathNodes.add(seedNode.id);
         }
-        const el = $('paneResults');
-        el.innerHTML = `<div class="card">Reached <b>${data.totalReached}</b> nodes (showing ${data.entries.length})</div>`;
+        const pane = $('paneResults');
+        replaceEl(pane, el('div', { className: 'card' },
+          'Reached ', el('b', null, String(data.totalReached)), ` nodes (showing ${data.entries.length})`,
+        ));
         for (const e of data.entries || []) {
           upsertNode(e.node, `h${e.hops}`);
           if (seedNode && seedNode.id !== e.node.id) {
             upsertEdge(seedNode.id, e.node.id, `h${e.hops} (${e.cost.toFixed(1)})`, { cost: e.cost, hops: e.hops }, false, true, 0);
           }
-          const item = document.createElement('button');
-          item.type = 'button';
-          item.className = 'item';
-          item.innerHTML = `<span class="item-head"><span>#${e.node.id} (${escapeHtml(e.node.label)})</span><span>cost ${e.cost.toFixed(3)} · h${e.hops}</span></span><span class="item-body">${escapeHtml(nodeCaption(e.node))}</span>`;
-          item.addEventListener('click', () => selectNode(e.node.id));
-          el.appendChild(item);
+          pane.appendChild(el('button', {
+            type: 'button',
+            className: 'item',
+            onClick: () => selectNode(e.node.id),
+          },
+            el('span', { className: 'item-head' },
+              el('span', null, `#${e.node.id} (${e.node.label})`),
+              el('span', null, `cost ${e.cost.toFixed(3)} · h${e.hops}`),
+            ),
+            el('span', { className: 'item-body' }, nodeCaption(e.node)),
+          ));
         }
       } else if (mode === 'meet') {
         body.seeds = $('fSeeds').value.split(',').map(s => s.trim()).filter(Boolean);
@@ -1609,8 +2522,10 @@
             state.highlightPathNodes.add(sn.id);
           }
         }
-        const el = $('paneResults');
-        el.innerHTML = `<div class="card">Found <b>${data.bridges.length}</b> common bridge nodes</div>`;
+        const pane = $('paneResults');
+        replaceEl(pane, el('div', { className: 'card' },
+          'Found ', el('b', null, String(data.bridges.length)), ' common bridge nodes',
+        ));
         for (const b of data.bridges || []) {
           upsertNode(b.node, `${b.seedsReached}s`);
           const legSummaries = [];
@@ -1620,15 +2535,18 @@
             upsertEdge(leg.seed.id, b.node.id, `h${leg.hops} (${leg.cost.toFixed(1)})`, { cost: leg.cost, hops: leg.hops }, true, true, 0);
             legSummaries.push(`${nodeCaption(leg.seed)}: h${leg.hops} (${leg.cost.toFixed(2)})`);
           }
-          const item = document.createElement('button');
-          item.type = 'button';
-          item.className = 'item';
-          item.innerHTML =
-            `<span class="item-head"><span>#${b.node.id} (${escapeHtml(b.node.label)})</span><span>${b.seedsReached} seeds · cost ${b.totalCost.toFixed(2)}</span></span>` +
-            `<span class="item-body">${escapeHtml(nodeCaption(b.node))}</span>` +
-            (legSummaries.length ? `<span class="item-sub">${escapeHtml(legSummaries.join(' | '))}</span>` : '');
-          item.addEventListener('click', () => selectNode(b.node.id));
-          el.appendChild(item);
+          pane.appendChild(el('button', {
+            type: 'button',
+            className: 'item',
+            onClick: () => selectNode(b.node.id),
+          },
+            el('span', { className: 'item-head' },
+              el('span', null, `#${b.node.id} (${b.node.label})`),
+              el('span', null, `${b.seedsReached} seeds · cost ${b.totalCost.toFixed(2)}`),
+            ),
+            el('span', { className: 'item-body' }, nodeCaption(b.node)),
+            legSummaries.length ? el('span', { className: 'item-sub' }, legSummaries.join(' | ')) : null,
+          ));
         }
       } else if (mode === 'cycles') {
         body.seed = $('fSeed').value.trim();
@@ -1637,6 +2555,7 @@
         if (optHops !== null) body.maxHops = optHops;
         if (optCap !== null) body.costCap = optCap;
         body.limit = Number($('fLimit').value) || 15;
+        attachTemporal(body);
         data = await graphApi('/paths/cycles', 'POST', body, signal);
         elapsed = data.stats?.elapsedMs || 0;
         if (!append) resetCanvasState();
@@ -1664,17 +2583,25 @@
             state.highlightPathNodes.add(sn.id);
           }
         }
-        const el = $('paneResults');
-        el.innerHTML = `<div class="card">Top <b>${data.scores.length}</b> nodes (${data.pushes.toLocaleString()} pushes, res=${data.residualSum.toFixed(5)})</div>`;
+        const pane = $('paneResults');
+        replaceEl(pane, el('div', { className: 'card' },
+          'Top ', el('b', null, String(data.scores.length)),
+          ` nodes (${data.pushes.toLocaleString()} pushes, res=${data.residualSum.toFixed(5)})`,
+        ));
         for (const s of data.scores || []) {
           const badge = seedIds.has(s.node.id) ? 'seed' : s.score.toFixed(3);
           upsertNode(s.node, badge);
-          const item = document.createElement('button');
-          item.type = 'button';
-          item.className = 'item';
-          item.innerHTML = `<span class="item-head"><span>#${s.node.id} (${escapeHtml(s.node.label)})</span><span>score ${s.score.toFixed(5)}</span></span><span class="item-body">${escapeHtml(nodeCaption(s.node))}</span>`;
-          item.addEventListener('click', () => selectNode(s.node.id));
-          el.appendChild(item);
+          pane.appendChild(el('button', {
+            type: 'button',
+            className: 'item',
+            onClick: () => selectNode(s.node.id),
+          },
+            el('span', { className: 'item-head' },
+              el('span', null, `#${s.node.id} (${s.node.label})`),
+              el('span', null, `score ${s.score.toFixed(5)}`),
+            ),
+            el('span', { className: 'item-body' }, nodeCaption(s.node)),
+          ));
         }
       } else if (mode === 'components') {
         const qs = new URLSearchParams();
@@ -1687,21 +2614,30 @@
         data = await graphApi('/components?' + qs.toString(), 'GET', null, signal);
         elapsed = data.elapsedMs || 0;
         if (!append) resetCanvasState();
-        const el = $('paneResults');
-        el.innerHTML = `<div class="card"><b>${data.componentCount.toLocaleString()}</b> components · <b>${data.isolated.toLocaleString()}</b> isolated</div>`;
+        const pane = $('paneResults');
+        replaceEl(pane, el('div', { className: 'card' },
+          el('b', null, data.componentCount.toLocaleString()), ' components · ',
+          el('b', null, data.isolated.toLocaleString()), ' isolated',
+        ));
         for (const c of data.largest || []) {
           upsertNode(c.root, `n=${c.size}`);
-          const item = document.createElement('button');
-          item.type = 'button';
-          item.className = 'item';
-          item.innerHTML = `<span class="item-head"><span>size ${c.size.toLocaleString()}</span><span>#${c.root.id} (${escapeHtml(c.root.label)})</span></span><span class="item-body">${escapeHtml(nodeCaption(c.root))}</span>`;
-          item.addEventListener('click', () => selectNode(c.root.id));
-          el.appendChild(item);
+          pane.appendChild(el('button', {
+            type: 'button',
+            className: 'item',
+            onClick: () => selectNode(c.root.id),
+          },
+            el('span', { className: 'item-head' },
+              el('span', null, `size ${c.size.toLocaleString()}`),
+              el('span', null, `#${c.root.id} (${c.root.label})`),
+            ),
+            el('span', { className: 'item-body' }, nodeCaption(c.root)),
+          ));
         }
       }
 
       state.lastJson = data;
       $('rawJson').textContent = JSON.stringify(data, null, 2);
+      calibrateVisualFilters(append);
       updateStats(`${elapsed.toFixed(2)} ms`);
       writeHashFromForm();
       startLayout(140);
@@ -1724,6 +2660,7 @@
       const data = await graphApi('/paths/expand', 'POST', body, signal);
       for (const x of data.nodes || []) upsertNode(x);
       ingestEdgesList(data.edges, false);
+      calibrateVisualFilters(true);
       updateStats(`+${data.nodes.length} expanded`);
       startLayout(100);
     } catch (err) {
@@ -1745,6 +2682,212 @@
     announce(`${which === 'src' ? 'Source' : 'Target'} set to ${refVal}`);
   }
 
+  function addNodeToMeet(refVal) {
+    const existingSeeds = (state.mode === 'meet' && $('fSeeds'))
+      ? $('fSeeds').value.split(',').map(s => s.trim()).filter(Boolean)
+      : (state.lastSrc && state.lastSrc !== refVal ? [state.lastSrc] : []);
+    if (!existingSeeds.includes(refVal)) existingSeeds.push(refVal);
+    if (state.mode !== 'meet') setMode('meet');
+    if ($('fSeeds')) {
+      $('fSeeds').value = existingSeeds.join(', ');
+      $('fSeeds').focus();
+    }
+    showBanner(`Added ${refVal} to Meet seeds (${existingSeeds.length} total).`, true);
+    announce(`Added ${refVal} to Meet seeds`);
+  }
+
+  function computeNodeDegreeBreakdown(nodeId) {
+    const vis = computeVisibility();
+    const byType = new Map();
+    let totalIn = 0, totalOut = 0, totalInAmt = 0, totalOutAmt = 0;
+    let hasAmounts = false;
+    for (const e of state.edges.values()) {
+      if (!vis.matchingEdgeKeys.has(e.key)) continue;
+      if (e.from !== nodeId && e.to !== nodeId) continue;
+      let row = byType.get(e.type);
+      if (!row) {
+        row = { type: e.type, inCount: 0, outCount: 0, inAmt: 0, outAmt: 0, hasAmt: false };
+        byType.set(e.type, row);
+      }
+      const amt = edgeAmount(e);
+      if (e.to === nodeId) {
+        row.inCount++;
+        totalIn++;
+        if (amt !== null) {
+          row.inAmt += amt;
+          row.hasAmt = true;
+          totalInAmt += amt;
+          hasAmounts = true;
+        }
+      }
+      if (e.from === nodeId) {
+        row.outCount++;
+        totalOut++;
+        if (amt !== null) {
+          row.outAmt += amt;
+          row.hasAmt = true;
+          totalOutAmt += amt;
+          hasAmounts = true;
+        }
+      }
+    }
+    const rows = Array.from(byType.values()).sort((a, b) => (b.inCount + b.outCount) - (a.inCount + a.outCount) || a.type.localeCompare(b.type));
+    return { rows, totalIn, totalOut, totalInAmt, totalOutAmt, hasAmounts };
+  }
+
+  function kvPair(k, v) {
+    return [el('div', { className: 'k' }, k), el('div', { className: 'v' }, v)];
+  }
+
+  function cleanNodePayload(n) {
+    return {
+      id: n.id,
+      label: n.label,
+      key: n.key,
+      name: n.name || '',
+      degree: n.degree,
+      attrs: n.attrs || {},
+    };
+  }
+
+  function refreshInspectorIfNodeSelected() {
+    if (state.selectedId === null) return;
+    const n = state.nodes.get(state.selectedId);
+    if (n) renderNodeInspector(n);
+  }
+
+  function renderNodeInspector(n) {
+    const refVal = nodeRef(n);
+    const pinned = state.pinnedNodes.has(n.id);
+    const hidden = state.hiddenNodes.has(n.id);
+    const breakdown = computeNodeDegreeBreakdown(n.id);
+
+    const metaGrid = el('div', { className: 'kv' },
+      ...kvPair('ID', `#${n.id}`),
+      ...kvPair('Label', n.label || '-'),
+      ...kvPair('Key', n.key || '-'),
+      ...kvPair('Name', n.name || '-'),
+      ...kvPair('Degree', String(n.degree ?? 0)),
+      ...kvPair('Layout', hidden ? 'Hidden' : (pinned ? 'Pinned' : 'Free')),
+    );
+
+    const children = [metaGrid];
+
+    // Incoming vs Outgoing degree breakdown by edge type
+    children.push(el('div', { className: 'section-title', style: 'margin-top:10px;' }, 'Visible Degree Breakdown'));
+    if (breakdown.rows.length) {
+      const tbody = el('tbody');
+      for (const r of breakdown.rows) {
+        const amtText = r.hasAmt ? fmtNum(r.inAmt + r.outAmt, 2) : '-';
+        tbody.appendChild(el('tr', null,
+          el('td', null, r.type),
+          el('td', null, String(r.inCount)),
+          el('td', null, String(r.outCount)),
+          el('td', null, amtText),
+        ));
+      }
+      children.push(el('table', { className: 'deg-table' },
+        el('thead', null, el('tr', null,
+          el('th', null, 'Type'),
+          el('th', null, 'In'),
+          el('th', null, 'Out'),
+          el('th', null, 'Amount'),
+        )),
+        tbody,
+      ));
+      const summaryParts = [`In: ${breakdown.totalIn}`, `Out: ${breakdown.totalOut}`];
+      if (breakdown.hasAmounts) {
+        summaryParts.push(`In Amt: ${fmtNum(breakdown.totalInAmt, 2)}`);
+        summaryParts.push(`Out Amt: ${fmtNum(breakdown.totalOutAmt, 2)}`);
+      }
+      children.push(el('div', { className: 'deg-summary' }, summaryParts.join(' · ')));
+    } else {
+      children.push(el('div', { style: 'color:var(--muted); font-size:11.5px;' }, 'No visible incident edges in current subgraph.'));
+    }
+
+    // Node attributes
+    const attrsEntries = Object.entries(n.attrs || {});
+    if (attrsEntries.length) {
+      children.push(el('div', { className: 'section-title', style: 'margin-top:10px;' }, 'Attributes'));
+      const attrGrid = el('div', { className: 'kv' });
+      for (const [k, v] of attrsEntries) {
+        attrGrid.appendChild(el('div', { className: 'k' }, k));
+        attrGrid.appendChild(el('div', { className: 'v' }, typeof v === 'string' ? v : JSON.stringify(v)));
+      }
+      children.push(attrGrid);
+    } else {
+      children.push(el('div', { style: 'color:var(--muted); margin-top:8px;' }, 'No attributes on this node.'));
+    }
+
+    // Interactive Pivot & Canvas Actions
+    const actions = el('div', { className: 'actions', style: 'margin-top:12px;' },
+      el('button', { className: 'btn btn-sm btn-primary', type: 'button', id: 'actExpand1', onClick: () => expandOneHop(n.id) }, 'Expand +1 hop'),
+      el('button', {
+        className: 'btn btn-sm',
+        type: 'button',
+        id: 'actPinNode',
+        onClick: () => {
+          if (state.pinnedNodes.has(n.id)) state.pinnedNodes.delete(n.id);
+          else state.pinnedNodes.add(n.id);
+          renderNodeInspector(n);
+          draw();
+        },
+      }, pinned ? 'Unpin Node' : 'Pin Node'),
+      el('button', {
+        className: 'btn btn-sm btn-warn',
+        type: 'button',
+        id: 'actHideNode',
+        onClick: () => {
+          if (state.hiddenNodes.has(n.id)) {
+            state.hiddenNodes.delete(n.id);
+            updateHiddenNodesChip();
+            updateStats(state.lastStatsExtra);
+            renderNodeInspector(n);
+            draw();
+          } else {
+            state.hiddenNodes.add(n.id);
+            if (state.selectedId === n.id) state.selectedId = null;
+            updateHiddenNodesChip();
+            updateStats(state.lastStatsExtra);
+            replaceEl($('paneInspector'), el('div', { className: 'card', style: 'color:var(--muted);' },
+              `Node ${refVal} hidden. Use "Restore hidden" in the filter bar to bring it back.`));
+            draw();
+          }
+        },
+      }, hidden ? 'Unhide Node' : 'Hide Node'),
+      el('button', { className: 'btn btn-sm', type: 'button', id: 'actCopyRef', onClick: () => copyText(refVal, 'node ref') }, 'Copy Ref'),
+      el('button', { className: 'btn btn-sm', type: 'button', id: 'actCopyJson', onClick: () => copyText(JSON.stringify(cleanNodePayload(n), null, 2), 'node JSON') }, 'Copy JSON'),
+      el('button', { className: 'btn btn-sm', type: 'button', id: 'actSetSrc', onClick: () => applyEndpoint('src', refVal) }, 'Set Source'),
+      el('button', { className: 'btn btn-sm', type: 'button', id: 'actSetDst', onClick: () => applyEndpoint('dst', refVal) }, 'Set Target'),
+      el('button', { className: 'btn btn-sm', type: 'button', id: 'actAddMeet', onClick: () => addNodeToMeet(refVal) }, 'Add to Meet'),
+      el('button', {
+        className: 'btn btn-sm',
+        type: 'button',
+        id: 'actRunPpr',
+        onClick: () => {
+          state.lastSrc = refVal;
+          setMode('ppr');
+          if ($('fSeeds')) $('fSeeds').value = refVal;
+          runQuery(false);
+        },
+      }, 'Run PPR from here'),
+      el('button', {
+        className: 'btn btn-sm',
+        type: 'button',
+        id: 'actCycles',
+        onClick: () => {
+          state.lastSrc = refVal;
+          setMode('cycles');
+          if ($('fSeed')) $('fSeed').value = refVal;
+          runQuery(false);
+        },
+      }, 'Cycles'),
+    );
+    children.push(actions);
+
+    replaceEl($('paneInspector'), el('div', { className: 'card' }, ...children));
+  }
+
   async function selectNode(id) {
     state.selectedId = id;
     state.selectedEdgeKey = null;
@@ -1754,6 +2897,7 @@
     if (fromResults) $('paneInspector').focus({ preventScroll: true });
     const signal = nextSignal('node');
     let n = state.nodes.get(id);
+    if (n) renderNodeInspector(n);
     try {
       const fresh = await graphApi(`/nodes?ref=${encodeURIComponent('#' + id)}&includeAttrs=true`, 'GET', null, signal);
       n = upsertNode(fresh, n?.badge || null);
@@ -1761,38 +2905,8 @@
       if (isAbortError(e)) return;
       /* fallback to cached node */
     }
-    if (!n) return;
-    const refVal = nodeRef(n);
-    const attrsEntries = Object.entries(n.attrs || {});
-    const attrsHtml = attrsEntries.length
-      ? `<div class="section-title" style="margin-top:10px;">Attributes</div><div class="kv">${attrsEntries.map(([k, v]) => `<div class="k">${escapeHtml(k)}</div><div class="v">${escapeHtml(JSON.stringify(v))}</div>`).join('')}</div>`
-      : '<div style="color:var(--muted); margin-top:8px;">No attributes on this node.</div>';
-    $('paneInspector').innerHTML = `
-      <div class="card">
-        <div class="kv">
-          <div class="k">ID</div><div class="v">#${n.id}</div>
-          <div class="k">Label</div><div class="v">${escapeHtml(n.label)}</div>
-          <div class="k">Key</div><div class="v">${escapeHtml(n.key)}</div>
-          <div class="k">Name</div><div class="v">${escapeHtml(n.name || '-')}</div>
-          <div class="k">Degree</div><div class="v">${n.degree}</div>
-        </div>
-        ${attrsHtml}
-        <div class="actions" style="margin-top:12px;">
-          <button class="btn btn-sm btn-primary" type="button" id="actExpand1">Expand +1 hop</button>
-          <button class="btn btn-sm" type="button" id="actSetSrc">Set Source</button>
-          <button class="btn btn-sm" type="button" id="actSetDst">Set Target</button>
-          <button class="btn btn-sm" type="button" id="actCycles">Cycles</button>
-        </div>
-      </div>`;
-    $('actExpand1').addEventListener('click', () => expandOneHop(n.id));
-    $('actSetSrc').addEventListener('click', () => applyEndpoint('src', refVal));
-    $('actSetDst').addEventListener('click', () => applyEndpoint('dst', refVal));
-    $('actCycles').addEventListener('click', () => {
-      state.lastSrc = refVal;
-      setMode('cycles');
-      $('fSeed').value = refVal;
-      runQuery(false);
-    });
+    if (!n || state.selectedId !== id) return;
+    renderNodeInspector(n);
   }
 
   function selectEdge(edge) {
@@ -1805,30 +2919,58 @@
     const a = state.nodes.get(edge.from);
     const b = state.nodes.get(edge.to);
     const dirLabel = edge.synthetic ? 'computed leg' : (isEdgeDirected(edge.type) ? 'directed' : 'undirected');
+    const ts = edgeTimestamp(edge);
+    const amt = edgeAmount(edge);
+    const wt = edgeWeight(edge);
+
+    const metaGrid = el('div', { className: 'kv' },
+      ...kvPair('Type', edge.type),
+      ...kvPair('Kind', dirLabel),
+      ...kvPair('From', a ? nodeRef(a) : ('#' + edge.from)),
+      ...kvPair('To', b ? nodeRef(b) : ('#' + edge.to)),
+      ...kvPair('Timestamp', ts !== null ? `${formatUtcTimestamp(ts)} (${ts})` : '-'),
+      ...kvPair('Amount', amt !== null ? fmtNum(amt, 6) : '-'),
+      ...kvPair('Weight', wt !== null ? `${fmtNum(wt.value, 6)}${wt.fromSchema ? ' (schema)' : ''}` : '-'),
+    );
+
+    const children = [el('div', { className: 'section-title' }, 'Edge'), metaGrid];
     const attrsEntries = Object.entries(edge.attrs || {});
-    const attrsHtml = attrsEntries.length
-      ? `<div class="section-title" style="margin-top:10px;">Edge Attributes</div><div class="kv">${attrsEntries.map(([k, v]) => `<div class="k">${escapeHtml(k)}</div><div class="v">${escapeHtml(JSON.stringify(v))}</div>`).join('')}</div>`
-      : '<div style="color:var(--muted); margin-top:8px;">No attributes on this edge.</div>';
-    $('paneInspector').innerHTML = `
-      <div class="card">
-        <div class="section-title">Edge</div>
-        <div class="kv">
-          <div class="k">Type</div><div class="v">${escapeHtml(edge.type)}</div>
-          <div class="k">Kind</div><div class="v">${escapeHtml(dirLabel)}</div>
-          <div class="k">From</div><div class="v">${escapeHtml(a ? nodeRef(a) : ('#' + edge.from))}</div>
-          <div class="k">To</div><div class="v">${escapeHtml(b ? nodeRef(b) : ('#' + edge.to))}</div>
-        </div>
-        ${attrsHtml}
-        <div class="actions" style="margin-top:12px;">
-          <button class="btn btn-sm" type="button" id="actInspFrom">Inspect From</button>
-          <button class="btn btn-sm" type="button" id="actInspTo">Inspect To</button>
-        </div>
-      </div>`;
-    $('actInspFrom').addEventListener('click', () => selectNode(edge.from));
-    $('actInspTo').addEventListener('click', () => selectNode(edge.to));
+    if (attrsEntries.length) {
+      children.push(el('div', { className: 'section-title', style: 'margin-top:10px;' }, 'Edge Attributes'));
+      const attrGrid = el('div', { className: 'kv' });
+      for (const [k, v] of attrsEntries) {
+        attrGrid.appendChild(el('div', { className: 'k' }, k));
+        attrGrid.appendChild(el('div', { className: 'v' }, typeof v === 'string' ? v : JSON.stringify(v)));
+      }
+      children.push(attrGrid);
+    } else {
+      children.push(el('div', { style: 'color:var(--muted); margin-top:8px;' }, 'No attributes on this edge.'));
+    }
+
+    const edgePayload = {
+      from: edge.from,
+      fromRef: a ? nodeRef(a) : ('#' + edge.from),
+      to: edge.to,
+      toRef: b ? nodeRef(b) : ('#' + edge.to),
+      type: edge.type,
+      directed: edge.synthetic || isEdgeDirected(edge.type),
+      timestamp: ts,
+      timestampUtc: ts !== null ? formatUtcTimestamp(ts) : null,
+      amount: amt,
+      weight: wt ? wt.value : null,
+      attrs: edge.attrs || {},
+    };
+
+    children.push(el('div', { className: 'actions', style: 'margin-top:12px;' },
+      el('button', { className: 'btn btn-sm', type: 'button', id: 'actInspFrom', onClick: () => selectNode(edge.from) }, 'Inspect From'),
+      el('button', { className: 'btn btn-sm', type: 'button', id: 'actInspTo', onClick: () => selectNode(edge.to) }, 'Inspect To'),
+      el('button', { className: 'btn btn-sm', type: 'button', id: 'actCopyEdgeJson', onClick: () => copyText(JSON.stringify(edgePayload, null, 2), 'edge JSON') }, 'Copy JSON'),
+    ));
+
+    replaceEl($('paneInspector'), el('div', { className: 'card' }, ...children));
   }
 
-  // Export DOT / Mermaid from currently visible graph
+  // Export DOT / Mermaid / PNG / SVG / CSV / JSON from currently visible subgraph
   function mermaidEsc(s) {
     return String(s ?? '')
       .replace(/"/g, "'")
@@ -1841,12 +2983,13 @@
   }
 
   function buildDot() {
+    const { nodes, edges } = getVisibleSubgraph();
     let out = 'digraph rgraph {\n  rankdir=LR;\n  node [shape=box, style=rounded];\n';
-    for (const n of state.nodes.values()) {
+    for (const n of nodes) {
       const lbl = `${n.label}:${nodeCaption(n)}`.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
       out += `  n${n.id} [label="${lbl}"];\n`;
     }
-    for (const e of state.edges.values()) {
+    for (const e of edges) {
       const lbl = String(e.type).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
       const dirAttr = (e.synthetic || isEdgeDirected(e.type)) ? '' : ', dir=none';
       out += `  n${e.from} -> n${e.to} [label="${lbl}"${dirAttr}];\n`;
@@ -1855,18 +2998,378 @@
   }
 
   function buildMermaid() {
+    const { nodes, edges } = getVisibleSubgraph();
     let out = 'graph LR\n';
-    for (const n of state.nodes.values()) {
+    for (const n of nodes) {
       const lbl = mermaidEsc(`${n.label}:${nodeCaption(n)}`);
       out += `  n${n.id}["${lbl}"]\n`;
     }
-    for (const e of state.edges.values()) {
+    for (const e of edges) {
       const lbl = mermaidEsc(e.type);
       const link = (e.synthetic || isEdgeDirected(e.type)) ? '-->' : '---';
       out += `  n${e.from} ${link}|${lbl}| n${e.to}\n`;
     }
     return out;
   }
+
+  function buildCsv() {
+    const { nodes, edges } = getVisibleSubgraph();
+    const header = [
+      'record_type', 'id', 'label', 'key', 'name', 'degree',
+      'from_id', 'from_ref', 'to_id', 'to_ref', 'edge_type',
+      'directed', 'timestamp', 'amount', 'weight', 'attrs_json',
+    ];
+    const lines = [header.map(sanitizeCsvCell).join(',')];
+    for (const n of nodes) {
+      const row = [
+        'node', n.id, n.label || '', n.key || '', n.name || '', n.degree ?? 0,
+        '', '', '', '', '',
+        '', '', '', '', JSON.stringify(n.attrs || {}),
+      ];
+      lines.push(row.map(sanitizeCsvCell).join(','));
+    }
+    for (const e of edges) {
+      const a = state.nodes.get(e.from);
+      const b = state.nodes.get(e.to);
+      const ts = edgeTimestamp(e);
+      const amt = edgeAmount(e);
+      const wt = edgeWeight(e);
+      const row = [
+        'edge', e.key, '', '', '', '',
+        e.from, a ? nodeRef(a) : ('#' + e.from),
+        e.to, b ? nodeRef(b) : ('#' + e.to),
+        e.type,
+        (e.synthetic || isEdgeDirected(e.type)) ? 'true' : 'false',
+        ts !== null ? formatUtcTimestamp(ts) : '',
+        amt !== null ? amt : '',
+        wt !== null ? wt.value : '',
+        JSON.stringify(e.attrs || {}),
+      ];
+      lines.push(row.map(sanitizeCsvCell).join(','));
+    }
+    return lines.join('\r\n') + '\r\n';
+  }
+
+  function buildSubgraphJson() {
+    const { nodes, edges } = getVisibleSubgraph();
+    return {
+      exportedAt: new Date().toISOString(),
+      dataset: state.activeDataset || state.defaultGraph || 'default',
+      query: {
+        mode: state.mode,
+        profile: $('profileSel').value || null,
+        direction: $('dirSel').value || null,
+        minTs: parseOptNum('fMinTs', true),
+        maxTs: parseOptNum('fMaxTs', true),
+        minAmount: parseOptNum('fMinAmt', false),
+        maxAmount: parseOptNum('fMaxAmt', false),
+        monotonic: Boolean($('fMonotonic')?.checked),
+        maxGap: parseOptNum('fMaxGap', true),
+      },
+      filters: {
+        displayMode: state.vf.displayMode,
+        edgeTypes: Array.from(state.vf.edgeTypes),
+        minTs: state.vf.tsMin,
+        maxTs: state.vf.tsMax,
+        minAmount: state.vf.minAmt,
+        metric: state.vf.amtMetric,
+        hiddenNodeIds: Array.from(state.hiddenNodes),
+        pinnedNodeIds: Array.from(state.pinnedNodes),
+      },
+      nodes: nodes.map(n => ({
+        ...cleanNodePayload(n),
+        pinned: state.pinnedNodes.has(n.id),
+      })),
+      edges: edges.map(e => ({
+        from: e.from,
+        to: e.to,
+        type: e.type,
+        directed: e.synthetic || isEdgeDirected(e.type),
+        synthetic: Boolean(e.synthetic),
+        timestamp: edgeTimestamp(e),
+        amount: edgeAmount(e),
+        weight: edgeWeight(e)?.value ?? null,
+        attrs: e.attrs || {},
+      })),
+    };
+  }
+
+  function buildSvg() {
+    const { nodes, edges } = getVisibleSubgraph();
+    const ds = state.activeDataset || state.defaultGraph || 'default';
+    const pad = 90;
+    const headerH = 38;
+    const legendH = 34;
+
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const n of nodes) {
+      const nx0 = safeCoord(n.x), ny0 = safeCoord(n.y);
+      if (nx0 < minX) minX = nx0;
+      if (nx0 > maxX) maxX = nx0;
+      if (ny0 < minY) minY = ny0;
+      if (ny0 > maxY) maxY = ny0;
+    }
+    if (!nodes.length || !Number.isFinite(minX)) {
+      minX = -200; maxX = 200; minY = -120; maxY = 120;
+    }
+
+    const contentW = Math.max(480, (maxX - minX) + pad * 2);
+    const contentH = Math.max(300, (maxY - minY) + pad * 2);
+    const width = Math.ceil(contentW);
+    const height = Math.ceil(contentH + headerH + legendH);
+    const offX = (contentW - (maxX - minX)) / 2 - minX;
+    const offY = headerH + (contentH - (maxY - minY)) / 2 - minY;
+
+    const { canvasBg, edge: edgeColor, edgeHi, edgeSel, text: textCol, muted: mutedCol, bgPanel, border, accent } = state.theme;
+    const hasPathSel = state.highlightPathEdges.size > 0;
+
+    const pairGroups = new Map();
+    for (const e of edges) {
+      const pk = e.from === e.to
+        ? `self:${e.from}`
+        : (e.from < e.to ? `${e.from}|${e.to}` : `${e.to}|${e.from}`);
+      if (!pairGroups.has(pk)) pairGroups.set(pk, []);
+      pairGroups.get(pk).push(e);
+    }
+
+    const parts = [];
+    parts.push(`<?xml version="1.0" encoding="UTF-8"?>`);
+    parts.push(`<svg xmlns="${SVG_XMLNS}" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`);
+    parts.push(`<title>${escapeXml(`rgraph subgraph - ${ds}`)}</title>`);
+    parts.push(`<defs>`);
+    for (const [mid, col] of [['arrow-norm', edgeColor], ['arrow-hi', edgeHi], ['arrow-sel', edgeSel]]) {
+      parts.push(`<marker id="${mid}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="${escapeXml(col)}"/></marker>`);
+    }
+    parts.push(`</defs>`);
+    parts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="${escapeXml(canvasBg)}"/>`);
+
+    // Header title bar
+    parts.push(`<rect x="0" y="0" width="${width}" height="${headerH}" fill="${escapeXml(bgPanel)}"/>`);
+    parts.push(`<line x1="0" y1="${headerH}" x2="${width}" y2="${headerH}" stroke="${escapeXml(border)}" stroke-width="1"/>`);
+    const titleText = `rgraph · ${ds} (${state.mode}) · ${nodes.length} nodes · ${edges.length} edges`;
+    parts.push(`<text x="14" y="23" fill="${escapeXml(textCol)}" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="600">${escapeXml(titleText)}</text>`);
+
+    // Edges
+    parts.push(`<g class="edges">`);
+    for (const group of pairGroups.values()) {
+      const m = group.length;
+      group.forEach((e, idx) => {
+        const a = state.nodes.get(e.from), b = state.nodes.get(e.to);
+        if (!a || !b) return;
+        const ax = safeCoord(a.x) + offX, ay = safeCoord(a.y) + offY;
+        const bx = safeCoord(b.x) + offX, by = safeCoord(b.y) + offY;
+        const isSel = e.key === state.selectedEdgeKey;
+        const isHi = hasPathSel ? state.highlightPathEdges.has(e.key) : e.highlight;
+        const directed = e.synthetic || isEdgeDirected(e.type);
+        const strokeCol = isSel ? edgeSel : (isHi ? edgeHi : edgeColor);
+        const markerId = isSel ? 'arrow-sel' : (isHi ? 'arrow-hi' : 'arrow-norm');
+        const strokeW = isSel ? 2.8 : (isHi ? 2.2 : 1.3);
+        const dashAttr = e.synthetic ? ' stroke-dasharray="5 4"' : '';
+        const markerAttr = directed ? ` marker-end="url(#${markerId})"` : '';
+
+        const amt = edgeAmount(e);
+        const wt = edgeWeight(e);
+        const edgeCaption = amt !== null
+          ? `${e.type} (${fmtNum(amt, 2)})`
+          : (wt && !wt.fromSchema ? `${e.type} (${fmtNum(wt.value, 2)})` : e.type);
+
+        if (a === b) {
+          const loopR = 18 + idx * 10;
+          const cx = safeCoord(ax), cy = safeCoord(ay - 14 - loopR);
+          parts.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${loopR}" fill="none" stroke="${escapeXml(strokeCol)}" stroke-width="${strokeW}"${dashAttr}/>`);
+          parts.push(`<text x="${cx.toFixed(1)}" y="${safeCoord(cy - loopR - 3).toFixed(1)}" text-anchor="middle" fill="${escapeXml(isSel ? edgeSel : (isHi ? edgeHi : mutedCol))}" font-family="ui-monospace, monospace" font-size="10">${escapeXml(edgeCaption)}</text>`);
+          return;
+        }
+
+        const dx = bx - ax, dy = by - ay;
+        const d = Math.hypot(dx, dy) || 1;
+        const ux = dx / d, uy = dy / d;
+        const sign = e.from < e.to ? 1 : -1;
+        const nx = -uy * sign, ny = ux * sign;
+        const offset = m === 1 ? 0 : (idx - (m - 1) / 2) * 34;
+        const cx = safeCoord((ax + bx) / 2 + nx * offset);
+        const cy = safeCoord((ay + by) / 2 + ny * offset);
+
+        const rStart = 14, rEnd = 17;
+        const t1x = cx - ax, t1y = cy - ay;
+        const t1d = Math.hypot(t1x, t1y) || 1;
+        const sx = safeCoord(ax + (t1x / t1d) * rStart);
+        const sy = safeCoord(ay + (t1y / t1d) * rStart);
+
+        const t2x = bx - cx, t2y = by - cy;
+        const t2d = Math.hypot(t2x, t2y) || 1;
+        const ex = safeCoord(bx - (t2x / t2d) * rEnd);
+        const ey = safeCoord(by - (t2y / t2d) * rEnd);
+
+        const dPath = offset === 0
+          ? `M ${sx.toFixed(1)} ${sy.toFixed(1)} L ${ex.toFixed(1)} ${ey.toFixed(1)}`
+          : `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+        parts.push(`<path d="${dPath}" fill="none" stroke="${escapeXml(strokeCol)}" stroke-width="${strokeW}"${dashAttr}${markerAttr}/>`);
+
+        const mx = safeCoord(0.25 * sx + 0.5 * cx + 0.25 * ex);
+        const my = safeCoord(0.25 * sy + 0.5 * cy + 0.25 * ey);
+        parts.push(`<text x="${mx.toFixed(1)}" y="${safeCoord(my - 4).toFixed(1)}" text-anchor="middle" fill="${escapeXml(isSel ? edgeSel : (isHi ? edgeHi : mutedCol))}" font-family="ui-monospace, monospace" font-size="10">${escapeXml(edgeCaption)}</text>`);
+      });
+    }
+    parts.push(`</g>`);
+
+    // Nodes
+    parts.push(`<g class="nodes">`);
+    const usedLabels = new Map();
+    for (const n of nodes) {
+      const lbl = n.label || 'Node';
+      const col = colorForLabel(lbl);
+      usedLabels.set(lbl, col);
+      const nx = safeCoord(n.x) + offX, ny = safeCoord(n.y) + offY;
+      const isSel = n.id === state.selectedId;
+      const isHi = state.highlightPathNodes.has(n.id);
+      const isPinned = state.pinnedNodes.has(n.id);
+      const r = isSel ? 17 : 13;
+      const strokeAttr = (isSel || isHi) ? ` stroke="${escapeXml(textCol)}" stroke-width="${isSel ? 3 : 2.2}"` : '';
+      if (isPinned) {
+        parts.push(`<circle cx="${nx.toFixed(1)}" cy="${ny.toFixed(1)}" r="${r + 4}" fill="none" stroke="${escapeXml(accent)}" stroke-width="1.5" stroke-dasharray="3 2"/>`);
+      }
+      parts.push(`<circle cx="${nx.toFixed(1)}" cy="${ny.toFixed(1)}" r="${r}" fill="${escapeXml(col)}"${strokeAttr}/>`);
+      if (n.badge) {
+        parts.push(`<text x="${nx.toFixed(1)}" y="${(ny + 3).toFixed(1)}" text-anchor="middle" fill="#0d1117" font-family="ui-monospace, monospace" font-size="9" font-weight="700">${escapeXml(n.badge)}</text>`);
+      }
+      const cap = nodeCaption(n);
+      const shortCap = cap.length > 26 ? cap.slice(0, 25) + '…' : cap;
+      parts.push(`<text x="${nx.toFixed(1)}" y="${(ny + r + 14).toFixed(1)}" text-anchor="middle" fill="${escapeXml(textCol)}" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">${escapeXml(shortCap)}</text>`);
+    }
+    parts.push(`</g>`);
+
+    // Legend bar
+    const ly = height - legendH;
+    parts.push(`<g class="legend">`);
+    parts.push(`<rect x="0" y="${ly}" width="${width}" height="${legendH}" fill="${escapeXml(bgPanel)}"/>`);
+    parts.push(`<line x1="0" y1="${ly}" x2="${width}" y2="${ly}" stroke="${escapeXml(border)}" stroke-width="1"/>`);
+    let lx = 16;
+    for (const [lbl, col] of usedLabels.entries()) {
+      parts.push(`<circle cx="${safeCoord(lx).toFixed(1)}" cy="${safeCoord(ly + 17).toFixed(1)}" r="4.5" fill="${escapeXml(col)}"/>`);
+      parts.push(`<text x="${safeCoord(lx + 9).toFixed(1)}" y="${safeCoord(ly + 21).toFixed(1)}" fill="${escapeXml(textCol)}" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">${escapeXml(lbl)}</text>`);
+      lx += 24 + lbl.length * 7.2;
+      if (lx > width - 80) break;
+    }
+    parts.push(`</g>`);
+    parts.push(`</svg>\n`);
+    return parts.join('\n');
+  }
+
+  function exportPng() {
+    const { nodes, edges, vis } = getVisibleSubgraph();
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.min(MAX_EXPORT_DIM, Math.max(960, Math.round(rect.width || 960)));
+    const h = Math.min(MAX_EXPORT_DIM, Math.max(600, Math.round(rect.height || 600)));
+    const scale = 2; // Crisp 2x DPR
+    const off = document.createElement('canvas');
+    off.width = w * scale;
+    off.height = h * scale;
+    const octx = off.getContext('2d');
+    if (!octx) {
+      showBanner('Canvas 2D context unavailable for PNG export.');
+      return;
+    }
+    octx.setTransform(scale, 0, 0, scale, 0, 0);
+
+    // Compute camera fitted cleanly to visible nodes for crisp unclipped PNG output
+    const exportCam = computeFitCamera(nodes, w, h - 68);
+    exportCam.y -= 6 / Math.max(0.12, exportCam.zoom);
+
+    const exportVis = {
+      ...vis,
+      displayMode: 'hide',
+      dimmedNodeIds: new Set(),
+      dimmedEdgeKeys: new Set(),
+    };
+    renderGraphToContext(octx, w, h, exportCam, exportVis, { fillBackground: true, recordGeom: false });
+
+    // Title overlay bar
+    const ds = state.activeDataset || state.defaultGraph || 'default';
+    const title = `rgraph · ${ds} (${state.mode}) · ${nodes.length} nodes · ${edges.length} edges`;
+    octx.fillStyle = state.theme.bgPanel;
+    octx.fillRect(0, 0, w, 34);
+    octx.strokeStyle = state.theme.border;
+    octx.lineWidth = 1;
+    octx.beginPath();
+    octx.moveTo(0, 34.5);
+    octx.lineTo(w, 34.5);
+    octx.stroke();
+    octx.fillStyle = state.theme.text;
+    octx.font = '600 12.5px ui-sans-serif, system-ui, sans-serif';
+    octx.textAlign = 'left';
+    octx.textBaseline = 'middle';
+    octx.fillText(title, 14, 17);
+
+    // Legend bar at bottom
+    const usedLabels = new Map();
+    for (const n of nodes) {
+      const lbl = n.label || 'Node';
+      usedLabels.set(lbl, colorForLabel(lbl));
+    }
+    if (usedLabels.size > 0) {
+      const ly = h - 30;
+      octx.fillStyle = state.theme.bgPanel;
+      octx.fillRect(0, ly, w, 30);
+      octx.strokeStyle = state.theme.border;
+      octx.beginPath();
+      octx.moveTo(0, ly + 0.5);
+      octx.lineTo(w, ly + 0.5);
+      octx.stroke();
+      let lx = 16;
+      octx.font = '11px ui-sans-serif, system-ui, sans-serif';
+      octx.textAlign = 'left';
+      octx.textBaseline = 'middle';
+      for (const [lbl, col] of usedLabels.entries()) {
+        octx.beginPath();
+        octx.arc(lx, ly + 15, 4.5, 0, Math.PI * 2);
+        octx.fillStyle = col;
+        octx.fill();
+        octx.fillStyle = state.theme.text;
+        octx.fillText(lbl, lx + 9, ly + 15);
+        lx += 24 + octx.measureText(lbl).width;
+        if (lx > w - 80) break;
+      }
+    }
+
+    const filename = exportFilename('png');
+    off.toBlob(blob => {
+      off.width = 0;
+      off.height = 0;
+      if (!blob) {
+        showBanner('Failed to encode PNG image.');
+        return;
+      }
+      downloadBlob(blob, filename);
+      showBanner(`Exported ${filename}`, true);
+    }, 'image/png');
+  }
+
+  function exportSvg() {
+    const svg = buildSvg();
+    const filename = exportFilename('svg');
+    downloadBlob(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), filename);
+    showBanner(`Exported ${filename}`, true);
+  }
+
+  function exportCsv() {
+    const csv = buildCsv();
+    const filename = exportFilename('csv');
+    downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), filename);
+    showBanner(`Exported ${filename}`, true);
+  }
+
+  function exportJson() {
+    const json = JSON.stringify(buildSubgraphJson(), null, 2) + '\n';
+    const filename = exportFilename('json');
+    downloadBlob(new Blob([json], { type: 'application/json;charset=utf-8' }), filename);
+    showBanner(`Exported ${filename}`, true);
+  }
+
+  $('exportPngBtn').addEventListener('click', exportPng);
+  $('exportSvgBtn').addEventListener('click', exportSvg);
+  $('exportCsvBtn').addEventListener('click', exportCsv);
+  $('exportJsonBtn').addEventListener('click', exportJson);
 
   async function copyText(text, label) {
     try {
@@ -1881,7 +3384,7 @@
   $('copyDotBtn').addEventListener('click', () => copyText(buildDot(), 'GraphViz .dot'));
   $('copyMmdBtn').addEventListener('click', () => copyText(buildMermaid(), 'Mermaid'));
 
-  // Layout engine (guarded O(N^2) above FORCE_LIMIT + single-rAF invariant)
+  // Layout engine (guarded O(N^2) above FORCE_LIMIT + single-rAF invariant + pinned nodes)
   function resizeCanvas() {
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.parentElement.getBoundingClientRect();
@@ -1891,13 +3394,16 @@
     draw();
   }
   window.addEventListener('resize', resizeCanvas);
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => resizeCanvas());
+    ro.observe($('canvasWrap'));
+  }
 
   function applyDeterministicLayout() {
-    const nodes = Array.from(state.nodes.values());
+    const nodes = Array.from(state.nodes.values()).filter(n => !state.pinnedNodes.has(n.id));
     const n = nodes.length;
     if (!n) return;
     if (n <= 1) { nodes[0].x = 0; nodes[0].y = 0; return; }
-    // Deterministic phyllotaxis / radial layout grouped by degree so hubs sit near center.
     nodes.sort((a, b) => (b.degree || 0) - (a.degree || 0) || a.id - b.id);
     const spacing = n > 1000 ? 32 : 46;
     for (let i = 0; i < n; i++) {
@@ -1935,6 +3441,10 @@
     }
   }
 
+  function isNodeFixed(node) {
+    return node === state.draggingNode || state.pinnedNodes.has(node.id);
+  }
+
   function stepForce() {
     const nodes = Array.from(state.nodes.values());
     const n = nodes.length;
@@ -1944,9 +3454,10 @@
     const ideal = 120;
     for (let i = 0; i < n; i++) {
       const a = nodes[i];
-      if (a === state.draggingNode) continue;
-      a.vx -= a.x * 0.0025;
-      a.vy -= a.y * 0.0025;
+      if (!isNodeFixed(a)) {
+        a.vx -= a.x * 0.0025;
+        a.vy -= a.y * 0.0025;
+      }
       for (let j = i + 1; j < n; j++) {
         const b = nodes[j];
         const dx = a.x - b.x, dy = a.y - b.y;
@@ -1955,8 +3466,8 @@
         const d = Math.sqrt(d2);
         const f = repulse / d2;
         const fx = (dx / d) * f, fy = (dy / d) * f;
-        a.vx += fx; a.vy += fy;
-        if (b !== state.draggingNode) { b.vx -= fx; b.vy -= fy; }
+        if (!isNodeFixed(a)) { a.vx += fx; a.vy += fy; }
+        if (!isNodeFixed(b)) { b.vx -= fx; b.vy -= fy; }
       }
     }
     for (const e of state.edges.values()) {
@@ -1966,11 +3477,11 @@
       const d = Math.sqrt(dx * dx + dy * dy) || 1;
       const f = (d - ideal) * kSpring;
       const fx = (dx / d) * f, fy = (dy / d) * f;
-      if (a !== state.draggingNode) { a.vx += fx; a.vy += fy; }
-      if (b !== state.draggingNode) { b.vx -= fx; b.vy -= fy; }
+      if (!isNodeFixed(a)) { a.vx += fx; a.vy += fy; }
+      if (!isNodeFixed(b)) { b.vx -= fx; b.vy -= fy; }
     }
     for (const a of nodes) {
-      if (a === state.draggingNode) continue;
+      if (isNodeFixed(a)) { a.vx = 0; a.vy = 0; continue; }
       a.vx *= 0.82; a.vy *= 0.82;
       a.x += Math.max(-25, Math.min(25, a.vx));
       a.y += Math.max(-25, Math.min(25, a.vy));
@@ -1985,96 +3496,114 @@
     };
   }
 
-  function fitView() {
-    const nodes = Array.from(state.nodes.values());
-    if (!nodes.length) { state.cam = { x: 0, y: 0, zoom: 1 }; draw(); return; }
+  function computeFitCamera(nodeList, viewW, viewH) {
+    if (!nodeList.length) return { x: 0, y: 0, zoom: 1 };
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    for (const n of nodes) {
-      minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x);
-      minY = Math.min(minY, n.y); maxY = Math.max(maxY, n.y);
+    for (const n of nodeList) {
+      if (n.x < minX) minX = n.x;
+      if (n.x > maxX) maxX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.y > maxY) maxY = n.y;
     }
-    const rect = canvas.getBoundingClientRect();
     const w = Math.max(120, maxX - minX + 140);
     const h = Math.max(120, maxY - minY + 140);
-    state.cam.x = (minX + maxX) / 2;
-    state.cam.y = (minY + maxY) / 2;
-    state.cam.zoom = Math.max(0.12, Math.min(2.2, Math.min(rect.width / w, rect.height / h) * 0.88));
+    return {
+      x: (minX + maxX) / 2,
+      y: (minY + maxY) / 2,
+      zoom: Math.max(0.12, Math.min(2.2, Math.min(viewW / w, viewH / h) * 0.88)),
+    };
+  }
+
+  function fitView() {
+    const { nodes } = getVisibleSubgraph();
+    const targetNodes = nodes.length ? nodes : Array.from(state.nodes.values()).filter(n => !state.hiddenNodes.has(n.id));
+    const rect = canvas.getBoundingClientRect();
+    state.cam = computeFitCamera(targetNodes, rect.width || 600, rect.height || 400);
     draw();
   }
 
-  function draw() {
-    const rect = canvas.getBoundingClientRect();
-    const w = rect.width, h = rect.height;
-    ctx.clearRect(0, 0, w, h);
-
-    // Subtle background grid
-    const step = 48 * state.cam.zoom;
-    if (step > 14) {
-      ctx.strokeStyle = state.theme.grid;
-      ctx.lineWidth = 1;
-      const ox = (w / 2 - state.cam.x * state.cam.zoom) % step;
-      const oy = (h / 2 - state.cam.y * state.cam.zoom) % step;
-      ctx.beginPath();
-      for (let x = ox; x < w; x += step) { ctx.moveTo(x, 0); ctx.lineTo(x, h); }
-      for (let y = oy; y < h; y += step) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
-      ctx.stroke();
+  function renderGraphToContext(targetCtx, w, h, cam, vis, opts = {}) {
+    const { fillBackground = false, recordGeom = true } = opts;
+    if (fillBackground) {
+      targetCtx.fillStyle = state.theme.canvasBg;
+      targetCtx.fillRect(0, 0, w, h);
+    } else {
+      targetCtx.clearRect(0, 0, w, h);
     }
 
-    ctx.save();
-    ctx.translate(w / 2, h / 2);
-    ctx.scale(state.cam.zoom, state.cam.zoom);
-    ctx.translate(-state.cam.x, -state.cam.y);
+    // Subtle background grid
+    const step = 48 * cam.zoom;
+    if (step > 14) {
+      targetCtx.strokeStyle = state.theme.grid;
+      targetCtx.lineWidth = 1;
+      const ox = (w / 2 - cam.x * cam.zoom) % step;
+      const oy = (h / 2 - cam.y * cam.zoom) % step;
+      targetCtx.beginPath();
+      for (let x = ox; x < w; x += step) { targetCtx.moveTo(x, 0); targetCtx.lineTo(x, h); }
+      for (let y = oy; y < h; y += step) { targetCtx.moveTo(0, y); targetCtx.lineTo(w, y); }
+      targetCtx.stroke();
+    }
 
-    const { edge: edgeColor, edgeHi, edgeSel, text: textCol, muted: mutedCol } = state.theme;
+    targetCtx.save();
+    targetCtx.translate(w / 2, h / 2);
+    targetCtx.scale(cam.zoom, cam.zoom);
+    targetCtx.translate(-cam.x, -cam.y);
+
+    const { edge: edgeColor, edgeHi, edgeSel, accent, text: textCol, muted: mutedCol } = state.theme;
     const hasPathSel = state.highlightPathEdges.size > 0;
+    const showDimmed = vis.displayMode === 'dim';
 
     // Group edges by unordered endpoint pair to curve parallel & bidirectional edges
     const pairGroups = new Map();
     for (const e of state.edges.values()) {
+      const isMatch = vis.matchingEdgeKeys.has(e.key);
+      const isDim = showDimmed && vis.dimmedEdgeKeys.has(e.key);
+      if (!isMatch && !isDim) continue;
       const pk = e.from === e.to
         ? `self:${e.from}`
         : (e.from < e.to ? `${e.from}|${e.to}` : `${e.to}|${e.from}`);
       if (!pairGroups.has(pk)) pairGroups.set(pk, []);
-      pairGroups.get(pk).push(e);
+      pairGroups.get(pk).push({ e, dimmed: !isMatch });
     }
 
     const geoms = [];
     for (const group of pairGroups.values()) {
       const m = group.length;
-      group.forEach((e, idx) => {
+      group.forEach(({ e, dimmed }, idx) => {
         const a = state.nodes.get(e.from), b = state.nodes.get(e.to);
         if (!a || !b) return;
         const isSel = e.key === state.selectedEdgeKey;
-        const isHi = hasPathSel ? state.highlightPathEdges.has(e.key) : e.highlight;
+        const isHi = !dimmed && (hasPathSel ? state.highlightPathEdges.has(e.key) : e.highlight);
         const directed = e.synthetic || isEdgeDirected(e.type);
 
-        ctx.strokeStyle = isSel ? edgeSel : (isHi ? edgeHi : edgeColor);
-        ctx.lineWidth = isSel ? 3.0 : (isHi ? 2.3 : 1.3);
-        ctx.setLineDash(e.synthetic ? [5, 4] : []);
+        targetCtx.save();
+        if (dimmed) targetCtx.globalAlpha = 0.14;
+        targetCtx.strokeStyle = isSel ? edgeSel : (isHi ? edgeHi : edgeColor);
+        targetCtx.lineWidth = isSel ? 3.0 : (isHi ? 2.3 : 1.3);
+        targetCtx.setLineDash(e.synthetic ? [5, 4] : []);
 
         if (a === b) {
-          // Self-loop arc
           const loopR = 18 + idx * 10;
           const cx = a.x, cy = a.y - 14 - loopR;
-          ctx.beginPath();
-          ctx.arc(cx, cy, loopR, 0.35 * Math.PI, 2.15 * Math.PI);
-          ctx.stroke();
-          ctx.setLineDash([]);
-          geoms.push({ kind: 'loop', edge: e, cx, cy, r: loopR });
-          if (state.cam.zoom >= 0.55) {
-            ctx.fillStyle = isSel ? edgeSel : (isHi ? edgeHi : mutedCol);
-            ctx.font = '10px ui-monospace, monospace';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'bottom';
-            ctx.fillText(e.type, cx, cy - loopR - 2);
+          targetCtx.beginPath();
+          targetCtx.arc(cx, cy, loopR, 0.35 * Math.PI, 2.15 * Math.PI);
+          targetCtx.stroke();
+          targetCtx.setLineDash([]);
+          if (recordGeom && !dimmed) geoms.push({ kind: 'loop', edge: e, cx, cy, r: loopR });
+          if (cam.zoom >= 0.55) {
+            targetCtx.fillStyle = isSel ? edgeSel : (isHi ? edgeHi : mutedCol);
+            targetCtx.font = '10px ui-monospace, monospace';
+            targetCtx.textAlign = 'center';
+            targetCtx.textBaseline = 'bottom';
+            targetCtx.fillText(e.type, cx, cy - loopR - 2);
           }
+          targetCtx.restore();
           return;
         }
 
         const dx = b.x - a.x, dy = b.y - a.y;
         const d = Math.hypot(dx, dy) || 1;
         const ux = dx / d, uy = dy / d;
-        // Canonical normal for the unordered pair so A->B and B->A curve to opposite sides
         const sign = e.from < e.to ? 1 : -1;
         const nx = -uy * sign, ny = ux * sign;
         const offset = m === 1 ? 0 : (idx - (m - 1) / 2) * 34;
@@ -2092,81 +3621,117 @@
         const ex = b.x - (t2x / t2d) * rEnd;
         const ey = b.y - (t2y / t2d) * rEnd;
 
-        ctx.beginPath();
-        ctx.moveTo(sx, sy);
-        if (offset === 0) ctx.lineTo(ex, ey);
-        else ctx.quadraticCurveTo(cx, cy, ex, ey);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        targetCtx.beginPath();
+        targetCtx.moveTo(sx, sy);
+        if (offset === 0) targetCtx.lineTo(ex, ey);
+        else targetCtx.quadraticCurveTo(cx, cy, ex, ey);
+        targetCtx.stroke();
+        targetCtx.setLineDash([]);
 
         if (directed) {
           const ang = Math.atan2(t2y, t2x);
-          ctx.fillStyle = ctx.strokeStyle;
-          ctx.beginPath();
-          ctx.moveTo(ex, ey);
-          ctx.lineTo(ex - 8 * Math.cos(ang - 0.35), ey - 8 * Math.sin(ang - 0.35));
-          ctx.lineTo(ex - 8 * Math.cos(ang + 0.35), ey - 8 * Math.sin(ang + 0.35));
-          ctx.closePath();
-          ctx.fill();
+          targetCtx.fillStyle = targetCtx.strokeStyle;
+          targetCtx.beginPath();
+          targetCtx.moveTo(ex, ey);
+          targetCtx.lineTo(ex - 8 * Math.cos(ang - 0.35), ey - 8 * Math.sin(ang - 0.35));
+          targetCtx.lineTo(ex - 8 * Math.cos(ang + 0.35), ey - 8 * Math.sin(ang + 0.35));
+          targetCtx.closePath();
+          targetCtx.fill();
         }
 
-        // Midpoint at t=0.5 on quadratic bezier
         const mx = 0.25 * sx + 0.5 * cx + 0.25 * ex;
         const my = 0.25 * sy + 0.5 * cy + 0.25 * ey;
-        geoms.push({ kind: 'curve', edge: e, sx, sy, cx, cy, ex, ey });
+        if (recordGeom && !dimmed) geoms.push({ kind: 'curve', edge: e, sx, sy, cx, cy, ex, ey });
 
-        if (state.cam.zoom >= 0.55) {
-          ctx.fillStyle = isSel ? edgeSel : (isHi ? edgeHi : mutedCol);
-          ctx.font = '10px ui-monospace, monospace';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'bottom';
-          ctx.fillText(e.type, mx, my - 3);
+        if (cam.zoom >= 0.55) {
+          targetCtx.fillStyle = isSel ? edgeSel : (isHi ? edgeHi : mutedCol);
+          targetCtx.font = '10px ui-monospace, monospace';
+          targetCtx.textAlign = 'center';
+          targetCtx.textBaseline = 'bottom';
+          targetCtx.fillText(e.type, mx, my - 3);
         }
+        targetCtx.restore();
       });
     }
-    state.edgeGeom = geoms;
+    if (recordGeom) state.edgeGeom = geoms;
 
-    // Nodes
-    for (const n of state.nodes.values()) {
+    // Nodes (draw dimmed first, then matching on top)
+    const drawNode = (n, dimmed) => {
       const col = colorForLabel(n.label || 'Node');
       const isSel = n.id === state.selectedId;
       const isHi = state.highlightPathNodes.has(n.id);
+      const isPinned = state.pinnedNodes.has(n.id);
       const r = isSel ? 17 : 13;
 
-      ctx.beginPath();
-      ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
-      ctx.fillStyle = col;
-      ctx.fill();
+      targetCtx.save();
+      if (dimmed) targetCtx.globalAlpha = 0.16;
+
+      if (isPinned) {
+        targetCtx.beginPath();
+        targetCtx.arc(n.x, n.y, r + 4, 0, Math.PI * 2);
+        targetCtx.setLineDash([3, 2]);
+        targetCtx.lineWidth = 1.6;
+        targetCtx.strokeStyle = accent;
+        targetCtx.stroke();
+        targetCtx.setLineDash([]);
+      }
+
+      targetCtx.beginPath();
+      targetCtx.arc(n.x, n.y, r, 0, Math.PI * 2);
+      targetCtx.fillStyle = col;
+      targetCtx.fill();
       if (isSel || isHi) {
-        ctx.lineWidth = isSel ? 3.2 : 2.5;
-        ctx.strokeStyle = textCol;
-        ctx.stroke();
+        targetCtx.lineWidth = isSel ? 3.2 : 2.5;
+        targetCtx.strokeStyle = textCol;
+        targetCtx.stroke();
       }
 
       if (n.badge) {
-        ctx.fillStyle = '#0d1117';
-        ctx.font = 'bold 9px ui-monospace, monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(n.badge, n.x, n.y);
+        targetCtx.fillStyle = '#0d1117';
+        targetCtx.font = 'bold 9px ui-monospace, monospace';
+        targetCtx.textAlign = 'center';
+        targetCtx.textBaseline = 'middle';
+        targetCtx.fillText(n.badge, n.x, n.y);
       }
 
-      if (state.cam.zoom >= 0.42) {
-        ctx.fillStyle = textCol;
-        ctx.font = '11px ui-sans-serif, system-ui, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'top';
+      if (cam.zoom >= 0.42) {
+        targetCtx.fillStyle = textCol;
+        targetCtx.font = '11px ui-sans-serif, system-ui, sans-serif';
+        targetCtx.textAlign = 'center';
+        targetCtx.textBaseline = 'top';
         const caption = nodeCaption(n);
-        ctx.fillText(caption.length > 22 ? caption.slice(0, 21) + '…' : caption, n.x, n.y + r + 4);
+        targetCtx.fillText(caption.length > 22 ? caption.slice(0, 21) + '…' : caption, n.x, n.y + r + 4);
+      }
+      targetCtx.restore();
+    };
+
+    if (showDimmed) {
+      for (const n of state.nodes.values()) {
+        if (vis.dimmedNodeIds.has(n.id)) drawNode(n, true);
       }
     }
-    ctx.restore();
+    for (const n of state.nodes.values()) {
+      if (vis.matchingNodeIds.has(n.id)) drawNode(n, false);
+    }
+
+    targetCtx.restore();
+  }
+
+  function draw() {
+    const rect = canvas.getBoundingClientRect();
+    const w = rect.width, h = rect.height;
+    const vis = computeVisibility();
+    renderGraphToContext(ctx, w, h, state.cam, vis, { fillBackground: false, recordGeom: true });
   }
 
   function hitNode(sx, sy) {
     const p = screenToWorld(sx, sy);
+    const vis = computeVisibility();
+    const allowDim = vis.displayMode === 'dim';
     let best = null, bestD = 20 / Math.max(0.4, state.cam.zoom);
     for (const n of state.nodes.values()) {
+      if (state.hiddenNodes.has(n.id)) continue;
+      if (!vis.matchingNodeIds.has(n.id) && !(allowDim && vis.dimmedNodeIds.has(n.id))) continue;
       const d = Math.hypot(n.x - p.x, n.y - p.y);
       if (d < bestD) { best = n; bestD = d; }
     }
@@ -2208,19 +3773,21 @@
     return best;
   }
 
-  // Hover tooltip
+  // Hover tooltip (pure DOM helpers, zero innerHTML)
   const tooltip = $('tooltip');
   function updateTooltip(sx, sy) {
     if (state.draggingNode || state.panning) { tooltip.classList.remove('show'); return; }
     const hitN = hitNode(sx, sy);
     if (hitN) {
       const attrPreview = Object.entries(hitN.attrs || {}).slice(0, 3).map(([k, v]) => `${k}=${v}`).join(' · ');
-      tooltip.innerHTML =
-        `<div class="tooltip-title">${escapeHtml(nodeCaption(hitN))}</div>` +
-        `<div class="tooltip-sub">${escapeHtml(hitN.label)}:${escapeHtml(hitN.key || ('#' + hitN.id))} · deg ${hitN.degree}</div>` +
-        (attrPreview ? `<div class="tooltip-sub">${escapeHtml(attrPreview)}</div>` : '');
-      tooltip.style.left = Math.max(8, Math.min(canvas.clientWidth - 270, sx + 14)) + 'px';
-      tooltip.style.top = Math.max(8, Math.min(canvas.clientHeight - 80, sy + 14)) + 'px';
+      const pinTag = state.pinnedNodes.has(hitN.id) ? ' · pinned' : '';
+      replaceEl(tooltip,
+        el('div', { className: 'tooltip-title' }, nodeCaption(hitN)),
+        el('div', { className: 'tooltip-sub' }, `${hitN.label}:${hitN.key || ('#' + hitN.id)} · deg ${hitN.degree}${pinTag}`),
+        attrPreview ? el('div', { className: 'tooltip-sub' }, attrPreview) : null,
+      );
+      tooltip.style.left = Math.max(8, Math.min(canvas.clientWidth - 290, sx + 14)) + 'px';
+      tooltip.style.top = Math.max(8, Math.min(canvas.clientHeight - 86, sy + 14)) + 'px';
       tooltip.classList.add('show');
       canvas.style.cursor = 'pointer';
       return;
@@ -2228,11 +3795,18 @@
     const hitE = hitEdge(sx, sy);
     if (hitE) {
       const a = state.nodes.get(hitE.from), b = state.nodes.get(hitE.to);
-      tooltip.innerHTML =
-        `<div class="tooltip-title">${escapeHtml(hitE.type)}</div>` +
-        `<div class="tooltip-sub">${escapeHtml(a ? nodeCaption(a) : ('#' + hitE.from))} -> ${escapeHtml(b ? nodeCaption(b) : ('#' + hitE.to))}</div>`;
-      tooltip.style.left = Math.max(8, Math.min(canvas.clientWidth - 270, sx + 14)) + 'px';
-      tooltip.style.top = Math.max(8, Math.min(canvas.clientHeight - 60, sy + 14)) + 'px';
+      const ts = edgeTimestamp(hitE);
+      const amt = edgeAmount(hitE);
+      const extraParts = [];
+      if (amt !== null) extraParts.push(`amt ${fmtNum(amt, 2)}`);
+      if (ts !== null) extraParts.push(formatUtcShort(ts));
+      replaceEl(tooltip,
+        el('div', { className: 'tooltip-title' }, hitE.type),
+        el('div', { className: 'tooltip-sub' }, `${a ? nodeCaption(a) : ('#' + hitE.from)} -> ${b ? nodeCaption(b) : ('#' + hitE.to)}`),
+        extraParts.length ? el('div', { className: 'tooltip-sub' }, extraParts.join(' · ')) : null,
+      );
+      tooltip.style.left = Math.max(8, Math.min(canvas.clientWidth - 290, sx + 14)) + 'px';
+      tooltip.style.top = Math.max(8, Math.min(canvas.clientHeight - 70, sy + 14)) + 'px';
       tooltip.classList.add('show');
       canvas.style.cursor = 'pointer';
       return;
@@ -2356,13 +3930,13 @@
     }
   });
 
-  // Bootstrap: /readyz -> /v1/graphs -> /schema -> auto-discover top-degree starters -> restore hash or expand top hub
+  // Bootstrap: non-blocking /auth/me probe + /readyz -> /v1/graphs -> /schema -> starters -> hash or expand
   async function loadActiveDataset(applyHash = true) {
     showBanner('');
     const signal = nextSignal('dataset');
     const currentInfo = state.datasets.find(g => g.name === state.activeDataset);
     if (currentInfo?.snapshot) renderSnapMeta(currentInfo.snapshot, currentInfo.delta || null);
-    let nodeCount = currentInfo?.snapshot?.nodeCount ?? 1;
+    const nodeCount = currentInfo?.snapshot?.nodeCount ?? 1;
     try {
       const sch = await graphApi('/schema', 'GET', null, signal);
       state.schema = sch;
@@ -2416,7 +3990,7 @@
       renderSnapMeta(readySnap, null);
     } catch (e) {
       if (isAbortError(e)) return;
-      $('snapMeta').innerHTML = `<span><span class="dot err" aria-hidden="true"></span>Unavailable</span>`;
+      replaceEl($('snapMeta'), el('span', null, el('span', { className: 'dot err', 'aria-hidden': 'true' }), 'Unavailable'));
       showBanner('Failed to reach /readyz: ' + e.message);
       return;
     }
@@ -2447,6 +4021,7 @@
   }
 
   resizeCanvas();
+  probeAuthSession();
   loadBootstrap();
 })();
 </script>

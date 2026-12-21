@@ -442,7 +442,7 @@ impl<'a> MeetQuery<'a> {
     }
 }
 
-/// Builder for bounded simple cycle detection (`analytics::cycles`).
+/// Builder for bounded simple cycle detection (`analytics::cycles` / `analytics::cycles_temporal`).
 #[derive(Debug, Clone, Copy)]
 #[must_use = "queries are lazy and do nothing unless .run() is called"]
 pub struct CyclesQuery<'a> {
@@ -452,12 +452,22 @@ pub struct CyclesQuery<'a> {
     cost_cap: f64,
     limit: usize,
     budget: u64,
+    temporal: TemporalBounds,
     cancel: CancelToken<'a>,
 }
 
 impl<'a> CyclesQuery<'a> {
     pub const fn new(seed: NodeId) -> Self {
-        Self { seed, min_hops: 2, max_hops: 6, cost_cap: 18.0, limit: 50, budget: 0, cancel: CancelToken::none() }
+        Self {
+            seed,
+            min_hops: 2,
+            max_hops: 6,
+            cost_cap: 18.0,
+            limit: 50,
+            budget: 0,
+            temporal: TemporalBounds::none(),
+            cancel: CancelToken::none(),
+        }
     }
 
     pub const fn min_hops(mut self, hops: u8) -> Self {
@@ -485,6 +495,11 @@ impl<'a> CyclesQuery<'a> {
         self
     }
 
+    pub const fn temporal(mut self, bounds: TemporalBounds) -> Self {
+        self.temporal = bounds;
+        self
+    }
+
     pub const fn cancel(mut self, token: CancelToken<'a>) -> Self {
         self.cancel = token;
         self
@@ -493,7 +508,8 @@ impl<'a> CyclesQuery<'a> {
     /// Execute the bounded simple cycle search.
     #[must_use]
     pub fn run<F: HopFilter>(self, view: View<'_, F>) -> CyclesResult {
-        analytics::cycles(
+        let temporal = self.temporal.is_active().then_some(&self.temporal);
+        analytics::cycles_temporal(
             view,
             self.seed,
             self.min_hops,
@@ -501,6 +517,7 @@ impl<'a> CyclesQuery<'a> {
             self.cost_cap,
             self.limit,
             self.budget,
+            temporal,
             self.cancel,
         )
     }
@@ -663,5 +680,34 @@ mod tests {
             PairQuery::new(0, 39).max_hops(40).cost_cap(50.0).use_potential(false).run(&mut sc, view);
         assert!(st_blocked.spilled_blocked);
         assert!(p_blocked.is_none());
+    }
+
+    #[test]
+    fn cycles_query_builder_supports_temporal_bounds() {
+        use crate::graph::build_csr_with_hot_cols;
+
+        let mut s = Schema::new(0.0);
+        let acc = s.add_label("Account", false).unwrap();
+        let wire = s.add_edge_type("WIRE", 1.0, true).unwrap();
+        let edges = [
+            (0, 1, wire, None),
+            (1, 2, wire, None),
+            (2, 0, wire, None),
+            (0, 3, wire, None),
+            (3, 4, wire, None),
+            (4, 0, wire, None),
+        ];
+        let ts = [10, 20, 30, 10, 30, 20];
+        let g = build_csr_with_hot_cols(&s, 5, vec![acc; 5], &edges, None, Some(&ts), None, None, None);
+        let view = g.view(s.all_edge_types_mask(), 100, Direction::Outgoing);
+
+        let res = CyclesQuery::new(0)
+            .min_hops(2)
+            .max_hops(4)
+            .cost_cap(10.0)
+            .temporal(TemporalBounds::monotonic().with_max_gap(15))
+            .run(view);
+        assert_eq!(res.cycles.len(), 1);
+        assert_eq!(res.cycles[0].nodes, vec![0, 1, 2, 0]);
     }
 }

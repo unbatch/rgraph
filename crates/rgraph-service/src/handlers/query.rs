@@ -55,7 +55,7 @@ pub(super) async fn schema_handler_graph(
 }
 
 async fn schema_handler_impl(state: Arc<State>, headers: HeaderMap, dataset: Option<String>) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Schema) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::Schema).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -136,7 +136,7 @@ async fn node_get_query_impl(
     dataset: Option<String>,
     raw_query: Option<String>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::NodeGet) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::NodeGet).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -189,7 +189,7 @@ async fn nodes_search_impl(
     dataset: Option<String>,
     raw_query: Option<String>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::NodeSearch) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::NodeSearch).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -280,7 +280,7 @@ async fn node_get_impl(
     node_ref: String,
     raw_query: Option<String>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::NodeGet) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::NodeGet).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -331,7 +331,7 @@ async fn components_handler_impl(
     dataset: Option<String>,
     raw_query: Option<String>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Components) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::Components).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -520,7 +520,7 @@ async fn pair_impl(
     dataset: Option<String>,
     body: Result<Json<PairRequest>, JsonRejection>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Pair) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::Pair).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -790,7 +790,7 @@ async fn yens_impl(
     dataset: Option<String>,
     body: Result<Json<YensRequest>, JsonRejection>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Yens) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::Yens).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1012,7 +1012,7 @@ async fn enumerate_endpoint(
     shortest_only: bool,
     endpoint: Endpoint,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, endpoint) {
+    let mut audit = match Audit::begin(&state, &headers, endpoint).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1141,7 +1141,7 @@ async fn expand_handler_impl(
     dataset: Option<String>,
     body: Result<Json<ExpandRequest>, JsonRejection>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Expand) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::Expand).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1246,7 +1246,7 @@ async fn reach_handler_impl(
     dataset: Option<String>,
     body: Result<Json<ReachRequest>, JsonRejection>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Reach) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::Reach).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1428,7 +1428,7 @@ async fn meet_handler_impl(
     dataset: Option<String>,
     body: Result<Json<MeetRequest>, JsonRejection>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Meet) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::Meet).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1670,7 +1670,7 @@ async fn cycles_handler_impl(
     dataset: Option<String>,
     body: Result<Json<CyclesRequest>, JsonRejection>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Cycles) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::Cycles).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1698,6 +1698,7 @@ async fn cycles_handler_impl(
             req.named_predicates.as_deref(),
         )
         .map_err(Failure::bad_request)?;
+        let temporal = parse_temporal(req.temporal.as_ref()).map_err(Failure::bad_request)?;
         let min_hops = req.min_hops.unwrap_or(2);
         let max_hops = validate_hops(req.max_hops.unwrap_or(profile.max_hops.min(6)))?;
         if min_hops < 2 {
@@ -1737,6 +1738,7 @@ async fn cycles_handler_impl(
             min_amount: pred.min_amount,
             max_amount: pred.max_amount,
             named_predicates: pred.named,
+            temporal: Some(temporal),
             ..QuerySpec::default()
         };
 
@@ -1803,7 +1805,7 @@ async fn ppr_handler_impl(
     dataset: Option<String>,
     body: Result<Json<PprRequest>, JsonRejection>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::Ppr) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::Ppr).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };

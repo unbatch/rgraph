@@ -769,6 +769,7 @@ fn schemas() -> Value {
                 "minAmount": { "type": "number" },
                 "maxAmount": { "type": "number" },
                 "namedPredicates": { "type": "array", "maxItems": 32, "items": { "$ref": "#/components/schemas/NamedPredicateRequest" } },
+                "temporal": { "$ref": "#/components/schemas/TemporalRequest" },
                 "includeAttrs": { "type": "boolean" }
             }
         }),

@@ -5,7 +5,8 @@
 //!
 //! - [`reach`]: single-source hop- and cost-bounded shortest-path tree (`Terminals::Any`).
 //! - [`meet`]: multi-source bridge / meeting-point discovery across 2+ seed entities.
-//! - [`cycles`]: bounded simple cycle (round-trip / wash-trading) detection through a seed node.
+//! - [`cycles`] / [`cycles_temporal`]: bounded simple cycle (round-trip / wash-trading) detection
+//!   through a seed node, with optional chronological [`TemporalBounds`] along every hop.
 //! - [`ppr`]: Anderson–Chung–Lang Local Push Personalized `PageRank` in sub-millisecond sparse space.
 
 use std::collections::VecDeque;
@@ -13,6 +14,7 @@ use std::collections::VecDeque;
 use crate::graph::{CancelToken, HopFilter, NodeId, View, arc_code};
 use crate::hash::{FastMap, FastSet};
 use crate::search::{Hop, Path, SearchStats, Searcher, Terminals};
+use crate::temporal::TemporalBounds;
 
 /// One reachable node returned by [`reach`].
 #[derive(Debug, Clone, Copy)]
@@ -189,6 +191,7 @@ struct CycleCtx<'a, F: HopFilter> {
     rev_truncated: bool,
     rev_dist: &'a FastMap<NodeId, u8>,
     reversible: bool,
+    temporal: Option<TemporalBounds>,
     max_budget: u64,
     max_recorded: usize,
     cancel: CancelToken<'a>,
@@ -238,6 +241,7 @@ fn cycle_dfs<F: HopFilter>(
     u: NodeId,
     depth: u8,
     cost: f64,
+    prev_ts: Option<i64>,
     visited: &mut FastSet<NodeId>,
     cur_nodes: &mut Vec<NodeId>,
     cur_hops: &mut Vec<Hop>,
@@ -301,6 +305,16 @@ fn cycle_dfs<F: HopFilter>(
             }
         }
 
+        let cur_ts = if let Some(tb) = ctx.temporal {
+            let ts = ctx.gv.graph().arc_timestamp(arc);
+            if !tb.allows_transition(prev_ts, ts) {
+                return true;
+            }
+            ts
+        } else {
+            None
+        };
+
         let w = ctx.gv.arc_weight_decoded(u, v, code, arc);
         let nc = cost + w;
         if nc > ctx.cost_cap + CYCLE_EPS {
@@ -321,7 +335,7 @@ fn cycle_dfs<F: HopFilter>(
             record_cycle(ctx.reversible, ctx.max_recorded, cur_nodes, cur_hops, nc, seen_keys, out);
         } else {
             visited.insert(v);
-            cycle_dfs(ctx, v, next_depth, nc, visited, cur_nodes, cur_hops, seen_keys, out);
+            cycle_dfs(ctx, v, next_depth, nc, cur_ts, visited, cur_nodes, cur_hops, seen_keys, out);
             visited.remove(&v);
         }
 
@@ -372,6 +386,15 @@ fn cycle_dfs<F: HopFilter>(
                     continue;
                 }
             }
+            let cur_ts = if let Some(tb) = ctx.temporal {
+                let ts = darc.timestamp;
+                if !tb.allows_transition(prev_ts, ts) {
+                    continue;
+                }
+                ts
+            } else {
+                None
+            };
             let w = ctx.gv.delta_arc_weight(u, darc);
             let nc = cost + w;
             if nc > ctx.cost_cap + CYCLE_EPS {
@@ -390,7 +413,7 @@ fn cycle_dfs<F: HopFilter>(
                 record_cycle(ctx.reversible, ctx.max_recorded, cur_nodes, cur_hops, nc, seen_keys, out);
             } else {
                 visited.insert(v);
-                cycle_dfs(ctx, v, next_depth, nc, visited, cur_nodes, cur_hops, seen_keys, out);
+                cycle_dfs(ctx, v, next_depth, nc, cur_ts, visited, cur_nodes, cur_hops, seen_keys, out);
                 visited.remove(&v);
             }
             cur_hops.pop();
@@ -407,7 +430,6 @@ fn cycle_dfs<F: HopFilter>(
 ///
 /// Uses reverse-BFS distance pruning from `seed` (up to `floor(max_hops / 2)` hops) so branches
 /// that cannot return to `seed` within the remaining hop budget are pruned immediately.
-#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
@@ -422,6 +444,33 @@ pub fn cycles<F: HopFilter>(
     budget: u64,
     cancel: CancelToken<'_>,
 ) -> CyclesResult {
+    cycles_temporal(gv, seed, min_hops, max_hops, cost_cap, limit, budget, None, cancel)
+}
+
+/// Detect simple cycles (round-trips / wash-trading rings) starting and ending at `seed` with
+/// length in `min_hops..=max_hops` (`min_hops >= 2`), total weight `<= cost_cap`, and optional
+/// chronological [`TemporalBounds`] enforced across every consecutive pair of hops `(e_prev, e_cur)`
+/// (including the closing hop back to `seed`).
+///
+/// When `temporal` is active (`Some(tb)` with `tb.is_active()`), edges without timestamps are
+/// skipped, `[min_ts, max_ts]` is enforced on every hop (and used during reverse-BFS pruning),
+/// and `monotonic`, `min_gap`, and `max_gap` are enforced on every transition `e_prev -> e_cur`.
+#[expect(clippy::too_many_lines, reason = "multi-step routine kept inline for sequential readability and performance")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit algorithmic/construction parameters avoid wrapper structs on hot paths"
+)]
+pub fn cycles_temporal<F: HopFilter>(
+    gv: View<'_, F>,
+    seed: NodeId,
+    min_hops: u8,
+    max_hops: u8,
+    cost_cap: f64,
+    limit: usize,
+    budget: u64,
+    temporal: Option<&TemporalBounds>,
+    cancel: CancelToken<'_>,
+) -> CyclesResult {
     let mut out = CyclesResult::default();
     if (seed as usize) >= gv.node_count()
         || min_hops < 2
@@ -432,6 +481,18 @@ pub fn cycles<F: HopFilter>(
     {
         return out;
     }
+
+    let active_temporal = temporal.copied().filter(TemporalBounds::is_active);
+    if active_temporal.is_some_and(|tb| tb.validate().is_err()) {
+        return out;
+    }
+    if cancel.is_cancelled() {
+        out.cancelled = true;
+        out.truncated = true;
+        return out;
+    }
+    let is_chronological =
+        active_temporal.is_some_and(|tb| tb.monotonic || tb.min_gap.is_some() || tb.max_gap.is_some());
 
     let max_budget = if budget == 0 { DEFAULT_CYCLE_BUDGET } else { budget };
     let rev_depth = max_hops / 2;
@@ -464,6 +525,11 @@ pub fn cycles<F: HopFilter>(
                 return true;
             }
             if u != seed && gv.is_hub(u) {
+                return true;
+            }
+            if let Some(tb) = active_temporal
+                && !tb.allows_edge(gv.graph().arc_timestamp(arc))
+            {
                 return true;
             }
             if !gv.hop_allowed_reverse_decoded(v, u, code, arc, u == seed, v == seed) {
@@ -500,6 +566,11 @@ pub fn cycles<F: HopFilter>(
                 if u != seed && gv.is_hub(u) {
                     continue;
                 }
+                if let Some(tb) = active_temporal
+                    && !tb.allows_edge(darc.timestamp)
+                {
+                    continue;
+                }
                 if !gv.delta_hop_allowed_reverse(v, darc, u == seed, v == seed) {
                     continue;
                 }
@@ -519,7 +590,8 @@ pub fn cycles<F: HopFilter>(
         rev_depth,
         rev_truncated,
         rev_dist: &rev_dist,
-        reversible: gv.is_reversible(),
+        reversible: gv.is_reversible() && !is_chronological,
+        temporal: active_temporal,
         max_budget,
         max_recorded: (limit.saturating_mul(16)).clamp(256, 20_000),
         cancel,
@@ -531,7 +603,7 @@ pub fn cycles<F: HopFilter>(
     let mut seen_keys: FastMap<Vec<(NodeId, u8)>, usize> = FastMap::default();
 
     out.relaxed = relaxed;
-    cycle_dfs(&ctx, seed, 0, 0.0, &mut visited, &mut cur_nodes, &mut cur_hops, &mut seen_keys, &mut out);
+    cycle_dfs(&ctx, seed, 0, 0.0, None, &mut visited, &mut cur_nodes, &mut cur_hops, &mut seen_keys, &mut out);
 
     out.cycles.sort_by(|a, b| {
         a.cost.total_cmp(&b.cost).then_with(|| a.hops.len().cmp(&b.hops.len())).then_with(|| a.nodes.cmp(&b.nodes))
@@ -794,5 +866,166 @@ mod tests {
             (seed_score - 0.15).abs() < 1e-4,
             "pruned hub must not teleport mass back to seed (got seed_score={seed_score})"
         );
+    }
+
+    #[test]
+    fn cycles_temporal_enforces_monotonic_gaps_and_missing_timestamps() {
+        use crate::delta::{DeltaEdge, DeltaOverlay};
+        use crate::graph::build_csr_with_hot_cols;
+        use crate::hot_cols::MISSING_TIMESTAMP;
+
+        let mut s = Schema::new(0.0);
+        s.tie_break_eps = 0.0;
+        let acc = s.add_label("Account", false).unwrap();
+        let wire = s.add_edge_type("WIRE", 1.0, true).unwrap();
+
+        // Three distinct cycles through seed 0:
+        // 1. Chronological: 0 -> 1 (t=10) -> 2 (t=20) -> 0 (t=30)
+        // 2. Out-of-order:  0 -> 3 (t=10) -> 4 (t=30) -> 0 (t=20)
+        // 3. Missing ts:    0 -> 5 (t=10) -> 6 (MISSING) -> 0 (t=30)
+        let edges = [
+            (0, 1, wire, Some(1.0)),
+            (1, 2, wire, Some(1.0)),
+            (2, 0, wire, Some(1.0)),
+            (0, 3, wire, Some(1.0)),
+            (3, 4, wire, Some(1.0)),
+            (4, 0, wire, Some(1.0)),
+            (0, 5, wire, Some(1.0)),
+            (5, 6, wire, Some(1.0)),
+            (6, 0, wire, Some(1.0)),
+        ];
+        let ts = [10, 20, 30, 10, 30, 20, 10, MISSING_TIMESTAMP, 30];
+        let g = build_csr_with_hot_cols(&s, 7, vec![acc; 7], &edges, None, Some(&ts), None, None, None);
+        let view = g.view(s.all_edge_types_mask(), 100, Direction::Outgoing);
+
+        // Without temporal bounds, all 3 cycles are returned.
+        let all = cycles(view, 0, 2, 5, 10.0, 10, 100_000, CancelToken::none());
+        assert_eq!(all.cycles.len(), 3);
+
+        // Monotonic accepts ONLY 0 -> 1 -> 2 -> 0 (rejects out-of-order 0->3->4->0 and missing-ts 0->5->6->0).
+        let mono = TemporalBounds::monotonic();
+        let c_mono = cycles_temporal(view, 0, 2, 5, 10.0, 10, 100_000, Some(&mono), CancelToken::none());
+        assert_eq!(c_mono.cycles.len(), 1);
+        assert_eq!(c_mono.cycles[0].nodes, vec![0, 1, 2, 0]);
+
+        // max_gap = 10 accepts (gaps are 10 and 10); max_gap = 9 rejects!
+        let ok_max_gap = TemporalBounds::monotonic().with_max_gap(10);
+        let c_ok_max = cycles_temporal(view, 0, 2, 5, 10.0, 10, 100_000, Some(&ok_max_gap), CancelToken::none());
+        assert_eq!(c_ok_max.cycles.len(), 1);
+        assert_eq!(c_ok_max.cycles[0].nodes, vec![0, 1, 2, 0]);
+
+        let tight_max_gap = TemporalBounds::monotonic().with_max_gap(9);
+        let c_tight_max = cycles_temporal(view, 0, 2, 5, 10.0, 10, 100_000, Some(&tight_max_gap), CancelToken::none());
+        assert_eq!(c_tight_max.cycles, Vec::new());
+
+        // min_gap = 10 accepts; min_gap = 11 rejects!
+        let ok_min_gap = TemporalBounds::monotonic().with_min_gap(10);
+        let c_ok_min = cycles_temporal(view, 0, 2, 5, 10.0, 10, 100_000, Some(&ok_min_gap), CancelToken::none());
+        assert_eq!(c_ok_min.cycles.len(), 1);
+
+        let high_min_gap = TemporalBounds::monotonic().with_min_gap(11);
+        let c_high_min = cycles_temporal(view, 0, 2, 5, 10.0, 10, 100_000, Some(&high_min_gap), CancelToken::none());
+        assert_eq!(c_high_min.cycles, Vec::new());
+
+        // [min_ts, max_ts] window excludes t=10 when min_ts=15.
+        let win_reject = TemporalBounds::monotonic().with_min_ts(15).with_max_ts(35);
+        assert_eq!(
+            cycles_temporal(view, 0, 2, 5, 10.0, 10, 100_000, Some(&win_reject), CancelToken::none()).cycles,
+            Vec::new()
+        );
+        let win_ok = TemporalBounds::monotonic().with_min_ts(10).with_max_ts(30);
+        assert_eq!(
+            cycles_temporal(view, 0, 2, 5, 10.0, 10, 100_000, Some(&win_ok), CancelToken::none()).cycles.len(),
+            1
+        );
+
+        // Contradictory bounds return empty cleanly.
+        let bad = TemporalBounds::monotonic().with_min_gap(20).with_max_gap(5);
+        assert_eq!(
+            cycles_temporal(view, 0, 2, 5, 10.0, 10, 100_000, Some(&bad), CancelToken::none()).cycles,
+            Vec::new()
+        );
+
+        // Graph without any CsrArcTimestamps column yields 0 cycles when temporal is active.
+        let g_no_ts =
+            build_csr(&s, 3, vec![acc; 3], &[(0, 1, wire, None), (1, 2, wire, None), (2, 0, wire, None)], None);
+        let v_no_ts = g_no_ts.view(s.all_edge_types_mask(), 100, Direction::Outgoing);
+        assert_eq!(
+            cycles_temporal(v_no_ts, 0, 2, 4, 10.0, 10, 100_000, Some(&mono), CancelToken::none()).cycles,
+            Vec::new()
+        );
+
+        // Delta overlay: adding a chronological 2-hop return 1 -> 0 (t=15) creates [0, 1, 0],
+        // while an out-of-order delta edge 3 -> 0 (t=5) is rejected under monotonic!
+        let mut delta = DeltaOverlay::new();
+        delta.add_edge(DeltaEdge::new(1, 0, wire).with_weight(1.0).with_timestamp(15)).unwrap();
+        delta.add_edge(DeltaEdge::new(3, 0, wire).with_weight(1.0).with_timestamp(5)).unwrap();
+        let dview = view.with_delta(&delta);
+        let c_delta = cycles_temporal(dview, 0, 2, 5, 10.0, 10, 100_000, Some(&mono), CancelToken::none());
+        let found: Vec<Vec<NodeId>> = c_delta.cycles.iter().map(|p| p.nodes.clone()).collect();
+        assert_eq!(found, vec![vec![0, 1, 0], vec![0, 1, 2, 0]]);
+    }
+
+    #[test]
+    fn cycles_temporal_handles_parallel_edges_and_undirected_orientation() {
+        use crate::graph::build_csr_with_hot_cols;
+
+        let mut s = Schema::new(0.0);
+        s.tie_break_eps = 0.0;
+        let acc = s.add_label("Account", false).unwrap();
+        let wire = s.add_edge_type("WIRE", 1.0, true).unwrap();
+
+        // Parallel edges 0 -> 1: cheaper non-monotonic (t=50, w=0.5) and pricier monotonic (t=10, w=1.0).
+        // 1 -> 2 (t=20, w=1.0), 2 -> 0 (t=30, w=1.0).
+        let edges =
+            [(0, 1, wire, Some(0.5)), (0, 1, wire, Some(1.0)), (1, 2, wire, Some(1.0)), (2, 0, wire, Some(1.0))];
+        let ts = [50, 10, 20, 30];
+        let g = build_csr_with_hot_cols(&s, 3, vec![acc; 3], &edges, None, Some(&ts), None, None, None);
+
+        // Directed view: picks the valid chronological branch (cost 3.0, not 2.5).
+        let dir_view = g.view(s.all_edge_types_mask(), 100, Direction::Outgoing);
+        let mono = TemporalBounds::monotonic();
+        let res = cycles_temporal(dir_view, 0, 2, 4, 10.0, 10, 100_000, Some(&mono), CancelToken::none());
+        assert_eq!(res.cycles.len(), 1);
+        assert_eq!(res.cycles[0].nodes, vec![0, 1, 2, 0]);
+        assert!((res.cycles[0].cost - 3.0).abs() < 1e-9);
+
+        // Undirected view: chronological traversal only finds 0 -> 1 -> 2 -> 0 (10 -> 20 -> 30),
+        // not the reversed 0 -> 2 -> 1 -> 0 (30 -> 20 -> 10).
+        let undir_view = g.view(s.all_edge_types_mask(), 100, Direction::Undirected);
+        let res_u = cycles_temporal(undir_view, 0, 3, 4, 10.0, 10, 100_000, Some(&mono), CancelToken::none());
+        assert_eq!(res_u.cycles.len(), 1);
+        assert_eq!(res_u.cycles[0].nodes, vec![0, 1, 2, 0]);
+    }
+
+    #[test]
+    fn cycles_temporal_honors_pre_cancelled_token_on_small_graph() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::graph::build_csr_with_hot_cols;
+
+        let mut s = Schema::new(0.0);
+        let acc = s.add_label("Account", false).unwrap();
+        let wire = s.add_edge_type("WIRE", 1.0, true).unwrap();
+        let edges = [(0, 1, wire, None), (1, 2, wire, None), (2, 0, wire, None)];
+        let ts = [10i64, 20, 30];
+        let g = build_csr_with_hot_cols(&s, 3, vec![acc; 3], &edges, None, Some(&ts), None, None, None);
+        let view = g.view(s.all_edge_types_mask(), 100, Direction::Outgoing);
+
+        let flag = AtomicBool::new(true);
+        let tok = CancelToken::from_flag(&flag);
+
+        let r_plain = cycles(view, 0, 2, 4, 10.0, 10, 100_000, tok);
+        assert!(r_plain.cancelled);
+        assert!(r_plain.truncated);
+        assert_eq!(r_plain.relaxed, 0);
+        assert_eq!(r_plain.cycles, Vec::new());
+
+        let mono = TemporalBounds::monotonic();
+        let r_temp = cycles_temporal(view, 0, 2, 4, 10.0, 10, 100_000, Some(&mono), tok);
+        assert!(r_temp.cancelled);
+        assert!(r_temp.truncated);
+        assert_eq!(r_temp.relaxed, 0);
+        assert_eq!(r_temp.cycles, Vec::new());
     }
 }

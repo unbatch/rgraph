@@ -510,15 +510,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let state = match State::load(config) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("startup error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let res = runtime.block_on(async move {
+        let state = State::load_async(config).await?;
         let listener = bind(&state).await?;
         let addr = listener.local_addr()?;
         let graph_count = state.graphs().len();

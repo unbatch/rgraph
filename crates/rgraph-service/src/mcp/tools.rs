@@ -214,7 +214,19 @@ pub fn tool_definitions(limits: McpLimits) -> Vec<Value> {
                     "minHops": { "type": "integer", "minimum": 2, "maximum": MAX_HOPS_LIMIT, "default": 2 },
                     "maxHops": { "type": "integer", "minimum": 2, "maximum": MAX_HOPS_LIMIT, "description": "Maximum cycle length (defaults to min(profile.max_hops, 6))." },
                     "costCap": { "type": "number", "exclusiveMinimum": 0 },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": max_paths, "default": 5.min(max_paths) }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": max_paths, "default": 5.min(max_paths) },
+                    "temporal": {
+                        "type": "object",
+                        "description": "Optional chronological edge-timestamp constraints along cycle hops (monotonic, minTs, maxTs, minGap, maxGap).",
+                        "additionalProperties": false,
+                        "properties": {
+                            "monotonic": { "type": "boolean", "default": false },
+                            "minTs": { "type": "integer" },
+                            "maxTs": { "type": "integer" },
+                            "minGap": { "type": "integer", "minimum": 0 },
+                            "maxGap": { "type": "integer", "minimum": 0 }
+                        }
+                    }
                 }))
             }
         }),
@@ -1415,6 +1427,8 @@ struct FindCyclesArgs {
     cost_cap: Option<f64>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    temporal: Option<TemporalRequest>,
     #[serde(flatten)]
     common: CommonFilterArgs,
 }
@@ -1447,6 +1461,7 @@ async fn tool_find_cycles(state: &Arc<State>, ctx: &McpContext, args: Value) -> 
         req.common.named_predicates.as_deref(),
     )
     .map_err(DispatchErr::invalid_params)?;
+    let temporal = parse_temporal(req.temporal.as_ref()).map_err(DispatchErr::invalid_params)?;
     let min_hops = req.min_hops.unwrap_or(2);
     let max_hops = validate_hops(req.max_hops.unwrap_or(profile.max_hops.min(6)))?;
     if min_hops < 2 {
@@ -1478,6 +1493,7 @@ async fn tool_find_cycles(state: &Arc<State>, ctx: &McpContext, args: Value) -> 
         min_amount: pred.min_amount,
         max_amount: pred.max_amount,
         named_predicates: pred.named,
+        temporal: Some(temporal),
         ..QuerySpec::default()
     };
 

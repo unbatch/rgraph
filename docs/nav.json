@@ -30,6 +30,7 @@
       "title": "Operations & Quality",
       "items": [
         { "title": "Security & Fuzzing", "file": "security-and-fuzzing.md", "slug": "security-and-fuzzing" },
+        { "title": "v1.0 Compatibility", "file": "compatibility-v1.md", "slug": "compatibility-v1" },
         { "title": "Roadmap", "file": "roadmap.md", "slug": "roadmap" }
       ]
     }

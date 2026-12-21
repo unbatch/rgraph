@@ -991,7 +991,7 @@ impl<'a> QueryEngine<'a> {
         Ok(nodes)
     }
 
-    /// Validate that a non-temporal query (`enumerate`, `expand`, `reach`, `meet`, `cycles`, `ppr`,
+    /// Validate that a non-temporal query (`enumerate`, `expand`, `reach`, `meet`, `ppr`,
     /// `components`) does not silently ignore unsupported chronological `temporal` (`monotonic` /
     /// `min_gap` / `max_gap`) or `hop_template` options, and fold any pure `[min_ts, max_ts]`
     /// window from `resolved.temporal` into `pred`.
@@ -1007,7 +1007,7 @@ impl<'a> QueryEngine<'a> {
         }
         if resolved.temporal.monotonic || resolved.temporal.min_gap.is_some() || resolved.temporal.max_gap.is_some() {
             return Err(EngineError::InvalidArgument(format!(
-                "temporal chronological constraints (monotonic/minGap/maxGap) are only supported on pair and yens queries, not {query_name}"
+                "temporal chronological constraints (monotonic/minGap/maxGap) are only supported on pair, yens, and cycles queries, not {query_name}"
             )));
         }
         if let Some(lo) = resolved.temporal.min_ts {
@@ -1227,16 +1227,21 @@ impl<'a> QueryEngine<'a> {
         Ok(if pred.is_empty() { q.run(searcher, view) } else { q.run(searcher, view.with_filter(pred)) })
     }
 
-    /// Detect bounded simple cycles returning to `seed`.
+    /// Detect bounded simple cycles returning to `seed`, with optional chronological [`TemporalBounds`].
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError::InvalidArgument`] if `spec` fails validation or `minHops > maxHops`.
+    /// Returns [`EngineError::InvalidArgument`] if `spec` fails validation, uses unsupported `hopTemplate`,
+    /// or has `minHops > maxHops`.
     pub fn cycles(&self, seed: NodeId, spec: &QuerySpec, cancel: CancelToken<'_>) -> Result<CyclesResult, EngineError> {
         let resolved = self.resolve(spec)?;
+        if resolved.hop_template.is_some() {
+            return Err(EngineError::InvalidArgument(
+                "hopTemplate is only supported on pair and yens queries, not cycles".to_string(),
+            ));
+        }
         let named_borrowed = spec.borrowed_named_predicates();
-        let pred =
-            Self::fold_non_temporal_constraints("cycles", &resolved, spec.edge_predicate_with_named(&named_borrowed))?;
+        let pred = spec.edge_predicate_with_named(&named_borrowed);
         let view = resolved.view(self.snap, self.delta);
         let default_cycle_max = resolved.profile.max_hops.min(6);
         let min_hops = spec.min_hops.unwrap_or(2).max(2);
@@ -1250,6 +1255,7 @@ impl<'a> QueryEngine<'a> {
             .cost_cap(resolved.cost_cap)
             .limit(spec.limit.unwrap_or(50).max(1))
             .budget(spec.budget.unwrap_or(0))
+            .temporal(resolved.temporal)
             .cancel(cancel);
         Ok(if pred.is_empty() { q.run(view) } else { q.run(view.with_filter(pred)) })
     }
@@ -2812,7 +2818,8 @@ mod tests {
         let mut sc = Searcher::new(snap.graph.node_count());
         let engine = QueryEngine::new(&snap);
 
-        // Monotonic / gap / hopTemplate must fail clearly on reach / expand / enumerate / cycles / ppr / components.
+        // Monotonic / gap / hopTemplate must fail clearly on reach / expand / enumerate / ppr / components.
+        // Cycles supports chronological temporal bounds, while still rejecting hopTemplate.
         let mono_spec = QuerySpec::from_json(Some(r#"{"temporal":{"monotonic":true}}"#)).unwrap();
         assert!(matches!(
             engine.reach(&mut sc, 0, &mono_spec, CancelToken::none()),
@@ -2823,7 +2830,7 @@ mod tests {
             engine.enumerate(0, 3, true, &mono_spec, CancelToken::none()),
             Err(EngineError::InvalidArgument(_))
         ));
-        assert!(matches!(engine.cycles(0, &mono_spec, CancelToken::none()), Err(EngineError::InvalidArgument(_))));
+        assert!(engine.cycles(0, &mono_spec, CancelToken::none()).is_ok());
         assert!(matches!(engine.ppr(&[0], &mono_spec, CancelToken::none()), Err(EngineError::InvalidArgument(_))));
         assert!(matches!(engine.components(&mono_spec, CancelToken::none()), Err(EngineError::InvalidArgument(_))));
 
@@ -2836,6 +2843,7 @@ mod tests {
             engine.enumerate(0, 3, false, &tpl_spec, CancelToken::none()),
             Err(EngineError::InvalidArgument(_))
         ));
+        assert!(matches!(engine.cycles(0, &tpl_spec, CancelToken::none()), Err(EngineError::InvalidArgument(_))));
 
         // Pure timestamp window without monotonic/gaps is folded into EdgePredicate and filters edges cleanly!
         let ts_window =
@@ -2964,5 +2972,55 @@ mod tests {
         ] {
             assert!(QuerySpec::from_json(Some(bad_json)).is_err(), "expected InvalidArgument for {bad_json}");
         }
+    }
+
+    #[test]
+    fn query_engine_cycles_temporal_dispatches_monotonic_and_gaps() {
+        let mut s = Schema::new(0.0);
+        s.tie_break_eps = 0.0;
+        let acc = s.add_label("Account", false).unwrap();
+        let wire = s.add_edge_type("WIRE", 1.0, true).unwrap();
+
+        // Chronological round-trip 0 -> 1 (t=100) -> 2 (t=140) -> 0 (t=180)
+        // Out-of-order round-trip  0 -> 3 (t=100) -> 4 (t=200) -> 0 (t=150)
+        let edges = [
+            (0, 1, wire, Some(1.0)),
+            (1, 2, wire, Some(1.0)),
+            (2, 0, wire, Some(1.0)),
+            (0, 3, wire, Some(1.0)),
+            (3, 4, wire, Some(1.0)),
+            (4, 0, wire, Some(1.0)),
+        ];
+        let ts = [100i64, 140, 180, 100, 200, 150];
+        let g = build_csr_with_hot_cols(&s, 5, vec![acc; 5], &edges, None, Some(&ts), None, None, None);
+        let snap = Snapshot::from_parts(
+            s,
+            Provenance { node_count: 5, edge_count: 6, created_at: 0, dataset: "temporal-cycles".into() },
+            g,
+            NodeAttrsBuilder::new().finish(),
+            EdgeAttrsBuilder::new().finish(),
+            &["a0".into(), "a1".into(), "a2".into(), "a3".into(), "a4".into()],
+            &[],
+        );
+        let engine = QueryEngine::new(&snap);
+
+        let spec = QuerySpec::from_json(Some(
+            r#"{"direction":"outgoing","minHops":2,"maxHops":4,"temporal":{"monotonic":true,"minGap":20,"maxGap":50}}"#,
+        ))
+        .unwrap();
+        let res = engine.cycles(0, &spec, CancelToken::none()).expect("temporal cycles");
+        assert_eq!(res.cycles.len(), 1);
+        assert_eq!(res.cycles[0].nodes, vec![0, 1, 2, 0]);
+
+        let json = engine.cycles_json(0, &spec, CancelToken::none()).expect("temporal cycles json");
+        assert!(json.contains("\"key\":\"a1\"") && json.contains("\"key\":\"a2\""), "{json}");
+        assert!(!json.contains("\"key\":\"a3\""), "{json}");
+
+        let too_tight = QuerySpec::from_json(Some(
+            r#"{"direction":"outgoing","minHops":2,"maxHops":4,"temporal":{"monotonic":true,"maxGap":30}}"#,
+        ))
+        .unwrap();
+        let empty = engine.cycles(0, &too_tight, CancelToken::none()).expect("tight temporal cycles");
+        assert_eq!(empty.cycles, Vec::new());
     }
 }

@@ -60,6 +60,8 @@ struct RawConfig {
     clients: BTreeMap<String, RawClient>,
     #[serde(default)]
     graphs: BTreeMap<String, RawGraph>,
+    #[serde(default)]
+    auth: crate::auth::AuthSectionConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,8 +134,13 @@ impl Config {
         let bind_str = raw.bind.as_deref().unwrap_or("127.0.0.1:8080");
         let bind: SocketAddr = bind_str.parse().map_err(|e| format!("invalid bind address '{bind_str}': {e}"))?;
 
-        if raw.clients.is_empty() && !raw.allow_anonymous {
-            return Err("at least one [clients.<name>] entry is required unless allow_anonymous = true".to_string());
+        raw.auth.validate()?;
+
+        if raw.clients.is_empty() && !raw.allow_anonymous && !raw.auth.enabled {
+            return Err(
+                "at least one [clients.<name>] entry (or enabled [auth]) is required unless allow_anonymous = true"
+                    .to_string(),
+            );
         }
         if raw.allow_anonymous && raw.clients.contains_key("anonymous") {
             return Err("client name 'anonymous' is reserved when allow_anonymous = true".to_string());
@@ -315,6 +322,7 @@ impl Config {
         }
         cfg.graphs = graphs;
         cfg.allow_anonymous = raw.allow_anonymous;
+        cfg.auth = raw.auth;
         if let Some(p) = raw.search_permits {
             if p == 0 {
                 return Err("search_permits must be >= 1".to_string());

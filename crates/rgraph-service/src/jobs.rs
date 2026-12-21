@@ -446,7 +446,7 @@ async fn submit_cross_impl(
     dataset: Option<String>,
     body: Result<Json<CrossRequest>, JsonRejection>,
 ) -> Response {
-    let mut audit = match Audit::begin(&state, &headers, Endpoint::JobsSubmit) {
+    let mut audit = match Audit::begin(&state, &headers, Endpoint::JobsSubmit).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -552,7 +552,7 @@ fn can_access_job_dataset(audit: &Audit<'_>, state: &State, rec: &JobRecord) -> 
 
 /// `GET /jobs`
 pub(super) async fn list_jobs(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> Response {
-    let audit = match Audit::begin(&state, &headers, Endpoint::JobsList) {
+    let audit = match Audit::begin(&state, &headers, Endpoint::JobsList).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -580,7 +580,7 @@ pub(super) async fn get_job(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let audit = match Audit::begin(&state, &headers, Endpoint::JobsGet) {
+    let audit = match Audit::begin(&state, &headers, Endpoint::JobsGet).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -617,7 +617,7 @@ pub(super) async fn delete_job(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let audit = match Audit::begin(&state, &headers, Endpoint::JobsDelete) {
+    let audit = match Audit::begin(&state, &headers, Endpoint::JobsDelete).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
