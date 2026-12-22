@@ -42,6 +42,7 @@ use rgraph_core::search::{Path, Potential, Searcher, Terminals};
 use rgraph_core::snapshot::Snapshot;
 use rgraph_core::temporal::TemporalBounds;
 
+#[derive(Debug)]
 enum CliError {
     Usage(String),
     Runtime(String),
@@ -575,12 +576,7 @@ fn try_parse_common_query_flag(args: &[String], i: &mut usize, spec: &mut QueryS
     }
 }
 
-fn try_parse_temporal_and_template_flag(
-    args: &[String],
-    i: &mut usize,
-    temporal: &mut TemporalBounds,
-    spec: &mut QuerySpec,
-) -> CliResult<bool> {
+fn try_parse_temporal_flag(args: &[String], i: &mut usize, temporal: &mut TemporalBounds) -> CliResult<bool> {
     match args[*i].as_str() {
         "--monotonic" => {
             temporal.monotonic = true;
@@ -594,6 +590,20 @@ fn try_parse_temporal_and_template_flag(
             temporal.max_gap = Some(parse_arg(next_val(args, i, "--max-gap")?, "--max-gap")?);
             Ok(true)
         }
+        _ => Ok(false),
+    }
+}
+
+fn try_parse_temporal_and_template_flag(
+    args: &[String],
+    i: &mut usize,
+    temporal: &mut TemporalBounds,
+    spec: &mut QuerySpec,
+) -> CliResult<bool> {
+    if try_parse_temporal_flag(args, i, temporal)? {
+        return Ok(true);
+    }
+    match args[*i].as_str() {
         "--hop-template" => {
             spec.hop_template_spec = Some(next_val(args, i, "--hop-template")?.to_string());
             Ok(true)
@@ -2480,24 +2490,33 @@ fn cmd_meet(args: &[String]) -> CliResult {
     Ok(())
 }
 
-fn cmd_cycles(args: &[String]) -> CliResult {
-    const USAGE: &str = "USAGE: rgraph cycles <snapshot.rgraph> <seed> [--min-hops A] [--max-hops B] [--cost-cap C] [--limit L] [--budget B] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--attrs] [--trusted-open] [--verify] [--format text|json|dot|mermaid] [--json]";
-    if has_help(args) {
-        println!("{USAGE}");
-        return Ok(());
-    }
+const CYCLES_USAGE: &str = "USAGE: rgraph cycles <snapshot.rgraph> <seed> [--min-hops A] [--max-hops B] [--cost-cap C] [--limit L] [--budget B] [--profile NAME] [--direction DIR] [--hub-threshold N] [--edge-types T1,T2] [--allowed-labels L1,L2] [--exclude-labels L1,L2] [--min-ts T] [--max-ts T] [--min-amount A] [--max-amount A] [--allowed-node-codes C1,C2] [--min-node-score S] [--max-node-score S] [--named-pred SCOPE:NAME[:TYPE]:EXPR] [--named-pred-json JSON] [--monotonic] [--min-gap G] [--max-gap G] [--attrs] [--trusted-open] [--verify] [--format text|json|dot|mermaid] [--json]";
+
+struct CyclesArgs {
+    snap_path: PathBuf,
+    seed_spec: String,
+    spec: QuerySpec,
+    out_fmt: OutputFormat,
+    verify_mode: VerifyMode,
+}
+
+fn parse_cycles_args(args: &[String]) -> CliResult<CyclesArgs> {
     if args.len() < 2 {
-        return Err(CliError::usage(USAGE));
+        return Err(CliError::usage(CYCLES_USAGE));
     }
     let snap_path = PathBuf::from(&args[0]);
-    let seed_spec = &args[1];
+    let seed_spec = args[1].clone();
     let mut spec = QuerySpec { min_hops: Some(2), limit: Some(20), budget: Some(0), ..QuerySpec::default() };
+    let mut temporal = TemporalBounds::none();
     let mut out_fmt = OutputFormat::Text;
     let mut verify_mode = default_verify_mode();
 
     let mut i = 2;
     while i < args.len() {
-        if try_parse_verify_flag(&args[i], &mut verify_mode) || try_parse_common_query_flag(args, &mut i, &mut spec)? {
+        if try_parse_verify_flag(&args[i], &mut verify_mode)
+            || try_parse_common_query_flag(args, &mut i, &mut spec)?
+            || try_parse_temporal_flag(args, &mut i, &mut temporal)?
+        {
             i += 1;
             continue;
         }
@@ -2516,20 +2535,31 @@ fn cmd_cycles(args: &[String]) -> CliResult {
         }
         i += 1;
     }
-    validate_spec_predicate(&spec)?;
+    finalize_temporal(&mut temporal, &mut spec)?;
+    Ok(CyclesArgs { snap_path, seed_spec, spec, out_fmt, verify_mode })
+}
 
-    let snap = open_cli_snapshot(&snap_path, verify_mode)?;
+fn cmd_cycles(args: &[String]) -> CliResult {
+    if has_help(args) {
+        println!("{CYCLES_USAGE}");
+        return Ok(());
+    }
+    let parsed = parse_cycles_args(args)?;
+
+    let snap = open_cli_snapshot(&parsed.snap_path, parsed.verify_mode)?;
     let engine = QueryEngine::new(&snap);
-    let seed =
-        engine.resolve_node(seed_spec).map_err(|_| CliError::runtime(format!("seed node '{seed_spec}' not found")))?;
+    let seed = engine
+        .resolve_node(&parsed.seed_spec)
+        .map_err(|_| CliError::runtime(format!("seed node '{}' not found", parsed.seed_spec)))?;
 
     let t0 = Instant::now();
-    let res = engine.cycles(seed, &spec, CancelToken::none()).map_err(CliError::from_engine)?;
+    let res = engine.cycles(seed, &parsed.spec, CancelToken::none()).map_err(CliError::from_engine)?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    match out_fmt {
+    match parsed.out_fmt {
         OutputFormat::Json => {
-            let items: Vec<String> = res.cycles.iter().map(|p| path_to_json(&snap, p, spec.include_attrs)).collect();
+            let items: Vec<String> =
+                res.cycles.iter().map(|p| path_to_json(&snap, p, parsed.spec.include_attrs)).collect();
             println!(
                 "{{\"count\":{},\"truncated\":{},\"relaxed\":{},\"elapsedMs\":{elapsed_ms:.3},\"cycles\":[{}]}}",
                 res.cycles.len(),
@@ -2545,7 +2575,7 @@ fn cmd_cycles(args: &[String]) -> CliResult {
                 println!("No cycles found.");
             } else {
                 for (idx, p) in res.cycles.iter().enumerate() {
-                    println!("#{} {}", idx + 1, render_path_with_attrs(&snap, p, spec.include_attrs));
+                    println!("#{} {}", idx + 1, render_path_with_attrs(&snap, p, parsed.spec.include_attrs));
                 }
             }
             eprintln!(
@@ -2850,4 +2880,188 @@ fn cmd_bench(args: &[String]) -> CliResult {
         pct(&yen_lat_us, 0.99) / 1000.0,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn args_vec(items: &[&str]) -> Vec<String> {
+        normalize_args(items.iter().map(|s| (*s).to_string()).collect())
+    }
+
+    fn build_temporal_cycles_snapshot(name: &str) -> PathBuf {
+        let mut schema = Schema::new(0.0);
+        let acc = schema.add_label("Account", false).expect("add Account label");
+        let _ = acc;
+        let _ = schema.add_edge_type("WIRE", 1.0, true).expect("add WIRE edge type");
+
+        let nodes_csv = "key,label,name\n\
+                         n0,Account,Seed\n\
+                         a1,Account,FastA1\n\
+                         a2,Account,FastA2\n\
+                         b1,Account,SlowB1\n\
+                         b2,Account,SlowB2\n\
+                         c1,Account,BackC1\n\
+                         c2,Account,BackC2\n";
+        // Three 3-hop cycles starting and ending at n0:
+        //   Cycle A (monotonic, gaps +40 and +40): n0 -100-> a1 -140-> a2 -180-> n0
+        //   Cycle B (monotonic, gaps +400 and +50): n0 -100-> b1 -500-> b2 -550-> n0
+        //   Cycle C (non-monotonic, gap -100):      n0 -300-> c1 -200-> c2 -400-> n0
+        let edges_csv = "src,dst,type,weight,timestamp\n\
+                         n0,a1,WIRE,1.0,100\n\
+                         a1,a2,WIRE,1.0,140\n\
+                         a2,n0,WIRE,1.0,180\n\
+                         n0,b1,WIRE,1.0,100\n\
+                         b1,b2,WIRE,1.0,500\n\
+                         b2,n0,WIRE,1.0,550\n\
+                         n0,c1,WIRE,1.0,300\n\
+                         c1,c2,WIRE,1.0,200\n\
+                         c2,n0,WIRE,1.0,400\n";
+
+        let built = import_csv_with_readers(
+            Cursor::new(nodes_csv.as_bytes()),
+            Cursor::new(edges_csv.as_bytes()),
+            Some(schema),
+            &CsvImportConfig::default(),
+        )
+        .expect("import temporal cycles fixture");
+
+        let unique = format!(
+            "rgraph_cli_{name}_{}_{}.rgraph",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        );
+        let snap_path = std::env::temp_dir().join(unique);
+        write_snapshot_with_options(&built, &snap_path, PackOptions::default()).expect("write snapshot");
+        snap_path
+    }
+
+    #[test]
+    fn cycles_usage_documents_temporal_flags() {
+        assert!(CYCLES_USAGE.contains("--monotonic"));
+        assert!(CYCLES_USAGE.contains("--min-gap"));
+        assert!(CYCLES_USAGE.contains("--max-gap"));
+        assert!(cmd_cycles(&args_vec(&["--help"])).is_ok());
+    }
+
+    fn run_cycles_rendered(snap: &Snapshot, engine: &QueryEngine<'_>, seed: NodeId, args: &[&str]) -> Vec<String> {
+        let parsed = parse_cycles_args(&args_vec(args)).expect("parse cycles args");
+        let res = engine.cycles(seed, &parsed.spec, CancelToken::none()).expect("run cycles");
+        res.cycles.iter().map(|p| render_path_with_attrs(snap, p, false)).collect()
+    }
+
+    #[test]
+    fn cycles_temporal_flags_parse_and_filter_cycles() {
+        let snap_path = build_temporal_cycles_snapshot("cycles_temporal");
+        let sp = snap_path.to_string_lossy().into_owned();
+        let snap = open_cli_snapshot(&snap_path, VerifyMode::Structural).expect("open fixture");
+        let engine = QueryEngine::new(&snap);
+        let seed = engine.resolve_node("n0").expect("resolve n0");
+
+        // 1. Baseline without temporal flags finds all 3 cycles (A, B, C).
+        let base_args = [&sp, "n0", "--direction", "outgoing", "--min-hops", "3", "--max-hops", "3", "--limit", "10"];
+        assert!(parse_cycles_args(&args_vec(&base_args)).expect("parse baseline").spec.temporal.is_none());
+        assert_eq!(run_cycles_rendered(&snap, &engine, seed, &base_args).len(), 3);
+
+        // 2. --monotonic filters out non-monotonic Cycle C, keeping Cycles A and B.
+        let mono_args = [&sp, "n0", "--direction", "outgoing", "--min-hops", "3", "--max-hops", "3", "--monotonic"];
+        assert_eq!(
+            parse_cycles_args(&args_vec(&mono_args)).expect("parse monotonic").spec.temporal,
+            Some(TemporalBounds::monotonic())
+        );
+        let mono_rendered = run_cycles_rendered(&snap, &engine, seed, &mono_args);
+        assert_eq!(mono_rendered.len(), 2, "expected 2 monotonic cycles (A and B): {mono_rendered:?}");
+        assert!(mono_rendered.iter().any(|s| s.contains("a1") && s.contains("a2")), "{mono_rendered:?}");
+        assert!(mono_rendered.iter().any(|s| s.contains("b1") && s.contains("b2")), "{mono_rendered:?}");
+        assert!(!mono_rendered.iter().any(|s| s.contains("c1")), "non-monotonic cycle C leaked: {mono_rendered:?}");
+
+        // 3. --monotonic --max-gap 100 filters out Cycle C (non-monotonic) and Cycle B (gap=400),
+        //    returning only Cycle A (gaps=40, 40).
+        let tight_args = [
+            &sp,
+            "n0",
+            "--direction",
+            "outgoing",
+            "--min-hops",
+            "3",
+            "--max-hops",
+            "3",
+            "--monotonic",
+            "--max-gap",
+            "100",
+        ];
+        assert_eq!(
+            parse_cycles_args(&args_vec(&tight_args)).expect("parse tight").spec.temporal,
+            Some(TemporalBounds::monotonic().with_max_gap(100))
+        );
+        let tight_rendered = run_cycles_rendered(&snap, &engine, seed, &tight_args);
+        assert_eq!(tight_rendered.len(), 1, "expected only Cycle A: {tight_rendered:?}");
+        assert!(tight_rendered[0].contains("a1") && tight_rendered[0].contains("a2"), "{tight_rendered:?}");
+
+        // 4. --monotonic --min-gap=50 --max-gap=500 filters out Cycle A (gap=40 < 50) and Cycle C,
+        //    returning only Cycle B (gaps=400, 50).
+        let window_args = [
+            &sp,
+            "n0",
+            "--direction",
+            "outgoing",
+            "--min-hops",
+            "3",
+            "--max-hops",
+            "3",
+            "--monotonic",
+            "--min-gap=50",
+            "--max-gap=500",
+        ];
+        assert_eq!(
+            parse_cycles_args(&args_vec(&window_args)).expect("parse window").spec.temporal,
+            Some(TemporalBounds::monotonic().with_min_gap(50).with_max_gap(500))
+        );
+        let window_rendered = run_cycles_rendered(&snap, &engine, seed, &window_args);
+        assert_eq!(window_rendered.len(), 1, "expected only Cycle B: {window_rendered:?}");
+        assert!(window_rendered[0].contains("b1") && window_rendered[0].contains("b2"), "{window_rendered:?}");
+
+        // 5. End-to-end cmd_cycles execution with temporal flags succeeds cleanly.
+        assert!(
+            cmd_cycles(&args_vec(&[&sp, "n0", "--direction", "outgoing", "--monotonic", "--max-gap", "100", "--json"]))
+                .is_ok()
+        );
+
+        drop(snap);
+        let _ = std::fs::remove_file(&snap_path);
+    }
+
+    #[test]
+    fn cycles_rejects_invalid_temporal_and_unknown_flags_cleanly() {
+        // Contradictory --monotonic + negative --max-gap returns usage error without panicking.
+        let neg_gap = parse_cycles_args(&args_vec(&["dummy.rgraph", "n0", "--monotonic", "--max-gap", "-10"]));
+        assert!(matches!(neg_gap, Err(CliError::Usage(_))), "expected Usage error for --monotonic --max-gap -10");
+
+        // Contradictory --min-gap > --max-gap returns usage error without panicking.
+        let inverted_gap =
+            parse_cycles_args(&args_vec(&["dummy.rgraph", "n0", "--min-gap", "200", "--max-gap", "100"]));
+        assert!(matches!(inverted_gap, Err(CliError::Usage(_))), "expected Usage error for --min-gap > --max-gap");
+
+        // Contradictory --min-ts > --max-ts with --monotonic returns usage error.
+        let inverted_ts =
+            parse_cycles_args(&args_vec(&["dummy.rgraph", "n0", "--monotonic", "--min-ts", "500", "--max-ts", "100"]));
+        assert!(matches!(inverted_ts, Err(CliError::Usage(_))), "expected Usage error for --min-ts > --max-ts");
+
+        // Missing value or non-integer gap returns usage error without panicking.
+        let missing_val = parse_cycles_args(&args_vec(&["dummy.rgraph", "n0", "--max-gap"]));
+        assert!(matches!(missing_val, Err(CliError::Usage(_))), "expected Usage error for missing --max-gap value");
+        let bad_int = parse_cycles_args(&args_vec(&["dummy.rgraph", "n0", "--min-gap", "not-a-num"]));
+        assert!(matches!(bad_int, Err(CliError::Usage(_))), "expected Usage error for invalid --min-gap integer");
+
+        // Unsupported --hop-template and unknown flags are rejected cleanly on cycles.
+        let unsupported_tmpl = parse_cycles_args(&args_vec(&["dummy.rgraph", "n0", "--hop-template", "WIRE:Account"]));
+        assert!(
+            matches!(unsupported_tmpl, Err(CliError::Usage(_))),
+            "expected Usage error for --hop-template on cycles"
+        );
+        let unknown_flag = parse_cycles_args(&args_vec(&["dummy.rgraph", "n0", "--bogus-flag"]));
+        assert!(matches!(unknown_flag, Err(CliError::Usage(_))), "expected Usage error for unknown flag");
+    }
 }
