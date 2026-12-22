@@ -104,7 +104,22 @@ async fn explorer_v2_serves_strict_security_headers_and_zero_external_urls() -> 
     assert!(!lower.contains("http://"), "explorer.html must contain zero http:// external URLs");
     assert!(!lower.contains("https://"), "explorer.html must contain zero https:// external URLs");
     assert!(!lower.contains("<script src="), "explorer.html must contain zero external <script> tags");
-    assert!(!lower.contains("<link "), "explorer.html must contain zero external <link> tags");
+    let link_tags: Vec<&str> = lower
+        .split("<link")
+        .skip(1)
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '>'))
+        .map(|rest| rest.split_once('>').map_or(rest, |(tag, _)| tag))
+        .collect();
+    assert!(!link_tags.is_empty(), "explorer.html must include an inline SVG favicon <link rel=\"icon\"> tag");
+    for tag in &link_tags {
+        assert!(
+            tag.matches("rel=").count() == 1
+                && tag.matches("href=").count() == 1
+                && tag.contains("rel=\"icon\"")
+                && tag.contains("href=\"data:image/svg+xml,"),
+            "every <link> tag in explorer.html must be an inline SVG data-URI favicon (no external <link> tags), found: <link{tag}>"
+        );
+    }
     assert!(!lower.contains("@import"), "explorer.html must contain zero CSS @import rules");
 
     let script = resp
@@ -226,6 +241,7 @@ async fn explorer_v2_exposes_export_filter_temporal_inspector_and_auth_controls(
     for marker in ["id=\"themeBtn\"", "id=\"tokenInput\"", "id=\"copyDotBtn\"", "id=\"copyMmdBtn\""] {
         assert!(html.contains(marker), "missing preserved v1 control: {marker}");
     }
+    assert!(html.contains("grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);"), "missing .row minmax(0, 1fr)");
 
     Ok(())
 }
