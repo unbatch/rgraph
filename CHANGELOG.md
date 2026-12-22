@@ -3,6 +3,14 @@
 All notable changes to `rgraph` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-22
+
+### Added
+- **Temporal cycle bounds in CLI (`rgraph-cli`)**: added `--monotonic`, `--min-gap`, and `--max-gap` flags to `rgraph cycles`, matching `rgraphd` HTTP `/paths/cycles` and `QueryEngine::cycles`.
+
+### Fixed
+- **Web Graph Explorer v2 (`rgraph-service`)**: fixed sidebar 2-column `Profile`/`Direction` `<select>` overflow using `minmax(0, 1fr)` and added an inline SVG `data:image/svg+xml` favicon to eliminate `/favicon.ico` 404 console errors under the strict zero-external-URL CSP.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added
