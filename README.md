@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/unbatch/rgraph/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/unbatch/rgraph/ci.yml?branch=main&label=ci&style=flat-square&labelColor=101418" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v0.1.3-ff5a1f?style=flat-square&labelColor=101418" alt="Release v0.1.3"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v0.2.2-ff5a1f?style=flat-square&labelColor=101418" alt="Release v0.2.2"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.100%2B-ff5a1f?style=flat-square&labelColor=101418" alt="Rust 1.100+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-ff5a1f?style=flat-square&labelColor=101418" alt="Apache-2.0"></a>
 </p>
@@ -58,7 +58,7 @@ For Parquet imports, `--external` builds, `rgraph-mcp` setup, multi-dataset rout
 
 ```toml
 [dependencies]
-rgraph-core = "0.1.3"
+rgraph-core = "0.2.2"
 ```
 
 ```rust

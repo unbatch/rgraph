@@ -3,6 +3,14 @@
 All notable changes to `rgraph` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-24
+
+### Security
+- **Upgraded `unbatch-auth` to `v0.2.1` (`rgraph-service --features auth`)**: resolves `jsonwebtoken 10.4.0` (eliminating `jsonwebtoken 9.3.1`) to remediate `CVE-2026-25537` (GitHub Dependabot Alert #1).
+
+### Changed
+- **Documentation (`README.md`)**: refreshed the release badge and embedded `rgraph-core` Cargo snippet to `v0.2.2` / `0.2.2`.
+
 ## [0.2.1] - 2026-12-22
 
 ### Added
