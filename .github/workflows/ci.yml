@@ -215,7 +215,8 @@ jobs:
   test-macos:
     name: Test macOS (Core, Service & Go Bindings)
     if: github.event_name != 'pull_request' || github.actor != 'dependabot[bot]'
-    runs-on: macos-latest
+    # Pin macos-15: macos-latest (macos-26-arm64) suffers 15m runner-acquisition cancellations.
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
