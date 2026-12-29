@@ -21,6 +21,7 @@ jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100
@@ -33,6 +34,7 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100
@@ -50,6 +52,7 @@ jobs:
   deny:
     name: Supply Chain (cargo-deny)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Leak & IP hygiene check
@@ -93,6 +96,7 @@ jobs:
   lint-scripts:
     name: Lint Scripts & Release Metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: ShellCheck
@@ -108,8 +112,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100
@@ -133,8 +138,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100
@@ -145,6 +151,7 @@ jobs:
   test-wasm:
     name: Test WASM
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100
@@ -158,6 +165,7 @@ jobs:
   miri:
     name: Miri (unsafe soundness)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -182,13 +190,11 @@ jobs:
           - os: ubuntu-latest
             ffi_lib: target/release/librgraph_ffi.so
             cgo: "1"
-          - os: macos-latest
-            ffi_lib: target/release/librgraph_ffi.dylib
-            cgo: "1"
           - os: windows-latest
             ffi_lib: target/release/rgraph_ffi.dll
             cgo: "0"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100
@@ -206,9 +212,45 @@ jobs:
           go vet ./...
           go test -v ./...
 
+  test-macos:
+    name: Test macOS (Core, Service & Go Bindings)
+    if: github.event_name != 'pull_request' || github.actor != 'dependabot[bot]'
+    # Pin macos-15-intel (x86_64, supported through fall 2027): macOS arm64 runners suffer 15m acquisition cancellations.
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Test Core, CLI & FFI
+        run: |
+          cargo test --locked -p rgraph-core -p rgraph-cli -p rgraph-ffi
+          cargo test --locked -p rgraph-cli --features parquet
+          cargo test --locked -p rgraph-core --no-default-features
+          cargo run --locked -p rgraph-core --example custom_filter
+      - name: Test Service & MCP
+        run: |
+          cargo test --locked -p rgraph-service
+          cargo test --locked -p rgraph-service --features auth
+      - name: Build FFI & CLI for Go Bindings
+        run: cargo build --locked --release -p rgraph-ffi -p rgraph-cli
+      - name: Test Go Bindings
+        working-directory: bindings/go
+        env:
+          CGO_ENABLED: "1"
+          RGRAPH_FFI_LIB: ${{ github.workspace }}/target/release/librgraph_ffi.dylib
+        run: |
+          go vet ./...
+          go test -v ./...
+
   test-python:
     name: Test Python Bindings
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100
@@ -241,6 +283,7 @@ jobs:
     name: Docker Build Smoke
     if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -262,6 +305,7 @@ jobs:
     name: Test Release Profile
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100
