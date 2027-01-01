@@ -48,7 +48,3 @@ panic = "deny"
 await_holding_lock = "deny"
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
-
-# Local override until `unbatch-auth` v0.3.0 is tagged and pushed to GitHub.
-[patch."https://github.com/unbatch/unbatch-auth"]
-unbatch-auth = { path = "../unbatch-auth/crates/unbatch-auth" }
