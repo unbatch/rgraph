@@ -10,7 +10,7 @@ members = [
 exclude = ["crates/rgraph-py", "fuzz"]
 
 [workspace.package]
-version = "0.2.2"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -19,7 +19,7 @@ keywords = ["graph", "shortest-path", "csr", "mmap", "yen"]
 categories = ["algorithms", "data-structures", "database-implementations"]
 
 [workspace.dependencies]
-rgraph-core = { version = "0.2.2", path = "crates/rgraph-core", default-features = false }
+rgraph-core = { version = "1.0.0", path = "crates/rgraph-core", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
 serde_json = "1.0.157"
 
@@ -48,3 +48,7 @@ panic = "deny"
 await_holding_lock = "deny"
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
+
+# Local override until `unbatch-auth` v0.3.0 is tagged and pushed to GitHub.
+[patch."https://github.com/unbatch/unbatch-auth"]
+unbatch-auth = { path = "../unbatch-auth/crates/unbatch-auth" }

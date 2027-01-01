@@ -4,14 +4,14 @@ build-backend = "maturin"
 
 [project]
 name = "rgraph-py"
-version = "0.2.2"
+version = "1.0.0"
 description = "Minimal-dependency mmap CSR graph engine for shortest & k-shortest paths, reachability, bridges, cycles, and PPR"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.9"
-keywords = ["graph", "shortest-path", "csr", "mmap", "yen", "arrow", "polars"]
+keywords = ["graph", "shortest-path", "csr", "mmap", "yen", "arrow", "polars", "duckdb"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
@@ -34,9 +34,11 @@ Changelog = "https://github.com/unbatch/rgraph/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 arrow = ["pyarrow>=14.0"]
+polars = ["polars>=1.0"]
+duckdb = ["duckdb>=1.0", "pyarrow>=14.0"]
 numpy = ["numpy>=1.24"]
 networkx = ["networkx>=3.0"]
-all = ["pyarrow>=14.0", "numpy>=1.24", "networkx>=3.0"]
+all = ["pyarrow>=14.0", "polars>=1.0", "duckdb>=1.0", "numpy>=1.24", "networkx>=3.0"]
 dev = ["pytest>=8.0", "ruff>=0.15", "ty>=1.0", "pyarrow>=14.0", "numpy>=1.24", "networkx>=3.0"]
 
 [tool.ruff]

@@ -50,7 +50,7 @@ print(rgraph.to_mermaid(res))
 | Queries | `pair`, `yens`, `shortest`, `pattern`, `expand`, `reach`, `meet`, `cycles`, `ppr`, `components` |
 | Predicates & temporal | `EdgePredicate` (`min_ts`, `max_ts`, `min_amount`, `max_amount`, `allowed_node_codes`, `min_node_score`, `max_node_score`, `named=[NamedHotPredicate(...)]`), `TemporalBounds`, `HopTemplate` (`list[HopStage]` or string spec) |
 | Live CDC `DeltaOverlay` | Persistent `apply_delta` / `delta_stats` / `clear_delta` and per-query `delta=...` (raw dicts use `addEdges`, `deleteEdges`, `patchNodes`) |
-| Ecosystem interop | `from_arrow` (PyArrow / Polars / Pandas / `__arrow_c_stream__` / dicts, auto-detects hot columns), `to_numpy`, `to_networkx(res, multi=False)`, `to_mermaid` |
+| Ecosystem interop | `from_arrow` (PyArrow / Polars / Pandas / `__arrow_c_stream__` / dicts, auto-detects hot columns), `to_numpy`, `to_networkx(res, multi=False)`, `to_mermaid`, plus optional `rgraph.polars` (`from_edges`, `from_polars`, `shortest_path`, `yens`, `ppr`, `components`, `expand`, `reach`, `meet`, `cycles`, `register_polars_namespace`) and `rgraph.duckdb` (`from_table`, `from_relation`, `from_query`, `materialize`, `quote_identifier`, and typed SQL relation/table query helpers) |
 
 > **Notes:** Always pass `verify=True` for untrusted snapshots. Chronological `TemporalBounds` (`monotonic`, `min_gap`, `max_gap`) and `HopTemplate` apply to `pair` and `yens`; on other methods, `temporal` accepts `[min_ts, max_ts]` windows only.
 

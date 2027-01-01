@@ -6,17 +6,24 @@
 //! predicate/temporal/hop-template dispatch, and `DeltaOverlay` composition delegate to
 //! [`rgraph_core::engine::QueryEngine`].
 
+pub mod range_client;
+
 use std::cell::RefCell;
 use std::sync::Arc;
 
 use rgraph_core::delta::DeltaOverlay;
 use rgraph_core::engine::{DeltaMutation, QueryEngine, QuerySpec, delta_stats_to_json};
 use rgraph_core::graph::{CancelToken, NodeId};
-use rgraph_core::pack::{open_snapshot_from_bytes, open_snapshot_from_vec};
+use rgraph_core::pack::{SectionKind, open_snapshot_from_bytes, open_snapshot_from_vec};
 use rgraph_core::report;
 use rgraph_core::search::Searcher;
 use rgraph_core::snapshot::Snapshot;
 use wasm_bindgen::prelude::*;
+
+use crate::range_client::{
+    MAX_RANGE_BYTES, RangeReaderState, header_probe_outcome_to_json, neighbors_to_json, node_csr_arc_plan_to_json,
+    section_kind_by_name,
+};
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_TYPES: &'static str = r#"
@@ -347,6 +354,63 @@ export interface DeltaMutation {
   addEdges?: DeltaAddEdge[] | null | undefined;
   deleteEdges?: DeltaDeleteEdge[] | null | undefined;
   patchNodes?: DeltaPatchNode[] | null | undefined;
+}
+
+export interface RangeSectionInfo {
+  kind: number;
+  name: string;
+  elemSize: number;
+  offset: number;
+  elemLen: number;
+  byteLen: number;
+  checksum: string;
+  optional: boolean;
+}
+
+export interface RangeHeaderInfo {
+  formatVersion: number;
+  dataset: string;
+  nodeCount: number;
+  edgeCount: number;
+  createdAt: number;
+  fileBytes: number;
+  metaEnd: number;
+  sortedCsr: boolean;
+  compressedCsr: boolean;
+  checksumAlgo: string;
+  headerChecksum: string;
+  sections: RangeSectionInfo[];
+  schema?: Schema;
+}
+
+export type RangeHeaderProbeResult =
+  | {
+      status: "needMore";
+      start: number;
+      endInclusive: number;
+      rangeHeader: string;
+    }
+  | {
+      status: "ready";
+      header: RangeHeaderInfo;
+    };
+
+export interface NodeCsrArcPlan {
+  nodeId: number;
+  arcStart: number;
+  arcEnd: number;
+  degree: number;
+  plannedArcs: number;
+  truncated: boolean;
+  adjRangeHeader: string | null;
+  etypeRangeHeader: string | null;
+}
+
+export interface RangeNeighbor {
+  target: number;
+  edgeTypeId: number;
+  edgeType: string;
+  forward: boolean;
 }
 "#;
 
@@ -698,8 +762,513 @@ pub fn version() -> String {
     rgraph_core::VERSION.to_string()
 }
 
+/// Return the default per-request HTTP `Range` byte cap (`MAX_RANGE_BYTES`, 16 MiB).
+#[must_use]
+#[wasm_bindgen(js_name = maxRangeBytes)]
+pub fn max_range_bytes() -> u64 {
+    MAX_RANGE_BYTES
+}
+
 fn to_js_err(msg: &str) -> JsError {
     JsError::new(msg)
+}
+
+/// Browser-callable streaming HTTP `Range` (`bytes=start-end`) partial reader for inspecting
+/// uncompressed remote `RGRAPH01` snapshots (for example on Cloudflare R2 / S3) without
+/// downloading the entire file.
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct WasmRangeReader {
+    state: RefCell<RangeReaderState>,
+}
+
+impl WasmRangeReader {
+    /// Native constructor usable in Rust unit tests without JS host imports.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `max_range_bytes` is below 44 bytes or exceeds `HARD_MAX_RANGE_BYTES`.
+    pub fn try_new(max_range_bytes: u64) -> Result<Self, String> {
+        let state = RangeReaderState::new(max_range_bytes).map_err(|e| e.to_string())?;
+        Ok(Self { state: RefCell::new(state) })
+    }
+
+    fn resolve_section_kind(name: &str) -> Result<SectionKind, String> {
+        section_kind_by_name(name).ok_or_else(|| format!("unknown RGRAPH01 section name '{name}'"))
+    }
+
+    fn initial_header_range_header_inner(&self) -> Result<String, String> {
+        self.state.borrow().initial_header_probe_range().map(|r| r.to_header_value()).map_err(|e| e.to_string())
+    }
+
+    fn ingest_header_probe_inner(
+        &self,
+        status: u16,
+        content_range: Option<&str>,
+        content_encoding: Option<&str>,
+        body: &[u8],
+    ) -> Result<String, String> {
+        let mut st = self.state.borrow_mut();
+        let outcome =
+            st.ingest_header_probe(status, content_range, content_encoding, body).map_err(|e| e.to_string())?;
+        header_probe_outcome_to_json(&outcome, &st).map_err(|e| e.to_string())
+    }
+
+    fn ingest_header_continuation_inner(
+        &self,
+        status: u16,
+        content_range: Option<&str>,
+        content_encoding: Option<&str>,
+        body: &[u8],
+    ) -> Result<String, String> {
+        let mut st = self.state.borrow_mut();
+        let outcome =
+            st.ingest_header_continuation(status, content_range, content_encoding, body).map_err(|e| e.to_string())?;
+        header_probe_outcome_to_json(&outcome, &st).map_err(|e| e.to_string())
+    }
+
+    fn section_range_header_inner(&self, section_name: &str) -> Result<Option<String>, String> {
+        let kind = Self::resolve_section_kind(section_name)?;
+        let st = self.state.borrow();
+        let hdr = st.header().map_err(|e| e.to_string())?;
+        hdr.section_range(kind, st.max_range_bytes())
+            .map(|opt| opt.map(|r| r.to_header_value()))
+            .map_err(|e| e.to_string())
+    }
+
+    fn section_slice_range_header_inner(
+        &self,
+        section_name: &str,
+        elem_start: u64,
+        elem_count: u64,
+    ) -> Result<String, String> {
+        let kind = Self::resolve_section_kind(section_name)?;
+        let st = self.state.borrow();
+        let hdr = st.header().map_err(|e| e.to_string())?;
+        hdr.section_slice_range(kind, elem_start, elem_count, st.max_range_bytes())
+            .map(|r| r.to_header_value())
+            .map_err(|e| e.to_string())
+    }
+
+    fn ingest_schema_response_inner(
+        &self,
+        status: u16,
+        content_range: Option<&str>,
+        content_encoding: Option<&str>,
+        body: &[u8],
+    ) -> Result<String, String> {
+        self.state
+            .borrow_mut()
+            .ingest_schema_response(status, content_range, content_encoding, body)
+            .map_err(|e| e.to_string())
+    }
+
+    fn validate_section_response_inner(
+        &self,
+        section_name: &str,
+        status: u16,
+        content_range: Option<&str>,
+        content_encoding: Option<&str>,
+        body: &[u8],
+        verify_checksum: bool,
+    ) -> Result<(), String> {
+        let kind = Self::resolve_section_kind(section_name)?;
+        self.state
+            .borrow()
+            .validate_section_response(kind, status, content_range, content_encoding, body, verify_checksum)
+            .map_err(|e| e.to_string())
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "mirrors flat HTTP Range response metadata across JS boundary")]
+    fn validate_section_slice_response_inner(
+        &self,
+        section_name: &str,
+        elem_start: u64,
+        elem_count: u64,
+        status: u16,
+        content_range: Option<&str>,
+        content_encoding: Option<&str>,
+        body: &[u8],
+    ) -> Result<(), String> {
+        let kind = Self::resolve_section_kind(section_name)?;
+        self.state
+            .borrow()
+            .validate_section_slice_response(
+                kind,
+                elem_start,
+                elem_count,
+                status,
+                content_range,
+                content_encoding,
+                body,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn node_csr_offset_range_header_inner(&self, node_id: u32) -> Result<String, String> {
+        let st = self.state.borrow();
+        let hdr = st.header().map_err(|e| e.to_string())?;
+        hdr.node_csr_offset_range(node_id, st.max_range_bytes()).map(|r| r.to_header_value()).map_err(|e| e.to_string())
+    }
+
+    fn decode_node_csr_arc_plan_inner(
+        &self,
+        node_id: u32,
+        status: u16,
+        content_range: Option<&str>,
+        content_encoding: Option<&str>,
+        body: &[u8],
+        max_arcs: Option<u32>,
+    ) -> Result<String, String> {
+        let st = self.state.borrow();
+        st.validate_section_slice_response(
+            SectionKind::CsrOff,
+            u64::from(node_id),
+            2,
+            status,
+            content_range,
+            content_encoding,
+            body,
+        )
+        .map_err(|e| e.to_string())?;
+        let hdr = st.header().map_err(|e| e.to_string())?;
+        let plan =
+            hdr.decode_node_csr_arc_range(node_id, body, max_arcs, st.max_range_bytes()).map_err(|e| e.to_string())?;
+        Ok(node_csr_arc_plan_to_json(&plan))
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "validates both csr.adj and csr.etype HTTP 206 responses atomically")]
+    fn decode_node_neighbors_inner(
+        &self,
+        arc_start: u64,
+        planned_arcs: u64,
+        adj_status: u16,
+        adj_content_range: Option<&str>,
+        adj_content_encoding: Option<&str>,
+        adj_body: &[u8],
+        etype_status: u16,
+        etype_content_range: Option<&str>,
+        etype_content_encoding: Option<&str>,
+        etype_body: &[u8],
+    ) -> Result<String, String> {
+        let st = self.state.borrow();
+        if planned_arcs == 0 {
+            return Ok("[]".to_string());
+        }
+        st.validate_section_slice_response(
+            SectionKind::CsrAdj,
+            arc_start,
+            planned_arcs,
+            adj_status,
+            adj_content_range,
+            adj_content_encoding,
+            adj_body,
+        )
+        .map_err(|e| e.to_string())?;
+        st.validate_section_slice_response(
+            SectionKind::CsrEtype,
+            arc_start,
+            planned_arcs,
+            etype_status,
+            etype_content_range,
+            etype_content_encoding,
+            etype_body,
+        )
+        .map_err(|e| e.to_string())?;
+        let hdr = st.header().map_err(|e| e.to_string())?;
+        let neighbors =
+            hdr.decode_neighbors(st.schema(), adj_body, etype_body, planned_arcs).map_err(|e| e.to_string())?;
+        Ok(neighbors_to_json(&neighbors))
+    }
+}
+
+#[wasm_bindgen]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "wasm_bindgen JS ABI requires owned Vec<u8>/String parameters across the boundary"
+)]
+impl WasmRangeReader {
+    /// Construct a new [`WasmRangeReader`] with an optional per-request byte cap (defaults to
+    /// `MAX_RANGE_BYTES` = 16 MiB; maximum `64 MiB`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `max_range_bytes` is below `44` bytes or exceeds `64 MiB`.
+    #[wasm_bindgen(constructor)]
+    pub fn new(max_range_bytes: Option<u64>) -> Result<Self, JsError> {
+        Self::try_new(max_range_bytes.unwrap_or(MAX_RANGE_BYTES)).map_err(|e| to_js_err(&e))
+    }
+
+    /// Configured per-request HTTP `Range` byte limit.
+    #[must_use]
+    #[wasm_bindgen(js_name = maxRangeBytes)]
+    pub fn max_range_bytes(&self) -> u64 {
+        self.state.borrow().max_range_bytes()
+    }
+
+    /// Return the initial `Range` request header value (e.g. `"bytes=0-16383"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if the range cannot be constructed.
+    #[wasm_bindgen(js_name = initialHeaderRangeHeader)]
+    pub fn initial_header_range_header(&self) -> Result<String, JsError> {
+        self.initial_header_range_header_inner().map_err(|e| to_js_err(&e))
+    }
+
+    /// Validate and ingest the initial offset-0 HTTP `206` probe response.
+    ///
+    /// Returns JSON `{"status":"ready","header":...}` when the full header+directory fit inside
+    /// the initial probe, or `{"status":"needMore","rangeHeader":"bytes=...","start":...,"endInclusive":...}`
+    /// when a follow-up continuation Range request is needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if HTTP `206`, `Content-Range`, gzip detection, or header checksum fails.
+    #[wasm_bindgen(js_name = ingestHeaderProbeJson, unchecked_return_type = "JsonString<RangeHeaderProbeResult>")]
+    pub fn ingest_header_probe_json(
+        &self,
+        status: u16,
+        content_range: Option<String>,
+        content_encoding: Option<String>,
+        bytes: Vec<u8>,
+    ) -> Result<String, JsError> {
+        self.ingest_header_probe_inner(status, content_range.as_deref(), content_encoding.as_deref(), &bytes)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Validate and ingest a continuation HTTP `206` header response.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if no continuation is pending or validation/checksum fails.
+    #[wasm_bindgen(js_name = ingestHeaderContinuationJson, unchecked_return_type = "JsonString<RangeHeaderProbeResult>")]
+    pub fn ingest_header_continuation_json(
+        &self,
+        status: u16,
+        content_range: Option<String>,
+        content_encoding: Option<String>,
+        bytes: Vec<u8>,
+    ) -> Result<String, JsError> {
+        self.ingest_header_continuation_inner(status, content_range.as_deref(), content_encoding.as_deref(), &bytes)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Whether the remote `RGRAPH01` header and section directory have been verified.
+    #[must_use]
+    #[wasm_bindgen(js_name = isReady)]
+    pub fn is_ready(&self) -> bool {
+        self.state.borrow().is_ready()
+    }
+
+    /// Total remote file size in bytes observed from `Content-Range`, if initialized.
+    #[must_use]
+    #[wasm_bindgen(js_name = totalFileBytes)]
+    pub fn total_file_bytes(&self) -> Option<u64> {
+        self.state.borrow().total_file_bytes()
+    }
+
+    /// Node count from the verified remote `RGRAPH01` header.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if the header has not been ingested yet.
+    #[wasm_bindgen(js_name = nodeCount)]
+    pub fn node_count(&self) -> Result<u32, JsError> {
+        self.state.borrow().header().map(|h| h.provenance.node_count).map_err(|e| to_js_err(&e.to_string()))
+    }
+
+    /// Edge count from the verified remote `RGRAPH01` header.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if the header has not been ingested yet.
+    #[wasm_bindgen(js_name = edgeCount)]
+    pub fn edge_count(&self) -> Result<u64, JsError> {
+        self.state.borrow().header().map(|h| h.provenance.edge_count).map_err(|e| to_js_err(&e.to_string()))
+    }
+
+    /// Return the verified remote header (plus cached schema if loaded) as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if the header has not been ingested yet.
+    #[wasm_bindgen(js_name = headerJson, unchecked_return_type = "JsonString<RangeHeaderInfo>")]
+    pub fn header_json(&self) -> Result<String, JsError> {
+        self.state.borrow().header_json().map_err(|e| to_js_err(&e.to_string()))
+    }
+
+    /// Compute the HTTP `Range` header value for a complete section by name (e.g. `"schema"`).
+    /// Returns `undefined` when the section exists with zero length.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if the section is unknown/absent or exceeds `maxRangeBytes`.
+    #[wasm_bindgen(js_name = sectionRangeHeader)]
+    pub fn section_range_header(&self, section_name: &str) -> Result<Option<String>, JsError> {
+        self.section_range_header_inner(section_name).map_err(|e| to_js_err(&e))
+    }
+
+    /// Compute the HTTP `Range` header value for an element slice `[elemStart .. elemStart + elemCount)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if bounds overflow, exceed section length, or exceed `maxRangeBytes`.
+    #[wasm_bindgen(js_name = sectionSliceRangeHeader)]
+    pub fn section_slice_range_header(
+        &self,
+        section_name: &str,
+        elem_start: u64,
+        elem_count: u64,
+    ) -> Result<String, JsError> {
+        self.section_slice_range_header_inner(section_name, elem_start, elem_count).map_err(|e| to_js_err(&e))
+    }
+
+    /// Validate, CRC32C/FNV-1a verify, decode, and cache the remote `schema` section response.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if HTTP `206`, `Content-Range`, checksum, or schema decoding fails.
+    #[wasm_bindgen(js_name = ingestSchemaResponseJson, unchecked_return_type = "JsonString<Schema>")]
+    pub fn ingest_schema_response_json(
+        &self,
+        status: u16,
+        content_range: Option<String>,
+        content_encoding: Option<String>,
+        bytes: Vec<u8>,
+    ) -> Result<String, JsError> {
+        self.ingest_schema_response_inner(status, content_range.as_deref(), content_encoding.as_deref(), &bytes)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Validate a complete section HTTP `206` response and return the verified bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if HTTP `206`, `Content-Range`, size cap, or optional checksum fails.
+    #[wasm_bindgen(js_name = validateSectionResponse)]
+    pub fn validate_section_response(
+        &self,
+        section_name: &str,
+        status: u16,
+        content_range: Option<String>,
+        content_encoding: Option<String>,
+        bytes: Vec<u8>,
+        verify_checksum: bool,
+    ) -> Result<Vec<u8>, JsError> {
+        self.validate_section_response_inner(
+            section_name,
+            status,
+            content_range.as_deref(),
+            content_encoding.as_deref(),
+            &bytes,
+            verify_checksum,
+        )
+        .map_err(|e| to_js_err(&e))?;
+        Ok(bytes)
+    }
+
+    /// Validate an element-slice HTTP `206` response and return the verified bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if HTTP `206`, `Content-Range`, total size, or bounds validation fails.
+    #[wasm_bindgen(js_name = validateSectionSliceResponse)]
+    #[expect(clippy::too_many_arguments, reason = "wasm-bindgen JS API exposes flat HTTP response arguments")]
+    pub fn validate_section_slice_response(
+        &self,
+        section_name: &str,
+        elem_start: u64,
+        elem_count: u64,
+        status: u16,
+        content_range: Option<String>,
+        content_encoding: Option<String>,
+        bytes: Vec<u8>,
+    ) -> Result<Vec<u8>, JsError> {
+        self.validate_section_slice_response_inner(
+            section_name,
+            elem_start,
+            elem_count,
+            status,
+            content_range.as_deref(),
+            content_encoding.as_deref(),
+            &bytes,
+        )
+        .map_err(|e| to_js_err(&e))?;
+        Ok(bytes)
+    }
+
+    /// Compute the HTTP `Range` header value for a node's 2-element `csr.off` slice (`8` or `16` B).
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if `node_id` is out of bounds or the snapshot uses compressed CSR.
+    #[wasm_bindgen(js_name = nodeCsrOffsetRangeHeader)]
+    pub fn node_csr_offset_range_header(&self, node_id: u32) -> Result<String, JsError> {
+        self.node_csr_offset_range_header_inner(node_id).map_err(|e| to_js_err(&e))
+    }
+
+    /// Validate a node's `csr.off` HTTP `206` response and plan bounded `csr.adj` / `csr.etype`
+    /// Range requests as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if HTTP `206` validation or CSR offset monotonicity/bounds checks fail.
+    #[wasm_bindgen(js_name = decodeNodeCsrArcPlanJson, unchecked_return_type = "JsonString<NodeCsrArcPlan>")]
+    pub fn decode_node_csr_arc_plan_json(
+        &self,
+        node_id: u32,
+        status: u16,
+        content_range: Option<String>,
+        content_encoding: Option<String>,
+        bytes: Vec<u8>,
+        max_arcs: Option<u32>,
+    ) -> Result<String, JsError> {
+        self.decode_node_csr_arc_plan_inner(
+            node_id,
+            status,
+            content_range.as_deref(),
+            content_encoding.as_deref(),
+            &bytes,
+            max_arcs,
+        )
+        .map_err(|e| to_js_err(&e))
+    }
+
+    /// Validate fetched `csr.adj` and `csr.etype` HTTP `206` slices and decode neighbor arcs as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsError` if either HTTP `206` response is invalid or decoded targets exceed `nodeCount`.
+    #[wasm_bindgen(js_name = decodeNodeNeighborsJson, unchecked_return_type = "JsonString<RangeNeighbor[]>")]
+    #[expect(clippy::too_many_arguments, reason = "wasm-bindgen JS API exposes flat HTTP response arguments")]
+    pub fn decode_node_neighbors_json(
+        &self,
+        arc_start: u64,
+        planned_arcs: u64,
+        adj_status: u16,
+        adj_content_range: Option<String>,
+        adj_content_encoding: Option<String>,
+        adj_bytes: Vec<u8>,
+        etype_status: u16,
+        etype_content_range: Option<String>,
+        etype_content_encoding: Option<String>,
+        etype_bytes: Vec<u8>,
+    ) -> Result<String, JsError> {
+        self.decode_node_neighbors_inner(
+            arc_start,
+            planned_arcs,
+            adj_status,
+            adj_content_range.as_deref(),
+            adj_content_encoding.as_deref(),
+            &adj_bytes,
+            etype_status,
+            etype_content_range.as_deref(),
+            etype_content_encoding.as_deref(),
+            &etype_bytes,
+        )
+        .map_err(|e| to_js_err(&e))
+    }
 }
 
 #[wasm_bindgen]
@@ -1411,6 +1980,11 @@ mod tests {
             "export interface DeltaDeleteEdge",
             "export interface DeltaPatchNode",
             "export interface DeltaMutation",
+            "export interface RangeSectionInfo",
+            "export interface RangeHeaderInfo",
+            "export type RangeHeaderProbeResult",
+            "export interface NodeCsrArcPlan",
+            "export interface RangeNeighbor",
         ] {
             assert!(ts_section.contains(decl), "TS_TYPES missing '{decl}'");
         }
@@ -1511,5 +2085,89 @@ mod tests {
         {
             assert!(comp.contains(key), "components_json missing {key}: {comp}");
         }
+    }
+
+    #[test]
+    fn wasm_range_reader_end_to_end_native_flow() {
+        let raw = sample_bytes();
+        let total = raw.len() as u64;
+        assert_eq!(max_range_bytes(), MAX_RANGE_BYTES);
+
+        let reader = WasmRangeReader::try_new(MAX_RANGE_BYTES).expect("construct reader");
+        assert!(!reader.is_ready());
+        let probe_hdr = reader.initial_header_range_header_inner().expect("probe header");
+        assert!(probe_hdr.starts_with("bytes=0-"), "{probe_hdr}");
+
+        let probe_end = (16_383u64).min(total - 1);
+        let probe_end_usize = usize::try_from(probe_end).unwrap();
+        let cr = format!("bytes 0-{probe_end}/{total}");
+        let probe_res = reader
+            .ingest_header_probe_inner(206, Some(&cr), Some("identity"), &raw[..=probe_end_usize])
+            .expect("ingest probe");
+        assert!(probe_res.contains("\"status\":\"ready\"") && probe_res.contains("\"dataset\":\"wasm-test\""));
+        assert!(reader.is_ready());
+        assert_eq!(reader.total_file_bytes(), Some(total));
+
+        // Fetch and verify schema section via Range header.
+        let schema_hdr = reader.section_range_header_inner("schema").expect("schema range").expect("non-empty schema");
+        let (s_start, s_end) = parse_bytes_range(&schema_hdr);
+        let s_cr = format!("bytes {s_start}-{s_end}/{total}");
+        let schema_json = reader
+            .ingest_schema_response_inner(
+                206,
+                Some(&s_cr),
+                None,
+                &raw[usize::try_from(s_start).unwrap()..=usize::try_from(s_end).unwrap()],
+            )
+            .expect("ingest schema");
+        assert!(schema_json.contains("\"OWNS\""), "{schema_json}");
+
+        // Fetch node 0 csr.off + neighbors via Range slices.
+        let off_hdr = reader.node_csr_offset_range_header_inner(0).expect("csr.off header");
+        let (o_start, o_end) = parse_bytes_range(&off_hdr);
+        let o_cr = format!("bytes {o_start}-{o_end}/{total}");
+        let plan_json = reader
+            .decode_node_csr_arc_plan_inner(
+                0,
+                206,
+                Some(&o_cr),
+                None,
+                &raw[usize::try_from(o_start).unwrap()..=usize::try_from(o_end).unwrap()],
+                Some(10),
+            )
+            .expect("decode arc plan");
+        assert!(plan_json.contains("\"nodeId\":0") && plan_json.contains("\"degree\":2"), "{plan_json}");
+
+        // Extract adj and etype headers directly from header metadata to feed decode_node_neighbors_inner.
+        let adj_hdr = reader.section_slice_range_header_inner("csr.adj", 0, 2).expect("adj slice");
+        let et_hdr = reader.section_slice_range_header_inner("csr.etype", 0, 2).expect("etype slice");
+        let (as_s, as_e) = parse_bytes_range(&adj_hdr);
+        let (es_s, es_e) = parse_bytes_range(&et_hdr);
+        let neighbors_json = reader
+            .decode_node_neighbors_inner(
+                0,
+                2,
+                206,
+                Some(&format!("bytes {as_s}-{as_e}/{total}")),
+                None,
+                &raw[usize::try_from(as_s).unwrap()..=usize::try_from(as_e).unwrap()],
+                206,
+                Some(&format!("bytes {es_s}-{es_e}/{total}")),
+                None,
+                &raw[usize::try_from(es_s).unwrap()..=usize::try_from(es_e).unwrap()],
+            )
+            .expect("decode neighbors");
+        assert!(neighbors_json.contains("\"edgeType\":\"OWNS\""), "{neighbors_json}");
+        assert!(neighbors_json.contains("\"edgeType\":\"KNOWS\""), "{neighbors_json}");
+
+        // Unknown section name and 200 OK full response rejected cleanly.
+        assert!(reader.section_range_header_inner("nonexistent").is_err());
+        assert!(reader.ingest_header_probe_inner(200, Some(&cr), None, &raw[..=probe_end_usize]).is_err());
+    }
+
+    fn parse_bytes_range(header: &str) -> (u64, u64) {
+        let rest = header.strip_prefix("bytes=").expect("bytes= prefix");
+        let (a, b) = rest.split_once('-').expect("dash");
+        (a.parse().unwrap(), b.parse().unwrap())
     }
 }

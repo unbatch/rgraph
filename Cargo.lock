@@ -1695,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "rgraph-cli"
-version = "0.2.2"
+version = "1.0.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1706,21 +1706,21 @@ dependencies = [
 
 [[package]]
 name = "rgraph-core"
-version = "0.2.2"
+version = "1.0.0"
 dependencies = [
  "memmap2",
 ]
 
 [[package]]
 name = "rgraph-ffi"
-version = "0.2.2"
+version = "1.0.0"
 dependencies = [
  "rgraph-core",
 ]
 
 [[package]]
 name = "rgraph-service"
-version = "0.2.2"
+version = "1.0.0"
 dependencies = [
  "axum",
  "flate2",
@@ -1737,7 +1737,7 @@ dependencies = [
 
 [[package]]
 name = "rgraph-wasm"
-version = "0.2.2"
+version = "1.0.0"
 dependencies = [
  "rgraph-core",
  "wasm-bindgen",
@@ -2415,8 +2415,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "unbatch-auth"
-version = "0.2.1"
-source = "git+https://github.com/unbatch/unbatch-auth?tag=v0.2.1#fa773ca4e22dd19158f7de73cf4e96d4e0e2a2f9"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "async-trait",

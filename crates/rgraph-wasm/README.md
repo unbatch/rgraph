@@ -45,8 +45,42 @@ console.log(result);
 | Metadata & lookup | Top-level `version()`, `fromBytes(bytes, verify)`, `nodeCount()`, `edgeCount()` (`BigInt`), `infoJson()`, `schemaJson()`, `resolveRef(spec)` (`number \| undefined`), `nodeJson(id, includeAttrs)`, `searchNodesJson(query, label, limit, sortByDegree, includeAttrs)` |
 | Queries | Positional `pairJson`, `yensJson`, `shortestJson`, `patternJson`, `expandJson`, `reachJson`, `meetJson`, `cyclesJson`, `pprJson`, `componentsJson`, plus `*WithOptsJson` variants accepting full `QuerySpec` JSON |
 | Live CDC `DeltaOverlay` | `applyDeltaJson(mutationJson)`, `deltaStatsJson()`, `clearDelta()` (uses top-level `addEdges`, `deleteEdges`, `patchNodes`, not HTTP `/admin/delta`'s `patchNodeAttrs`) |
+| HTTP Range partial reader | Top-level `maxRangeBytes()` (`16 MiB` default), `WasmRangeReader` (`initialHeaderRangeHeader`, `ingestHeaderProbeJson`, `ingestHeaderContinuationJson`, `headerJson`, `sectionRangeHeader`, `sectionSliceRangeHeader`, `ingestSchemaResponseJson`, `validateSectionResponse`, `validateSectionSliceResponse`, `nodeCsrOffsetRangeHeader`, `decodeNodeCsrArcPlanJson`, `decodeNodeNeighborsJson`) |
 
 All errors throw standard JavaScript `Error` objects (`JsError`).
+
+## Partial HTTP Range Inspection (Uncompressed `.rgraph` on R2/S3)
+
+```js
+import init, { WasmRangeReader } from "./pkg/rgraph_wasm.js";
+
+await init();
+
+const url = "https://data.example.com/large-graph.rgraph";
+const reader = new WasmRangeReader(); // default 16 MiB cap (hard max 64 MiB)
+
+async function fetchRange(rangeHeader) {
+  const resp = await fetch(url, { headers: { Range: rangeHeader } });
+  return {
+    status: resp.status,
+    contentRange: resp.headers.get("Content-Range"),
+    contentEncoding: resp.headers.get("Content-Encoding"),
+    bytes: new Uint8Array(await resp.arrayBuffer()),
+  };
+}
+
+const probe = await fetchRange(reader.initialHeaderRangeHeader());
+let step = JSON.parse(
+  reader.ingestHeaderProbeJson(probe.status, probe.contentRange, probe.contentEncoding, probe.bytes),
+);
+while (step.status === "needMore") {
+  const next = await fetchRange(step.rangeHeader);
+  step = JSON.parse(
+    reader.ingestHeaderContinuationJson(next.status, next.contentRange, next.contentEncoding, next.bytes),
+  );
+}
+console.log("Verified remote RGRAPH01 header:", step.header);
+```
 
 ## Local Browser Demo
 

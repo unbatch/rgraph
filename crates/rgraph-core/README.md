@@ -8,10 +8,10 @@ Depends only on optional `memmap2` by default, and zero external crates under `d
 
 ```toml
 [dependencies]
-rgraph-core = "0.1.3"
+rgraph-core = "1.0.0"
 
 # Zero-dependency buffer-backed mode (no memmap2, ready for wasm32):
-# rgraph-core = { version = "0.1.3", default-features = false }
+# rgraph-core = { version = "1.0.0", default-features = false }
 ```
 
 ## Quick Example

@@ -1,6 +1,8 @@
 # v1.0 Compatibility & SemVer Freeze Policy
 
-This document defines the stability and Semantic Versioning (SemVer 2.0.0) freeze contract for `rgraph` `v1.x` across the binary snapshot format (`RGRAPH01`), Rust core crate (`rgraph-core`), C-ABI shared library (`rgraph-ffi`), and HTTP/MCP service (`rgraphd` / `rgraph-mcp`).
+**Status:** Frozen as of **`v1.0.0`** (2026-12-30).
+
+This document defines the stability and Semantic Versioning (SemVer 2.0.0) freeze contract for `rgraph` `v1.x` across the binary snapshot format (`RGRAPH01`), Rust core crate (`rgraph-core`), C-ABI shared library (`rgraph-ffi`), HTTP/MCP service (`rgraphd` / `rgraph-mcp`), Python bindings (`rgraph-py`), and WebAssembly bindings (`rgraph-wasm`).
 
 ## Versioning Policy
 
@@ -72,3 +74,16 @@ Automated enforcement: [`crates/rgraph-ffi/tests/abi_v1_freeze.rs`](https://gith
   - Protocol `2025-03-26` (backward-compatible with `2024-11-05`) supporting `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call`.
   - Frozen tool names: `graph_schema`, `find_entities`, `shortest_path`, `k_shortest_paths`, `common_bridges`, `find_cycles`, `expand_neighbourhood` (and alias `expand_neighborhood`), `ppr_neighborhood`.
   - Existing tool argument names and `structuredContent` fields remain backward-compatible across `v1.x`.
+
+Automated enforcement: [`crates/rgraph-service/tests/contract_v1_freeze.rs`](https://github.com/unbatch/rgraph/blob/main/crates/rgraph-service/tests/contract_v1_freeze.rs).
+
+---
+
+## 5. Language Bindings (`rgraph-py` & `rgraph-wasm`)
+
+- **`rgraph-py` (`abi3-py39`, PEP 561 typed)**:
+  - Core `Snapshot`, `from_arrow`, `EdgePredicate`, `TemporalBounds`, `HopTemplate`, `DeltaOverlay`, `to_numpy`, `to_networkx`, and `to_mermaid` surfaces remain backward-compatible across `v1.x`.
+  - Optional ecosystem integrations `rgraph.polars` and `rgraph.duckdb` import lazily without requiring `polars` or `duckdb` at package import time, preserve strongly-typed empty/non-empty output schemas, and enforce strict SQL identifier allowlisting (`quote_identifier`) on table/column names.
+- **`rgraph-wasm` (`wasm32-unknown-unknown`, zero-bloat)**:
+  - `WasmSnapshot` JSON query contracts and TypeScript declarations (`TS_TYPES`) remain backward-compatible across `v1.x`.
+  - `WasmRangeReader` provides bounded HTTP `Range` (`206 Partial Content`) inspection of uncompressed `RGRAPH01` snapshots with unconditional header integrity checks, `Content-Range` validation, and `MAX_RANGE_BYTES` / `MAX_HEADER_META_BYTES` anti-DoS limits.

@@ -3,6 +3,22 @@
 All notable changes to `rgraph` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-30
+
+### Added
+- **Native `rgraph.polars` & `rgraph.duckdb` Python integrations (`rgraph-py`)**:
+  - `rgraph.polars`: build snapshots directly from Polars `DataFrame` / `LazyFrame` edge (and optional node) tables (`from_edges`, `from_polars`, `df.rgraph.to_snapshot()` via `register_polars_namespace()`), plus typed Polars DataFrame query helpers (`shortest_path`, `yens`, `ppr`, `components`, `expand`, `reach`, `meet`, `cycles`, and `*_to_polars` converters) with lazy imports and zero-copy PyArrow transfer.
+  - `rgraph.duckdb`: SQL-safe table/relation/query extraction (`from_table`, `from_relation`, `from_query`) and DuckDB relation/table materialization (`shortest_path`, `yens`, `ppr`, `components`, `expand`, `reach`, `meet`, `cycles`, `materialize`) with strict identifier allowlisting and double-quoting (`quote_identifier`) plus read-only query validation to prevent SQL injection.
+- **Streaming HTTP `Range` partial reader for uncompressed `RGRAPH01` (`rgraph-wasm`)**:
+  - Added `range_client` (`ByteRange`, `ContentRange`, `parse_content_range`, `validate_range_response`, `RemoteRgraphHeader`, `RangeReaderState`, `RangeClient`) and browser-facing `WasmRangeReader` (`#[wasm_bindgen]` + TypeScript definitions).
+  - Supports inspecting remote R2/S3 `RGRAPH01` headers, verifying header+directory and section checksums, decoding schemas, reading node keys/names, and paginating per-node CSR neighbor slices via HTTP `Range: bytes=start-end` without downloading full `.rgraph.gz` archives.
+  - Enforces strict `206 Partial Content` validation, rejects `200 OK` / non-identity `Content-Encoding` / gzip magic bytes (`0x1f 0x8b`), guards against mid-session `total_size` drift, caps responses at `MAX_RANGE_BYTES` (`16 MiB` default, `64 MiB` hard ceiling) and headers at `MAX_HEADER_META_BYTES` (`1 MiB`), and uses checked 64-bit arithmetic to prevent integer overflows and out-of-bounds reads.
+
+### Changed
+- **`v1.0.0` SemVer stability freeze**: froze the `RGRAPH01` binary snapshot wire format, minimal-dependency `rgraph-core` Rust API, 39-symbol `rgraph-ffi` C-ABI v1, and `rgraphd` `/v1/` HTTP OpenAPI 3.1 + MCP tool contracts (enforced by `v1_contract_freeze`, `abi_v1_freeze`, and `contract_v1_freeze`).
+- **Auth dependency sync (`rgraph-service --features auth`)**: updated `unbatch-auth` compatibility to `v0.3.0`.
+- **Packaging & docs**: bumped workspace, `rgraph-py`, `pyproject.toml`, `README.md`, and `docs/compatibility-v1.md` to `1.0.0`, and added optional `[polars]` / `[duckdb]` extras to `crates/rgraph-py/pyproject.toml`.
+
 ## [0.2.2] - 2026-12-24
 
 ### Security
