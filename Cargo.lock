@@ -2415,8 +2415,8 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "unbatch-auth"
-version = "0.3.0"
-source = "git+https://github.com/unbatch/unbatch-auth?tag=v0.3.0#2fd9f8dd90e1e18ca8bb7f48efe4551268d415e2"
+version = "0.3.1"
+source = "git+https://github.com/unbatch/unbatch-auth?tag=v0.3.1#eb4c83021a11789a9804d4b83ceb941868942062"
 dependencies = [
  "argon2",
  "async-trait",
